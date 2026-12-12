@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #include "spike/lamp_obj.h"
 
 #include "common/png_write.h"
@@ -141,7 +143,12 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
     // Block key: dusk group, night mode (0 always, 1 off at night, 2 shown by day/evening only, 3 shown at
     // night only), flicker phase bucket (-1 none).
     std::map<std::tuple<int, int, int>, std::vector<Item>> blocks;
-    std::fprintf(f, "I\n800\nOBJ\n\nTEXTURE lamp_alb.png\nPOINT_COUNTS 0 0 0 0\n");
+    // X-Plane requires the first LOD to start at 0 and otherwise treats it as starting at 0 (the lights then
+    // drew right on top of X-Plane's own lamps up close). A near gap is filled with one invisible, degenerate
+    // triangle, so the lights really start at near_m.
+    const bool lead = !levels.empty() && levels.front().near_m > 0;
+    std::fprintf(f, "I\n800\nOBJ\n\nTEXTURE lamp_alb.png\nPOINT_COUNTS %d 0 0 %d\n", lead ? 3 : 0, lead ? 3 : 0);
+    if (lead) std::fprintf(f, "VT 0 0 0 0 1 0 0 0\nVT 0 0 0 0 1 0 0 0\nVT 0 0 0 0 1 0 0 0\nIDX 0\nIDX 0\nIDX 0\n\nATTR_LOD 0 %.0f\nTRIS 0 3\n", levels.front().near_m);
     for (const LodLevel& lv : levels) {
         blocks.clear();
         for (const LodLight& l : lv.lights) {

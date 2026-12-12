@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 // Unit tests: PNG writer, instance orientation math, lamp OBJ generation (path-B spike).
 #include "common/png_write.h"
 #include "common/xp_orient.h"
@@ -222,6 +224,14 @@ int main(int argc, char** argv) {
         fx.night_dim = 0.5f;
         fx.flicker = true;
         lg::spike::FxCounts fc;
+        {   // a near gap gets a lead LOD from 0, so X-Plane keeps the lights hidden up close
+            CHECK(lg::spike::write_lights_fx(tmp + "t_lead.obj", {{750, 1000000, ls}}, fx));
+            FILE* g = std::fopen((tmp + "t_lead.obj").c_str(), "rb");
+            std::string t2;
+            if (g) { char b[4096]; size_t n; while ((n = std::fread(b, 1, sizeof b, g)) > 0) t2.append(b, n); std::fclose(g); }
+            CHECK(t2.find("ATTR_LOD 0 750\nTRIS 0 3") != std::string::npos && t2.find("ATTR_LOD 750 1000000") != std::string::npos);
+            CHECK(t2.find("POINT_COUNTS 3 0 0 3") != std::string::npos);
+        }
         CHECK(lg::spike::write_lights_fx(tmp + "t_fx.obj", {{0, 1000000, ls}}, fx, &fc));
         CHECK(fc.lights == ls.size());
         CHECK(fc.night_off > 1500 && fc.night_off < 2100);                // ~30 % of all
@@ -233,6 +243,7 @@ int main(int argc, char** argv) {
         auto count = [&](const char* w) { size_t c = 0; for (size_t p = 0; (p = txt.find(w, p)) != std::string::npos; ++p) ++c; return c; };
         CHECK(count("ANIM_begin") == count("ANIM_end"));
         CHECK(count("LIGHT_PARAM") == ls.size() + fc.dimmed);
+        CHECK(count("ATTR_LOD 0 ") == 1);  // starts at 0 (X-Plane's rule)
         CHECK(count("7500cd") >= fc.dimmed);                              // dimmed copies at half intensity
         CHECK(count(" 0 1 0 0.25") > 0 && count(" 0 1 0 0.70") > 0);       // LED aimed narrower than sodium (when aim is on)
     }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 // LumenGrid streaming test: street lamps on the real roads X-Plane draws, everywhere around the camera
 // out to the horizon, like an open-world game streams a city:
 //   - 1x1 degree tiles within the horizon radius are read nearest first on low-priority worker threads
@@ -14,6 +16,7 @@
 // Built and optimized by Claude. All code original.
 
 #include <XPLMDataAccess.h>
+#include <XPLMDisplay.h>
 #include <XPLMGraphics.h>
 #include <XPLMInstance.h>
 #include <XPLMMenus.h>
@@ -85,9 +88,9 @@ constexpr int kElevN = 256;                        // DSF terrain grid per tile 
 constexpr int kMaxInFlight = 6;
 // Dusk switch-on: photocells turn lamps on one by one around sunset. Published value = share of switch-on
 // groups that are on (0, 1/4, ..., 1); objects hide group k while it is <= (k + 0.5) / 4.
-constexpr const char* kDuskDataref = "lumengrid/spike/dusk";
-constexpr const char* kNightDataref = "lumengrid/spike/night";      // 1 during late-night hours (switch-off, dimming)
-constexpr const char* kFlickerDataref = "lumengrid/spike/flicker";  // 0..1 sawtooth driving failing lamps
+constexpr const char* kDuskDataref = "lumengrid/dusk";
+constexpr const char* kNightDataref = "lumengrid/night";      // 1 during late-night hours (switch-off, dimming)
+constexpr const char* kFlickerDataref = "lumengrid/flicker";  // 0..1 sawtooth driving failing lamps
 constexpr double kNightStartH = 0.5, kNightEndH = 5.0;              // local time
 constexpr double kFlickerCycleS = 40.0;
 constexpr double kDuskStartDeg = 1.5, kDuskFullDeg = -3.0;  // sun elevation: first lamps on, all on
@@ -207,6 +210,8 @@ std::vector<std::pair<std::string, std::shared_ptr<scen::NetDef>>> g_net_cache;
 std::string g_xp_root, g_dir, g_gen_dir, g_rel_gen;
 std::atomic<bool> g_scenery_ready{false};
 std::string g_pack_note;
+std::mutex g_head_mx;
+std::unordered_map<std::string, lamps::LampHead> g_head_cache;  // model file -> light position
 
 void push_job(Job j) {
     std::lock_guard<std::mutex> lk(g_mx);
@@ -220,7 +225,38 @@ void job_read(Job& j) {
     scen::TileReport rep;
     auto nets = scen::gather_tile_networks(w.lat, w.lon, g_packs, g_lib, g_net_cache, rep);
     auto keep = [&](double la, double lo) { return la >= w.lat && la < w.lat + 1 && lo >= w.lon && lo < w.lon + 1; };
-    for (auto& n : nets) lamps::place_lamps(n, keep, w.lamps, w.st);
+    // Light position of each lamp rule's model (and its OBJECT_ALT alternatives, averaged), as X-Plane resolves
+    // it here: so our lamps sit on X-Plane's lamp heads, not at the pole foot.
+    std::unordered_map<const scen::LampRule*, lamps::LampHead> heads;
+    auto head_of = [&](const scen::LampRule& r) {
+        auto it = heads.find(&r);
+        if (it != heads.end()) return it->second;
+        lamps::LampHead sum;
+        int n = 0;
+        auto add = [&](const std::string& vpath) {
+            std::string file = g_lib.resolve(vpath, w.lat + 0.5, w.lon + 0.5);
+            if (file.empty()) return;
+            lamps::LampHead h;
+            {
+                std::lock_guard<std::mutex> lk(g_head_mx);
+                auto c = g_head_cache.find(file);
+                if (c != g_head_cache.end()) h = c->second;
+                else {
+                    h = g_head_cache[file] = lamps::read_lamp_head(file);
+                    if (h.ok) log("stream: lamp model %s: light %.2f m up, %.2f m out on the arm", vpath.c_str(), h.y, -h.z);
+                    else log("stream: lamp model %s: no light found, using a typical height", vpath.c_str());
+                }
+            }
+            if (!h.ok) return;
+            sum.x += h.x; sum.y += h.y; sum.z += h.z;
+            ++n;
+        };
+        add(r.obj);
+        for (auto& a : r.alts) add(a);
+        if (n) { sum.x /= n; sum.y /= n; sum.z /= n; sum.ok = true; }
+        return heads[&r] = sum;
+    };
+    for (auto& n : nets) lamps::place_lamps(n, keep, w.lamps, w.st, head_of);
     w.report = std::move(rep.lines);
     if (!w.lamps.empty()) {
         std::string base = scen::base_mesh_path(w.lat, w.lon, g_packs), err;
@@ -562,7 +598,10 @@ void ensure(int ci, int b) {
         j.band = b;
         j.src = c.src;
         j.cell_m = kBands[b].cell_m > c.premerge ? kBands[b].cell_m : 0.0f;
-        j.lod_near = b <= 1 ? kXpLampLodM : 0.0f;  // within ~4 km: hand the closest ring to X-Plane's own lamps
+        // Within ~4 km: the closest ring belongs to X-Plane's own lamps. X-Plane switches a whole object by the
+        // distance to its centre, so a block only appears once even its nearest lamp is past X-Plane's range
+        // (centre distance 750 m + the block's radius); otherwise its near side doubled X-Plane's lamps.
+        j.lod_near = b <= 1 ? kXpLampLodM + (float)c.radius : 0.0f;
         j.night = lamps::night_policy(c.lat, c.lon);
         char suffix[16];
         std::snprintf(suffix, sizeof suffix, "_%d.obj", b);
@@ -1148,13 +1187,71 @@ float loop_cb(float, float, int, void*) {
 }
 
 // ---- menu ---------------------------------------------------------------------------------------
-enum { M_ON = 1, M_OFF, M_BENCH, M_G500, M_G2000, M_G5000, M_G11000 };
-constexpr double kViewLat = 33.98 - 0.08, kViewLon = -118.30 - 0.10;  // over Inglewood/KLAX, facing downtown LA
+enum { M_ON = 1, M_OFF, M_BENCH, M_ABOUT };
+constexpr const char* kVersion = "1.0.0";
 
-void goto_view(double alt_m) {
-    XPLMPlaceUserAtLocation(kViewLat, kViewLon, (float)alt_m, 40.0f, 0.0f);
-    XPLMSetDataf(dr_zulu, 6 * 3600.0f);  // 22:00 PST
-    log("stream: placed user at %.0f m over Inglewood, facing downtown LA, 22:00 local", alt_m);
+// ---- About window: plain text in an X-Plane floating window ---------------------------------------
+XPLMWindowID g_about = nullptr;
+const char* const kAboutLines[] = {
+    "LumenGrid 1.0.0",
+    "",
+    "Street lights for every city in X-Plane 12, from up close to the horizon.",
+    "",
+    "LumenGrid reads the roads from the scenery you already have and places",
+    "street lamps along them, worldwide. X-Plane's own lamps stay up close,",
+    "with their road lighting and glow; LumenGrid takes over where they fade.",
+    "",
+    "- Real regional mix of orange sodium and white LED lamps",
+    "- Lamps switch on gradually at dusk",
+    "- Late at night some streets go dark or dim, where that is the practice",
+    "- A few failing lamps flicker, a few are burned out",
+    "- Lamps load during the loading screen, so flights start fully lit",
+    "- Far lamps are merged and streamed on background threads to keep it light",
+    "",
+    "Built and optimized by Claude (Anthropic).",
+    "Tested by saantiqz.",
+};
+constexpr int kAboutW = 560, kAboutLineH = 16;
+
+void about_draw(XPLMWindowID w, void*) {
+    int l, t, r, b;
+    XPLMGetWindowGeometry(w, &l, &t, &r, &b);
+    float white[] = {1.0f, 1.0f, 1.0f}, gold[] = {1.0f, 0.82f, 0.45f};
+    int y = t - 20;
+    for (size_t i = 0; i < sizeof kAboutLines / sizeof kAboutLines[0]; ++i, y -= kAboutLineH) {
+        bool head = i == 0 || std::strncmp(kAboutLines[i], "Built", 5) == 0 || std::strncmp(kAboutLines[i], "Tested", 6) == 0;
+        XPLMDrawString(head ? gold : white, l + 14, y, (char*)kAboutLines[i], nullptr, xplmFont_Proportional);
+    }
+}
+int about_mouse(XPLMWindowID, int, int, XPLMMouseStatus, void*) { return 1; }
+void about_key(XPLMWindowID, char, XPLMKeyFlags, char, void*, int) {}
+XPLMCursorStatus about_cursor(XPLMWindowID, int, int, void*) { return xplm_CursorDefault; }
+int about_wheel(XPLMWindowID, int, int, int, int, void*) { return 1; }
+
+void show_about() {
+    if (!g_about) {
+        int sl, st, sr, sb;
+        XPLMGetScreenBoundsGlobal(&sl, &st, &sr, &sb);
+        int h = 40 + kAboutLineH * (int)(sizeof kAboutLines / sizeof kAboutLines[0]);
+        int left = (sl + sr - kAboutW) / 2, top = (st + sb + h) / 2;
+        XPLMCreateWindow_t cw{};
+        cw.structSize = sizeof cw;
+        cw.left = left; cw.top = top; cw.right = left + kAboutW; cw.bottom = top - h;
+        cw.visible = 1;
+        cw.drawWindowFunc = about_draw;
+        cw.handleMouseClickFunc = about_mouse;
+        cw.handleRightClickFunc = about_mouse;
+        cw.handleKeyFunc = about_key;
+        cw.handleCursorFunc = about_cursor;
+        cw.handleMouseWheelFunc = about_wheel;
+        cw.decorateAsFloatingWindow = xplm_WindowDecorationRoundRectangle;
+        cw.layer = xplm_WindowLayerFloatingWindows;
+        g_about = XPLMCreateWindowEx(&cw);
+        XPLMSetWindowTitle(g_about, "About LumenGrid");
+        XPLMSetWindowPositioningMode(g_about, xplm_WindowPositionFree, -1);
+    }
+    XPLMSetWindowIsVisible(g_about, 1);
+    XPLMBringWindowToFront(g_about);
 }
 
 void menu_cb(void*, void* item) {
@@ -1168,21 +1265,18 @@ void menu_cb(void*, void* item) {
             set_on(kBenchOn[0]);
             log("stream: benchmark started: 3 rounds of OFF, ON - 12 s each. Hands off for 75 seconds.");
             break;
-        case M_G500: goto_view(500); break;
-        case M_G2000: goto_view(2000); break;
-        case M_G5000: goto_view(5000); break;
-        case M_G11000: goto_view(11000); break;
+        case M_ABOUT: show_about(); break;
     }
 }
 
 }  // namespace
 
 PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
-    std::strcpy(name, "LumenGrid Spike");
-    std::strcpy(sig, "claude.lumengrid.spike");
-    std::strcpy(desc, "LumenGrid streaming test: street lamps on the real roads, around you to the horizon. Built and optimized by Claude.");
+    std::strcpy(name, "LumenGrid");
+    std::strcpy(sig, "claude.lumengrid");
+    std::strcpy(desc, "LumenGrid: street lamps on the real roads of every city, from up close to the horizon. Built and optimized by Claude.");
     XPLMEnableFeature("XPLM_USE_NATIVE_PATHS", 1);
-    log_banner("LumenGrid Spike (streaming, regional mix, dusk, late night, aimed lamps, failing lamps)", "0.18.5");
+    log_banner("LumenGrid (street lamps to the horizon)", kVersion);
 
     char path[512];
     XPLMGetPluginInfo(XPLMGetMyID(), nullptr, path, nullptr, nullptr);
@@ -1190,7 +1284,12 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     for (int i = 0; i < 2; ++i) g_dir = g_dir.substr(0, g_dir.find_last_of("\\/"));
     g_dir += "\\";
     g_gen_dir = g_dir + "generated\\";
-    g_rel_gen = "Resources/plugins/LumenGridSpike/generated/";
+    {
+        // Path X-Plane loads objects by: relative to its own folder, whatever this plugin's folder is called.
+        std::string folder = g_dir.substr(0, g_dir.size() - 1);
+        folder = folder.substr(folder.find_last_of("\\/") + 1);
+        g_rel_gen = "Resources/plugins/" + folder + "/generated/";
+    }
     char sys[512];
     XPLMGetSystemPath(sys);
     g_xp_root = sys;
@@ -1249,17 +1348,18 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     g_probe = XPLMCreateProbe(xplm_ProbeY);
     g_cells.reserve(1 << 16);
 
-    int top = XPLMAppendMenuItem(XPLMFindPluginsMenu(), "LumenGrid Spike", nullptr, 0);
-    g_menu = XPLMCreateMenu("LumenGrid Spike", XPLMFindPluginsMenu(), top, menu_cb, nullptr);
-    XPLMAppendMenuItem(g_menu, "Go to view: 500 m, night (LA)", (void*)M_G500, 0);
-    XPLMAppendMenuItem(g_menu, "Go to view: 2,000 m, night (LA)", (void*)M_G2000, 0);
-    XPLMAppendMenuItem(g_menu, "Go to view: 5,000 m, night (LA)", (void*)M_G5000, 0);
-    XPLMAppendMenuItem(g_menu, "Go to view: 11,000 m, night (LA)", (void*)M_G11000, 0);
-    XPLMAppendMenuSeparator(g_menu);
+    int top = XPLMAppendMenuItem(XPLMFindPluginsMenu(), "LumenGrid", nullptr, 0);
+    g_menu = XPLMCreateMenu("LumenGrid", XPLMFindPluginsMenu(), top, menu_cb, nullptr);
     g_mi_on = XPLMAppendMenuItem(g_menu, "Lamps: ON", (void*)M_ON, 0);
     g_mi_off = XPLMAppendMenuItem(g_menu, "Lamps: OFF", (void*)M_OFF, 0);
     XPLMAppendMenuSeparator(g_menu);
     XPLMAppendMenuItem(g_menu, "Run benchmark (75 s, hands off)", (void*)M_BENCH, 0);
+    XPLMAppendMenuSeparator(g_menu);
+    {
+        char about[96];
+        std::snprintf(about, sizeof about, "About LumenGrid %s", kVersion);
+        XPLMAppendMenuItem(g_menu, about, (void*)M_ABOUT, 0);
+    }
     XPLMCheckMenuItem(g_menu, g_mi_on, xplm_Menu_Checked);
 
     g_workers.emplace_back(worker_main, 0);
@@ -1273,6 +1373,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
 }
 
 PLUGIN_API void XPluginStop() {
+    if (g_about) { XPLMDestroyWindow(g_about); g_about = nullptr; }
     {
         std::lock_guard<std::mutex> lk(g_mx);
         g_quit = true;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #include "scenery/netdef.h"
 
 #include <cstdio>
@@ -61,6 +63,8 @@ bool parse_net(const std::string& text, NetDef& out) {
             if (!last_was_lamp) continue;
             LampRule r{};
             r.kind = lamp_kind_for(t[2]);
+            r.obj = t[2];
+            r.angle = 0.5f * (num(t[5]) + num(t[6]));
             // The X-Plane road files measure lateral position from the road's left edge (see "#left is 0.0,
             // right is <width>" in the files); convert to metres from the centreline.
             r.lateral = 0.5f * (num(t[3]) + num(t[4])) - cur->center;
@@ -81,7 +85,8 @@ bool parse_net(const std::string& text, NetDef& out) {
             r.freq_hi = num(t[2]);
             for (int i = 0; i < 4; ++i) { r.prd[i] = num(t[3 + 2 * i]); r.amp[i] = num(t[4 + 2 * i]); }
         } else if (k == "OBJECT_ALT") {
-            // alternative model for the same slot: placement unchanged
+            // alternative model for the same slot: placement unchanged, head position may differ
+            if (last_was_lamp && cur && !cur->lamps.empty() && t.size() >= 2) cur->lamps.back().alts.push_back(t[1]);
         } else if (k.rfind("OBJECT", 0) == 0 || k.rfind("SEGMENT", 0) == 0 || k.rfind("CAR", 0) == 0) {
             last_was_lamp = false;
         }

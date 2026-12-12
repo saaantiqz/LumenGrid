@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #pragma once
 // Turns road chains + .net lamp rules into individual street lamps (lat/lon + attributes).
 // Deterministic: the same scenery always gives the same lamps (seeded hashes, no global RNG).
@@ -33,7 +35,18 @@ RegionMix region_mix(double lat, double lon);
 struct NightPolicy { float off, dim; };
 NightPolicy night_policy(double lat, double lon);
 
-// `keep(lat, lon)` filters lamps (e.g. by radius). Appends to `out`.
-void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, double)>& keep, std::vector<RoadLamp>& out, PlaceStats& st);
+// Where a lamp model's light sits, in the model's own frame (x right, y up, -z forward), as X-Plane's
+// street lamp OBJs give it: e.g. the cantilever lamps at 7.56 m up, 2.64 m out on the arm.
+struct LampHead { float x = 0, y = 0, z = 0; bool ok = false; };
+// Reads the first LIGHT_NAMED / LIGHT_PARAM / LIGHT_CUSTOM position from an OBJ file.
+LampHead read_lamp_head(const std::string& obj_path);
+// Light position of the head relative to the pole base, in metres: east, north, up. The model faces along the
+// road turned clockwise by `angle_deg`, as X-Plane's OBJECT_GRADED/DRAPED place it.
+void head_offset(const LampHead& h, double dir_e, double dir_n, float angle_deg, double& de, double& dn);
+
+// `keep(lat, lon)` filters lamps (e.g. by radius). Appends to `out`. `head_of` gives the model's light
+// position for a rule (or !ok: a typical height is used, at the pole).
+void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, double)>& keep, std::vector<RoadLamp>& out, PlaceStats& st,
+                 const std::function<LampHead(const scen::LampRule&)>& head_of = nullptr);
 
 }  // namespace lg::lamps

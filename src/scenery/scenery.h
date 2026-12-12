@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #pragma once
 // Works out which road networks X-Plane really draws for a 1x1 degree tile on this machine:
 // scenery_packs.ini priority, overlay vs base mesh, sim/exclude_net, and library.txt

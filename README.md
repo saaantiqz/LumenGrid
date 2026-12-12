@@ -1,0 +1,60 @@
+# LumenGrid
+
+Street lights for every city in X-Plane 12, from up close to the horizon.
+
+**Built and optimized by Claude (Anthropic). Tested by saantiqz.**
+
+X-Plane draws street lamps only near the aircraft. LumenGrid adds the rest: lamps along the real roads of
+every city, out to the horizon, worldwide and with no extra downloads. It reads the road networks from the
+scenery already installed (including Global Scenery), applies X-Plane's own lamp rules, and puts each light
+on the head of the lamp model X-Plane would use. Up close it leaves X-Plane's own lamps, with their road
+lighting and glow, and takes over where they fade.
+
+Features:
+- regional mix of orange sodium and white LED lamps, from published conversion figures
+- lamps switching on gradually at dusk
+- late-night switch-off and dimming, where that is the real practice
+- a few failing and burned-out lamps
+- preloading during X-Plane's loading screen, so flights start fully lit
+- far lamps merged and streamed on background threads, about 0.3 ms of plugin time per frame
+
+User documentation: [release/README.txt](release/README.txt).
+
+## Requirements
+
+- X-Plane 12 (Vulkan), Windows 64-bit
+- To build: CMake 3.20+, Ninja or Visual Studio, MSVC (C++17), and the X-Plane SDK (XPLM 4.x)
+
+## Building
+
+```powershell
+cmake -S . -B build -G Ninja -DXPLANE_SDK="C:/XPlaneSDK" -DXPLANE_ROOT="C:/X-Plane 12"
+cmake --build build
+ctest --test-dir build
+```
+
+The plugin is written to `build/plugins/LumenGrid/win_x64/LumenGrid.xpl`. With X-Plane closed,
+`cmake --build build --target deploy` copies it to `<XPLANE_ROOT>/Resources/plugins/LumenGrid`.
+The C runtime is linked statically: no redistributables are needed.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/spike/spike_stream.cpp` | the plugin: tile streaming, level-of-detail tree, preload, night effects, menu, About window |
+| `src/spike/lamp_obj.*` | writes the lamp light objects (merging, dusk groups, night effects) |
+| `src/lamps/placer.*` | turns road chains and lamp rules into lamps; regional lamp mix and night policy |
+| `src/scenery/` | scenery pack order, library resolution, DSF and .net readers, own LZMA/7z decoder |
+| `src/common/` | geodesy, logging, PNG writer |
+| `tests/` | host-only tests (no X-Plane needed) |
+| `tools/` | development helpers (deploy, benchmark waiter, toolchain fetcher) |
+| `docs/` | research notes and measurements from development |
+
+All code is original. It reads X-Plane's scenery and library files but never changes anything in the
+X-Plane folder, the registry or other programs.
+
+## License
+
+GNU General Public License v3.0 or later: see [LICENSE](LICENSE). You may use, study, change and share
+LumenGrid; if you distribute a changed version, its full source must be shared under the same license,
+and the credits above must be kept.

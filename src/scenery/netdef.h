@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #pragma once
 // Reads the street-lamp rules out of an X-Plane road network (.net) file.
 // Written from Laminar's public "Vector Network (.net) File Format Specification".
@@ -22,6 +24,9 @@ struct LampRule {
     float off_start, off_end;
     float freq_lo = 0, freq_hi = 1;
     float prd[4] = {}, amp[4] = {};
+    float angle = 0;                 // clockwise rotation of the model from facing along the road (deg)
+    std::string obj;                 // library path of the model, and OBJECT_ALT alternatives
+    std::vector<std::string> alts;
 };
 
 struct RoadType {

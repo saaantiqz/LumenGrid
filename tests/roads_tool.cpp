@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 // Host tool: reads the road networks X-Plane draws around a point, places lamps, prints statistics
 // and renders a top-down PNG of the result. Read-only on the X-Plane folder.
 //   roads_tool <xplane_root> <lat> <lon> <radius_km> <out.png>

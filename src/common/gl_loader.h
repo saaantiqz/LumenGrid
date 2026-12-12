@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #pragma once
 // Minimal OpenGL function loader (no third-party code). Only what LumenGrid uses.
 #include <windows.h>

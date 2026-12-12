@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")  # static CRT: no redistributables
 
 set(XPLANE_SDK "C:/XPlaneSDK" CACHE PATH "X-Plane SDK root (CHeaders, Libraries)")
-set(XPLANE_ROOT "D:/SteamLibrary/steamapps/common/X-Plane 12" CACHE PATH "X-Plane 12 install (used only by the deploy target)")
+set(XPLANE_ROOT "C:/X-Plane 12" CACHE PATH "X-Plane 12 install (used only by the deploy target)")
 
 if(NOT EXISTS "${XPLANE_SDK}/CHeaders/XPLM/XPLMDefs.h")
   message(FATAL_ERROR "X-Plane SDK not found at ${XPLANE_SDK}")
@@ -19,7 +19,7 @@ target_include_directories(xplm INTERFACE "${XPLANE_SDK}/CHeaders/XPLM" "${XPLAN
 target_compile_definitions(xplm INTERFACE IBM=1 XPLM200=1 XPLM210=1 XPLM300=1 XPLM301=1 XPLM302=1 XPLM303=1 XPLM400=1 XPLM410=1 XPLM420=1)
 target_link_libraries(xplm INTERFACE "${XPLANE_SDK}/Libraries/Win/XPLM_64.lib" "${XPLANE_SDK}/Libraries/Win/XPWidgets_64.lib" opengl32)
 
-add_compile_options(/W4 /permissive- /utf-8 /Zc:__cplusplus /arch:AVX2 /EHsc)
+add_compile_options(/W4 /permissive- /utf-8 /Zc:__cplusplus /EHsc)
 add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
   set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)  # LTO (/GL + /LTCG)
@@ -46,22 +46,19 @@ target_include_directories(lg_common PUBLIC src)
 target_link_libraries(lg_common PUBLIC xplm lg_core)
 
 # ---- Checkpoint 3 test: lamps on the real roads (path B1, X-Plane photometric lights via XPLMInstance) ----
-# (src/spike/spike_b.cpp = the path-B B1/B2 comparison, kept for the record.)
-# (path A, src/spike/spike_a_modern3d.cpp, is kept for the record: X-Plane 12.4.4 never calls Modern3D.)
-# (src/spike/spike_roads.cpp = fixed-area LA test with modes G/H, kept for the record.)
-add_library(LumenGridSpike SHARED src/spike/spike_stream.cpp)
-target_link_libraries(LumenGridSpike PRIVATE lg_common)
-set_target_properties(LumenGridSpike PROPERTIES
-  OUTPUT_NAME "LumenGridSpike" SUFFIX ".xpl" PREFIX ""   # win_x64 layout: <folder>/win_x64/<folder>.xpl
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/LumenGridSpike/win_x64"
-  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/LumenGridSpike/win_x64")
-target_link_options(LumenGridSpike PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+add_library(LumenGrid SHARED src/spike/spike_stream.cpp)
+target_link_libraries(LumenGrid PRIVATE lg_common)
+set_target_properties(LumenGrid PROPERTIES
+  OUTPUT_NAME "LumenGrid" SUFFIX ".xpl" PREFIX ""   # win_x64 layout: <folder>/win_x64/<folder>.xpl
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/LumenGrid/win_x64"
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/LumenGrid/win_x64")
+target_link_options(LumenGrid PRIVATE /DEBUG /OPT:REF /OPT:ICF)
 
 # Copies the built plugin folder into X-Plane's plugins folder (X-Plane must be closed).
-add_custom_target(deploy_spike
-  COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/plugins/LumenGridSpike" "${XPLANE_ROOT}/Resources/plugins/LumenGridSpike"
-  DEPENDS LumenGridSpike
-  COMMENT "Deploying LumenGridSpike to ${XPLANE_ROOT}/Resources/plugins")
+add_custom_target(deploy
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/plugins/LumenGrid" "${XPLANE_ROOT}/Resources/plugins/LumenGrid"
+  DEPENDS LumenGrid
+  COMMENT "Deploying LumenGrid to ${XPLANE_ROOT}/Resources/plugins")
 
 # ---- Tests (host-only, no X-Plane needed) ----
 enable_testing()

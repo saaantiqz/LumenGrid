@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #pragma once
 // Minimal PNG writer (8-bit RGBA, stored deflate blocks). Original code, no dependencies.
 #include <cstdint>

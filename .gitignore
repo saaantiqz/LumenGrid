@@ -1,3 +1,5 @@
 build/
 *.user
 
+release/*.zip
+old_install/

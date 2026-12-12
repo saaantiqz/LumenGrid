@@ -1,0 +1,90 @@
+LumenGrid 1.0.0
+Street lights for every city in X-Plane 12, from up close to the horizon.
+Built and optimized by Claude (Anthropic). Tested by saantiqz.
+
+
+WHAT IT DOES
+------------
+X-Plane draws street lamps only near you. LumenGrid adds the rest: lamps along
+the real roads of every city, out to the horizon. A city at night looks like a
+city from the air, not a small lit patch in the dark.
+
+- Works worldwide, with no extra downloads. It reads the roads from the scenery
+  you already have, including X-Plane's Global Scenery.
+- X-Plane's own lamps stay up close, so you keep their road lighting and glow.
+  LumenGrid takes over where they fade out.
+- Regional lamp colours: the real mix of orange sodium lamps and white LEDs for
+  each region, based on published conversion figures (e.g. London mostly LED,
+  Germany and France still partly sodium).
+- Lamps switch on gradually at dusk.
+- Late at night (00:30-05:00 local), where it is the real practice, some small
+  streets go dark (France, UK, Germany...) and some LEDs dim (UK, Scandinavia...).
+- A few failing lamps flicker on and off, and a few are burned out.
+- Lamps load during X-Plane's loading screen, so a flight starts fully lit.
+  The loading screen takes a little longer the first time in a new area
+  (Windows may briefly say "Not responding": that is normal, just wait).
+- Ground lights only: no sky glow or cloud lighting. Works alongside YALP,
+  ToLiss Photon and other lighting add-ons.
+
+
+REQUIREMENTS
+------------
+- X-Plane 12 (Vulkan), Windows 64-bit
+- Nothing else to install
+
+
+INSTALL
+-------
+1. Copy the "LumenGrid" folder into:
+      X-Plane 12\Resources\plugins\
+   so you end up with:
+      X-Plane 12\Resources\plugins\LumenGrid\win_x64\LumenGrid.xpl
+2. Start X-Plane.
+
+LumenGrid changes nothing in X-Plane's own files, the registry or Windows.
+It writes temporary lamp files inside its own folder (LumenGrid\generated)
+and deletes them when you fly away.
+
+To uninstall, delete the LumenGrid folder.
+
+
+IN THE SIM
+----------
+Plugins > LumenGrid:
+- Lamps: ON / OFF     turn the extra lamps on or off at any time
+- Run benchmark       measures what LumenGrid costs on your PC (75 s, hands
+                      off); the result is written to X-Plane's Log.txt
+- About LumenGrid     what the plugin does, and credits
+
+
+PERFORMANCE
+-----------
+Measured over Los Angeles at night, 2,000 m, about 260,000 lights in view out
+to 190 km (i5-10400F, RX 9060 XT, 1080p):
+- LumenGrid's own work: about 0.3 ms per frame
+- X-Plane drawing the extra lights: about +10 ms of CPU per frame in clear
+  air, less in haze
+- RAM: about 300 MB over a big city
+
+How it stays light: lamps far away are merged (one light stands for many
+lamps you could not tell apart), detail follows distance in steps chosen by
+the plugin, only what is within your horizon is loaded, and all the heavy
+work runs on background threads. Doing the same the simplest way (one big
+file, X-Plane choosing the detail) measured about 4x more CPU; giving every
+lamp its own glow measured about 30x more.
+
+
+LICENSE
+-------
+LumenGrid is free software under the GNU General Public License v3.0 or later.
+You may use, share and change it; if you share a changed version, you must
+publish its full source under the same license and keep the credits.
+Source code: (link to be added)
+
+
+CREDITS
+-------
+Built and optimized by Claude (Anthropic).
+Tested by saantiqz.
+All code is original. No files from X-Plane or other add-ons are copied or
+modified.

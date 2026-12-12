@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 // Unit tests: DSF network reader (synthetic file), .net lamp-rule parser, lamp placer, noise equalisation.
 #include "lamps/placer.h"
 #include "scenery/dsf.h"
@@ -200,6 +202,18 @@ int main(int argc, char** argv) {
         for (auto m : {la, moscow, london, rome, berlin, tokyo}) CHECK(m.res_hps + m.res_3000 + m.res_cool <= 1.0f && m.hwy_hps <= 1.0f);
     }
     CHECK(scen::lamp_kind_for("lib/street/streetlights/HighwayRampLight_01.obj") == scen::LAMP_HIGHWAY);
+    // --- lamp head on the arm: road heading north, lamp on the left turned 90 deg clockwise (X-Plane's
+    // residential rule): the head (2.64 m forward in the model) hangs out to the east, over the road.
+    {
+        lamps::LampHead h{0.0f, 7.56f, -2.64f, true};
+        double de, dn;
+        lamps::head_offset(h, 0.0, 1.0, 90.0f, de, dn);
+        CHECK(std::abs(de - 2.64) < 0.01 && std::abs(dn) < 0.01);
+        lamps::head_offset(h, 0.0, 1.0, -90.0f, de, dn);   // right-side rule: towards the west, over the road
+        CHECK(std::abs(de + 2.64) < 0.01 && std::abs(dn) < 0.01);
+        lamps::head_offset(h, 1.0, 0.0, 0.0f, de, dn);     // no turn: along the road
+        CHECK(std::abs(de - 2.64) < 0.01 && std::abs(dn) < 0.01);
+    }
 
     std::printf(g_fail ? "scenery: %d failures\n" : "scenery: all passed\n", g_fail);
     return g_fail ? EXIT_FAILURE : EXIT_SUCCESS;

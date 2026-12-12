@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 // Unit tests for src/common/geo.h (no framework; exits non-zero on failure).
 #include "common/geo.h"
 

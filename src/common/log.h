@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #pragma once
 // Logging to X-Plane's Log.txt. LumenGrid is built and optimized by Claude.
 #include <cstdarg>

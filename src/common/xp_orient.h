@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #pragma once
 // Heading/pitch/roll for XPLMInstance placement, from a rotation matrix.
 // Convention (classic X-Plane object drawing): R = Ry(-heading) * Rx(pitch) * Rz(-roll),

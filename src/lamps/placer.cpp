@@ -1,4 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #include "lamps/placer.h"
+
+#include <cstdio>
+#include <cstring>
 
 #include <algorithm>
 #include <array>
@@ -118,7 +123,36 @@ float freq_noise(double x, double y, const float prd[4], const float amp[4]) {
     return (k + f) / 256.0f;
 }
 
-void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, double)>& keep, std::vector<RoadLamp>& out, PlaceStats& st) {
+LampHead read_lamp_head(const std::string& obj_path) {
+    LampHead h;
+    FILE* f = std::fopen(obj_path.c_str(), "rb");
+    if (!f) return h;
+    char line[512];
+    while (std::fgets(line, sizeof line, f)) {
+        char kw[32], name[128];
+        float x, y, z;
+        if (std::sscanf(line, " %31s %127s %f %f %f", kw, name, &x, &y, &z) == 5 &&
+            (!std::strcmp(kw, "LIGHT_NAMED") || !std::strcmp(kw, "LIGHT_PARAM") || !std::strcmp(kw, "LIGHT_CUSTOM"))) {
+            h = {x, y, z, true};
+            break;
+        }
+    }
+    std::fclose(f);
+    return h;
+}
+
+void head_offset(const LampHead& h, double fe, double fn, float angle_deg, double& de, double& dn) {
+    // Road direction f and its right r; the model's forward turns clockwise (towards r) by the angle.
+    double re = fn, rn = -fe;
+    double a = angle_deg * 3.14159265358979 / 180.0, c = std::cos(a), s = std::sin(a);
+    double f2e = fe * c + re * s, f2n = fn * c + rn * s;    // model forward (-z)
+    double r2e = re * c - fe * s, r2n = rn * c - fn * s;    // model right (+x)
+    de = f2e * -h.z + r2e * h.x;
+    dn = f2n * -h.z + r2n * h.x;
+}
+
+void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, double)>& keep, std::vector<RoadLamp>& out, PlaceStats& st,
+                 const std::function<LampHead(const scen::LampRule&)>& head_of) {
     constexpr double kDegLat = 110574.0;  // metres per degree of latitude (mid-latitude average)
     std::vector<double> px, py, cum;
     for (const scen::Chain& c : tn.dsf.chains) {
@@ -145,6 +179,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
 
         for (size_t ri = 0; ri < rt->lamps.size(); ++ri) {
             const scen::LampRule& r = rt->lamps[ri];
+            const LampHead head = head_of ? head_of(r) : LampHead{};
             uint32_t h = hash32(chain_seed + (uint32_t)ri * 0x2545F491u);
             double s = r.off_start;
             size_t seg = 0;
@@ -159,16 +194,18 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                     x += dy / dl * r.lateral;
                     y += -dx / dl * r.lateral;
                 }
+                double hx = 0, hy = 0;  // the light hangs out from the pole on the lamp's arm
+                if (head.ok && dl > 1e-6) head_offset(head, dx / dl, dy / dl, r.angle, hx, hy);
                 ++st.candidates;
                 float n = freq_noise(x, y, r.prd, r.amp);
                 if (n >= r.freq_lo && n < r.freq_hi) {
-                    double lat = lat0 + y / kDegLat, lon = lon0 + x / kx;
+                    double lat = lat0 + (y + hy) / kDegLat, lon = lon0 + (x + hx) / kx;
                     if (keep(lat, lon)) {
                         RoadLamp L{};
                         L.lat = lat;
                         L.lon = lon;
                         L.kind = (uint8_t)r.kind;
-                        L.head_m = r.kind == scen::LAMP_HIGHWAY ? 12.5f : r.kind == scen::LAMP_PRIMARY ? 10.0f : 8.5f;
+                        L.head_m = head.ok ? head.y : r.kind == scen::LAMP_HIGHWAY ? 12.5f : r.kind == scen::LAMP_PRIMARY ? 10.0f : 8.5f;
                         // Lamp technology by ~2 km district (cities converted in batches, so it comes in patches),
                         // in the region's proportions; per-lamp brightness spread; a few lamps are out.
                         uint32_t d = hash2((int32_t)std::floor(x / 2000.0), (int32_t)std::floor(y / 2000.0), 0xD157u + (uint32_t)lat0 * 131u + (uint32_t)lon0);

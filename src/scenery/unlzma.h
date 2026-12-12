@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #pragma once
 // Minimal reader for single-file 7-Zip archives compressed with plain LZMA, which is how X-Plane ships
 // its Global Scenery DSFs. Written from the public 7z format notes and LZMA specification.

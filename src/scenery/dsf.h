@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #pragma once
 // Reader for X-Plane DSF files: header properties and road-network chains only.
 // Written from Laminar Research's public DSF specification. No X-Plane dependency.

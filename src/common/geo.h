@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #pragma once
 // WGS84 geodesy helpers (double precision). Header-only, no X-Plane dependency (unit-tested).
 #include <cmath>

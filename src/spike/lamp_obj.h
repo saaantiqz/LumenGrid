@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #pragma once
 // Writes lamp chunks as X-Plane OBJ8 files for the path-B spike.
 //  B1: one LIGHT_PARAM spot_params_bb_pm (photometric, candela) per lamp.
