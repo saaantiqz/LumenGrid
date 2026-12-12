@@ -15,17 +15,19 @@ RegionMix region_mix(double lat, double lon) {
         {33.0, 35.0, -119.5, -116.5, {0.05f, 0.10f, 0.05f, 0.40f, "Los Angeles (98% LED)"}},
         {40.4, 41.0, -74.3, -73.6, {0.08f, 0.04f, 0.05f, 0.50f, "New York City (LED 4000 K programme)"}},
         {41.6, 42.1, -88.0, -87.5, {0.10f, 0.05f, 0.05f, 0.50f, "Chicago (LED programme)"}},
-        {24.0, 72.0, -170.0, -52.0, {0.30f, 0.15f, 0.20f, 0.55f, "USA/Canada"}},
+        {24.0, 72.0, -170.0, -52.0, {0.30f, 0.15f, 0.20f, 0.40f, "USA/Canada"}},
         {5.0, 24.0, -118.0, -60.0, {0.55f, 0.10f, 0.15f, 0.65f, "Mexico/Central America/Caribbean"}},
         {-56.0, 13.0, -82.0, -34.0, {0.50f, 0.15f, 0.20f, 0.60f, "South America"}},
-        {49.8, 61.0, -11.0, 2.0, {0.25f, 0.35f, 0.05f, 0.35f, "UK/Ireland"}},
+        {51.28, 51.70, -0.52, 0.34, {0.05f, 0.40f, 0.05f, 0.12f, "London (boroughs nearly all LED)"}},
+        {49.8, 61.0, -11.0, 2.0, {0.15f, 0.40f, 0.05f, 0.20f, "UK/Ireland"}},
         {36.0, 45.8, 6.6, 19.0, {0.20f, 0.20f, 0.10f, 0.40f, "Italy"}},
-        {45.5, 55.5, 2.5, 17.0, {0.40f, 0.35f, 0.05f, 0.50f, "Germany/Benelux/Alps"}},
-        {36.0, 51.5, -10.0, 8.0, {0.35f, 0.45f, 0.00f, 0.50f, "France/Iberia"}},
+        {45.5, 55.5, 2.5, 17.0, {0.50f, 0.30f, 0.05f, 0.55f, "Germany/Benelux/Alps"}},
+        {36.0, 51.5, -10.0, 8.0, {0.45f, 0.40f, 0.00f, 0.50f, "France/Iberia"}},
         {55.0, 71.5, 4.0, 32.0, {0.25f, 0.35f, 0.05f, 0.40f, "Scandinavia/Baltic"}},
+        {22.5, 26.5, 51.0, 56.5, {0.15f, 0.05f, 0.40f, 0.30f, "UAE/Qatar (large LED programmes)"}},
         {12.0, 42.0, 34.0, 63.0, {0.40f, 0.05f, 0.30f, 0.55f, "Middle East"}},
         {5.0, 37.0, 63.0, 98.0, {0.25f, 0.05f, 0.55f, 0.50f, "South Asia (national LED programme)"}},
-        {30.0, 46.0, 124.5, 146.0, {0.15f, 0.25f, 0.35f, 0.50f, "Japan/Korea"}},
+        {30.0, 46.0, 124.5, 146.0, {0.10f, 0.25f, 0.35f, 0.40f, "Japan/Korea"}},
         {18.0, 54.0, 98.0, 135.0, {0.35f, 0.05f, 0.40f, 0.60f, "China"}},
         {35.0, 72.0, 17.0, 180.0, {0.70f, 0.05f, 0.10f, 0.80f, "Eastern Europe/Russia/Central Asia"}},
         {-11.0, 23.0, 92.0, 141.0, {0.45f, 0.05f, 0.30f, 0.60f, "South-East Asia"}},
@@ -35,6 +37,20 @@ RegionMix region_mix(double lat, double lon) {
     for (const Box& b : kBoxes)
         if (lat >= b.s && lat < b.n && lon >= b.w && lon < b.e) return b.m;
     return {0.50f, 0.10f, 0.15f, 0.60f, "elsewhere"};
+}
+
+NightPolicy night_policy(double lat, double lon) {
+    struct Box { double s, n, w, e; NightPolicy p; };
+    static const Box kBoxes[] = {
+        {49.8, 61.0, -11.0, 2.0, {0.15f, 0.50f}},     // UK/Ireland
+        {41.0, 51.2, -5.5, 8.3, {0.35f, 0.20f}},      // France
+        {45.5, 55.5, 2.5, 17.0, {0.15f, 0.30f}},      // Germany/Benelux/Alps
+        {55.0, 71.5, 4.0, 32.0, {0.05f, 0.35f}},      // Scandinavia/Baltic
+        {-48.0, -10.0, 112.0, 179.0, {0.0f, 0.10f}},  // Australia/New Zealand
+    };
+    for (const Box& b : kBoxes)
+        if (lat >= b.s && lat < b.n && lon >= b.w && lon < b.e) return b.p;
+    return {0.0f, 0.0f};
 }
 
 namespace {

@@ -196,7 +196,7 @@ int main(int argc, char** argv) {
         auto rome = lamps::region_mix(41.9, 12.5), berlin = lamps::region_mix(52.5, 13.4), tokyo = lamps::region_mix(35.7, 139.7);
         CHECK(la.res_hps < 0.1f && moscow.res_hps > 0.6f);
         CHECK(std::string(rome.name) == "Italy" && std::string(berlin.name).find("Germany") == 0 && std::string(tokyo.name) == "Japan/Korea");
-        CHECK(std::string(london.name) == "UK/Ireland");
+        CHECK(std::string(london.name).rfind("London", 0) == 0);
         for (auto m : {la, moscow, london, rome, berlin, tokyo}) CHECK(m.res_hps + m.res_3000 + m.res_cool <= 1.0f && m.hwy_hps <= 1.0f);
     }
     CHECK(scen::lamp_kind_for("lib/street/streetlights/HighwayRampLight_01.obj") == scen::LAMP_HIGHWAY);

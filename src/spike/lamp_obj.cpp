@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 
 namespace lg::spike {
@@ -127,6 +129,69 @@ bool write_lod_lights_obj_dusk(const std::string& path, const std::vector<LodLev
             if (any) std::fprintf(f, "ANIM_end\n");
         }
     }
+    return std::fclose(f) == 0;
+}
+
+bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& levels, const LightFx& fx, FxCounts* counts) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    FxCounts cnt;
+    auto unit = [](uint32_t h) { return (h >> 8) * (1.0f / 16777216.0f); };
+    struct Item { LodLight l; float cd; };
+    // Block key: dusk group, night mode (0 always, 1 off at night, 2 shown by day/evening only, 3 shown at
+    // night only), flicker phase bucket (-1 none).
+    std::map<std::tuple<int, int, int>, std::vector<Item>> blocks;
+    std::fprintf(f, "I\n800\nOBJ\n\nTEXTURE lamp_alb.png\nPOINT_COUNTS 0 0 0 0\n");
+    for (const LodLevel& lv : levels) {
+        blocks.clear();
+        for (const LodLight& l : lv.lights) {
+            int g = fx.dusk_dataref ? dusk_group(l) : 0;
+            float drift = 1.0f + ((pos_hash(l, 0xC0105u) & 1023) / 1023.0f - 0.5f) * 0.08f;
+            LodLight c = l;
+            c.g = std::min(1.0f, l.g * drift);
+            c.b = std::min(1.0f, l.b * drift);
+            const bool sodium = l.b < 0.3f, led = !sodium;
+            int flick = -1;
+            if (fx.flicker && fx.flicker_dataref && unit(pos_hash(l, 0xF11Cu)) < (sodium ? 1.0f / 300 : 1.0f / 1000)) {
+                flick = (int)(unit(pos_hash(l, 0xF4A5u)) * 14);  // phase in steps of 0.05 over 0..0.7
+                ++cnt.flicker;
+            }
+            int mode = 0;
+            if (fx.night_dataref) {
+                if (l.cd < 20000.0f && unit(pos_hash(l, 0x0FF5u)) < fx.night_off) mode = 1;
+                else if (led && unit(pos_hash(l, 0xD1A1u)) < fx.night_dim) mode = 2;
+            }
+            blocks[{g, mode, flick}].push_back({c, l.cd});
+            ++cnt.lights;
+            if (mode == 1) ++cnt.night_off;
+            if (mode == 2) {
+                blocks[{g, 3, flick}].push_back({c, l.cd * fx.dim_factor});
+                ++cnt.dimmed;
+            }
+        }
+        std::fprintf(f, "\nATTR_LOD %.0f %.0f\n", lv.near_m, lv.far_m);
+        for (auto& [key, items] : blocks) {
+            auto [g, mode, flick] = key;
+            int depth = 0;
+            if (fx.dusk_dataref) { std::fprintf(f, "ANIM_begin\nANIM_hide -1 %.4f %s\n", (g + 0.5) / kDuskGroups, fx.dusk_dataref); ++depth; }
+            if (mode == 1 || mode == 2) { std::fprintf(f, "ANIM_begin\nANIM_hide 0.5 9 %s\n", fx.night_dataref); ++depth; }
+            if (mode == 3) { std::fprintf(f, "ANIM_begin\nANIM_hide -9 0.5 %s\n", fx.night_dataref); ++depth; }
+            if (flick >= 0) { std::fprintf(f, "ANIM_begin\nANIM_hide %.3f %.3f %s\n", flick * 0.05, flick * 0.05 + 0.3, fx.flicker_dataref); ++depth; }
+            for (const Item& it : items) {
+                const LodLight& l = it.l;
+                if (fx.aim) {
+                    // Width: the omni share of a directional billboard. Interpolated by warmth (blue channel) so
+                    // merged mixed lights land in between.
+                    float hps = std::clamp((0.42f - l.b) / 0.24f, 0.0f, 1.0f);
+                    std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 1 0 %.2f\n", l.x, l.y, l.z, l.r, l.g, l.b, it.cd,
+                                 0.25f + 0.45f * hps);
+                } else
+                    std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 0 0 1\n", l.x, l.y, l.z, l.r, l.g, l.b, it.cd);
+            }
+            while (depth--) std::fprintf(f, "ANIM_end\n");
+        }
+    }
+    if (counts) *counts = cnt;
     return std::fclose(f) == 0;
 }
 

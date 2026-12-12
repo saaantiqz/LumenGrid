@@ -207,6 +207,36 @@ int main(int argc, char** argv) {
         CHECK(txt.find("ATTR_LOD 750 1000000") != std::string::npos && txt.find("ANIM_hide -1 0.8750 lumengrid/spike/dusk") != std::string::npos);
     }
 
+    // --- night effects: balanced animation blocks, shares as asked, dimmed copies at the dim factor
+    {
+        std::vector<lg::spike::LodLight> ls;
+        for (int i = 0; i < 6000; ++i) {
+            bool sodium = i % 2;
+            ls.push_back({(float)(i % 80) * 23.0f, 8.0f, (float)(i / 80) * 27.0f, 1.0f, sodium ? 0.463f : 0.82f, sodium ? 0.176f : 0.64f, 15000.0f});
+        }
+        lg::spike::LightFx fx;
+        fx.dusk_dataref = "d";
+        fx.night_dataref = "n";
+        fx.flicker_dataref = "f";
+        fx.night_off = 0.3f;
+        fx.night_dim = 0.5f;
+        fx.flicker = true;
+        lg::spike::FxCounts fc;
+        CHECK(lg::spike::write_lights_fx(tmp + "t_fx.obj", {{0, 1000000, ls}}, fx, &fc));
+        CHECK(fc.lights == ls.size());
+        CHECK(fc.night_off > 1500 && fc.night_off < 2100);                // ~30 % of all
+        CHECK(fc.dimmed > 1000 && fc.dimmed < 1450);                      // ~50 % of the LED lights not switched off
+        CHECK(fc.flicker >= 5 && fc.flicker <= 25);                       // ~3000/300 + 3000/1000
+        FILE* f = std::fopen((tmp + "t_fx.obj").c_str(), "rb");
+        std::string txt;
+        if (f) { char b[4096]; size_t n; while ((n = std::fread(b, 1, sizeof b, f)) > 0) txt.append(b, n); std::fclose(f); }
+        auto count = [&](const char* w) { size_t c = 0; for (size_t p = 0; (p = txt.find(w, p)) != std::string::npos; ++p) ++c; return c; };
+        CHECK(count("ANIM_begin") == count("ANIM_end"));
+        CHECK(count("LIGHT_PARAM") == ls.size() + fc.dimmed);
+        CHECK(count("7500cd") >= fc.dimmed);                              // dimmed copies at half intensity
+        CHECK(count(" 0 1 0 0.25") > 0 && count(" 0 1 0 0.70") > 0);       // LED aimed narrower than sodium (when aim is on)
+    }
+
     std::printf(g_fail ? "spike_b: %d failures\n" : "spike_b: all passed\n", g_fail);
     return g_fail ? EXIT_FAILURE : EXIT_SUCCESS;
 }

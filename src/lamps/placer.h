@@ -27,6 +27,11 @@ float freq_noise(double x_m, double y_m, const float prd[4], const float amp[4])
 // docs/01-research-spike.md section 3). Residential: HPS, LED 3000 K, cool LED 5000-5700 K, rest LED 4000 K. Highways: HPS, rest LED 4000 K.
 struct RegionMix { float res_hps, res_3000, res_cool, hwy_hps; const char* name; };  // rest of LED: 4000 K
 RegionMix region_mix(double lat, double lon);
+// Late-night practice (about 00:30-05:00 local): share of small-street lamps switched off (part-night lighting,
+// common in French communes and parts of Germany and the UK) and share of LED lamps dimmed (UK councils,
+// northern Europe). Rough 2026 estimates.
+struct NightPolicy { float off, dim; };
+NightPolicy night_policy(double lat, double lon);
 
 // `keep(lat, lon)` filters lamps (e.g. by radius). Appends to `out`.
 void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, double)>& keep, std::vector<RoadLamp>& out, PlaceStats& st);

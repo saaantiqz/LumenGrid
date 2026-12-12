@@ -57,6 +57,25 @@ constexpr int kDuskGroups = 4;
 int dusk_group(const LodLight& l);
 bool write_lod_lights_obj_dusk(const std::string& path, const std::vector<LodLevel>& levels, const char* dusk_dataref);
 
+// Night effects, all driven by per-instance datarefs (null = effect off):
+//  - aim: lights face up (what an aircraft sees is the lit road and the lamp from above). LED full-cutoff
+//    heads fade towards the horizon (billboard width 0.25), sodium drop-lens heads stay more omni (0.7).
+//  - late-night switch-off: `night_off` of small-street lights (< 20,000 cd, i.e. single residential lamps)
+//    hide while night_dataref > 0.5.
+//  - late-night dimming: `night_dim` of LED lights are written twice, full and at dim_factor, and swap on night_dataref.
+//  - flicker: with `flicker` set, ~1/300 of sodium and ~1/1000 of LED lights hide for 30 % of a cycle
+//    (flicker_dataref runs 0..1), each with its own phase, like failing lamps cycling.
+struct LightFx {
+    const char* dusk_dataref = nullptr;
+    const char* night_dataref = nullptr;
+    const char* flicker_dataref = nullptr;
+    float night_off = 0, night_dim = 0, dim_factor = 0.5f;
+    bool flicker = false;
+    bool aim = true;
+};
+struct FxCounts { size_t lights = 0, night_off = 0, dimmed = 0, flicker = 0; };
+bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& levels, const LightFx& fx, FxCounts* counts = nullptr);
+
 // Sub-pixel merging: lamps falling in the same horizontal cell of `cell_m` metres become one light at
 // their intensity-weighted centroid, with the summed intensity and weighted colour (light is conserved).
 // cell_m <= 0 keeps every lamp.

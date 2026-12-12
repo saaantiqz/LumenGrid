@@ -44,6 +44,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <chrono>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -85,6 +86,10 @@ constexpr int kMaxInFlight = 6;
 // Dusk switch-on: photocells turn lamps on one by one around sunset. Published value = share of switch-on
 // groups that are on (0, 1/4, ..., 1); objects hide group k while it is <= (k + 0.5) / 4.
 constexpr const char* kDuskDataref = "lumengrid/spike/dusk";
+constexpr const char* kNightDataref = "lumengrid/spike/night";      // 1 during late-night hours (switch-off, dimming)
+constexpr const char* kFlickerDataref = "lumengrid/spike/flicker";  // 0..1 sawtooth driving failing lamps
+constexpr double kNightStartH = 0.5, kNightEndH = 5.0;              // local time
+constexpr double kFlickerCycleS = 40.0;
 constexpr double kDuskStartDeg = 1.5, kDuskFullDeg = -3.0;  // sun elevation: first lamps on, all on
 
 // ---- small helpers ------------------------------------------------------------------------------
@@ -126,6 +131,10 @@ struct TileWork {
     std::vector<float> lat_h;
     size_t probed = 0, probe_miss = 0;
     std::vector<CellBuild> cells;
+    // Main-thread setup of the built tile, a slice per frame: cells made so far and the tree links.
+    size_t setup_i = 0;
+    std::vector<int> cell_of;
+    std::vector<std::vector<int>> kids;
 };
 
 struct Cell {
@@ -138,6 +147,7 @@ struct Cell {
     std::shared_ptr<const Lights> src;
     uint8_t fstate[kNumBands] = {};  // 0 none, 1 queued, 2 written, 3 failed
     uint32_t lights[kNumBands] = {};
+    bool flick[kNumBands] = {};
     XPLMObjectRef obj[kNumBands] = {};
     bool loading[kNumBands] = {};
     int want = -1, cur = -1, tgt = -1;
@@ -150,7 +160,7 @@ struct Cell {
 std::vector<Cell> g_cells;
 std::vector<int> g_free_cells;
 
-enum TileState { T_QUEUED, T_READING, T_PROBE, T_BUILDING, T_READY, T_EMPTY };
+enum TileState { T_QUEUED, T_READING, T_PROBE, T_BUILDING, T_SETUP, T_READY, T_EMPTY };
 struct Node { int cell = -1; bool sub = false, kids_live = false; std::vector<Node> kids; };  // kids_live: a child may still show something
 struct Tile {
     int lat = 0, lon = 0;
@@ -176,10 +186,11 @@ struct Job {
     int cell = -1, band = -1;
     std::shared_ptr<const Lights> src;
     float cell_m = 0, lod_near = 0;
+    lamps::NightPolicy night{};
     std::string path;
     // results
     bool ok = false;
-    uint32_t count = 0;
+    uint32_t count = 0, flick = 0;
 };
 std::mutex g_mx;
 std::condition_variable g_cv;
@@ -335,7 +346,19 @@ void job_write(Job& j) {
     const Lights* use = &in;
     if (j.cell_m > 0) { merged = spike::merge_lights(in, j.cell_m); use = &merged; }
     std::vector<spike::LodLevel> one = {{j.lod_near, 1000000, *use}};
-    j.ok = spike::write_lod_lights_obj_dusk(j.path, one, kDuskDataref);
+    spike::LightFx fx;
+    fx.dusk_dataref = kDuskDataref;
+    fx.night_dataref = kNightDataref;
+    fx.flicker_dataref = kFlickerDataref;
+    fx.night_off = j.night.off;
+    fx.night_dim = j.night.dim;
+    fx.flicker = j.band == 0;  // single lamps only: a merged far light is many lamps
+    // Aiming tested 2026-12-11: X-Plane's directional falloff is far stronger than its notes suggest; from 2,000 m
+    // most of the city is seen at a shallow angle and the far lamps faded. Off: lamps shine evenly again.
+    fx.aim = false;
+    spike::FxCounts fc;
+    j.ok = spike::write_lights_fx(j.path, one, fx, &fc);
+    j.flick = (uint32_t)fc.flicker;
     j.count = (uint32_t)use->size();
 }
 
@@ -399,9 +422,16 @@ void worker_main(int id) {
 // ---- main-thread state --------------------------------------------------------------------------
 XPLMProbeRef g_probe = nullptr;
 XPLMFlightLoopID g_loop = nullptr;
+XPLMDataRef dr_px, dr_py, dr_pz;  // aircraft local position (the view is not placed yet while X-Plane loads)
+double g_cx = 0, g_cy = 0, g_cz = 0;  // where lamps are chosen from: the camera, or the aircraft during preload
+bool g_preload_pending = false;
+double g_pre_lat = 0, g_pre_lon = 0, g_pre_t = -1e18;  // where and when the last preload ran
+bool g_pre_redone = false;
 XPLMDataRef dr_zulu, dr_gpu, dr_vx, dr_vy, dr_vz, dr_lat_ref, dr_lon_ref, dr_sun, dr_xp_lights, dr_dusk_own;
-float g_dusk = 1.0f;  // published value
-float dusk_get(void*) { return g_dusk; }
+float g_fx[3] = {1.0f, 0.0f, 0.0f};  // dusk, night, flicker: the values every instance gets
+float& g_dusk = g_fx[0];
+float fx_get(void* ref) { return g_fx[(intptr_t)ref]; }
+XPLMDataRef dr_night_own = nullptr, dr_flicker_own = nullptr, dr_local_time = nullptr, dr_run_time = nullptr;
 // Per-step plugin time for the status line (sum and max over the window, microseconds).
 enum { S_TILES, S_DONE, S_PROBE, S_WALK, S_LOAD, S_UNLOAD, kSteps };
 double g_step_sum[kSteps] = {}, g_step_max[kSteps] = {};
@@ -414,6 +444,8 @@ double g_ref_x = NAN, g_ref_y = 0, g_ref_z = 0;
 double g_last_tile_update = 0;
 uint32_t g_frame = 0;
 int g_loads_pending = 0, g_loads_failed = 0;
+bool g_sync_load = false;
+int g_pose_budget = 0;  // pose precomputes left this frame  // preload while X-Plane loads: objects load at once, not in the background
 size_t g_loads_done = 0, g_unloads = 0, g_writes_done = 0, g_swaps = 0, g_tiles_built = 0, g_unload_cursor = 0;
 double g_probe_ms = 0;
 
@@ -531,6 +563,7 @@ void ensure(int ci, int b) {
         j.src = c.src;
         j.cell_m = kBands[b].cell_m > c.premerge ? kBands[b].cell_m : 0.0f;
         j.lod_near = b <= 1 ? kXpLampLodM : 0.0f;  // within ~4 km: hand the closest ring to X-Plane's own lamps
+        j.night = lamps::night_policy(c.lat, c.lon);
         char suffix[16];
         std::snprintf(suffix, sizeof suffix, "_%d.obj", b);
         j.path = g_gen_dir + c.path + suffix;
@@ -538,7 +571,9 @@ void ensure(int ci, int b) {
     } else if (c.fstate[b] == 2 && !c.obj[b] && !c.loading[b]) {
         g_load_reqs.push_back({c.near_m, ci, b});
     }
-    if (c.fstate[b] == 2 && !c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }  // ready before it is shown
+    // Ready before it is shown, but at most ~150 per frame: each costs 7 coordinate conversions, and a big
+    // detail switch asked for thousands at once (walk spikes up to ~13 ms). apply() does any still missing.
+    if (c.fstate[b] == 2 && !c.pose_ok && (g_sync_load || g_pose_budget-- > 0)) { c.pose = cell_pose(c); c.pose_ok = true; }
 }
 
 // Loaded band to show: the wanted one, else the nearest coarser, else the nearest finer.
@@ -603,10 +638,10 @@ void apply(Node& n) {
         c.cur = tgt;
         if (c.cur >= 0) {
             if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
-            const char* drefs[] = {kDuskDataref, nullptr};
+            const char* drefs[] = {kDuskDataref, kNightDataref, kFlickerDataref, nullptr};
             c.inst = XPLMCreateInstance(c.obj[c.cur], drefs);
             XPLMInstanceSetAutoShift(c.inst);
-            XPLMInstanceSetPositionDouble(c.inst, &c.pose, &g_dusk);
+            XPLMInstanceSetPositionDouble(c.inst, &c.pose, g_fx);
         }
         ++g_swaps;
     }
@@ -618,8 +653,9 @@ void apply(Node& n) {
 
 void select_lamps() {
     double t_sel0 = qpc_us();
-    double cx = XPLMGetDataf(dr_vx), cy = XPLMGetDataf(dr_vy), cz = XPLMGetDataf(dr_vz);
+    double cx = g_cx, cy = g_cy, cz = g_cz;
     g_load_reqs.clear();
+    g_pose_budget = 150;
     for (auto& [k, t] : g_tiles) {
         if (t.state != T_READY || t.root.cell < 0) continue;
         visit(t.root.cell, cx, cy, cz);
@@ -640,7 +676,8 @@ void select_lamps() {
         std::string p = g_rel_gen + c.path + suffix;
         for (auto& ch : p)
             if (ch == '\\') ch = '/';
-        XPLMLoadObjectAsync(p.c_str(), loaded_cb, new LoadRef{r.cell, c.gen, r.band});
+        if (g_sync_load) loaded_cb(XPLMLoadObject(p.c_str()), new LoadRef{r.cell, c.gen, r.band});
+        else XPLMLoadObjectAsync(p.c_str(), loaded_cb, new LoadRef{r.cell, c.gen, r.band});
     }
     double t_load = qpc_us();
     step_time(S_LOAD, t_load - t_walk);
@@ -677,6 +714,7 @@ double tile_near(int lat, int lon) {
     return ground_dist(g_cam_lat, g_cam_lon, la, lo);
 }
 
+void abort_setup(Tile& t);
 void update_tiles() {
     // Horizon distance from the camera height, plus 30 km so lamps just below the horizon still show.
     g_radius = std::clamp(std::sqrt(2.0 * 6371000.0 * std::max(g_cam_alt, 50.0)) + 30000.0, kMinRadiusM, kMaxRadiusM);
@@ -717,8 +755,9 @@ void update_tiles() {
         Tile& t = it->second;
         t.near_m = tile_near(t.lat, t.lon);
         if (t.near_m < g_radius + 60000.0) { ++it; continue; }
+        abort_setup(t);
         free_node(t.root);
-        if (t.state == T_READY) {
+        if (t.state == T_READY || t.state == T_SETUP) {
             Job j;
             j.type = J_DELETE_DIR;
             j.prio = 1e12;
@@ -730,11 +769,19 @@ void update_tiles() {
     }
 }
 
-void finish_tile_build(Tile& t) {
+// Turns a built tile into live cells. Big tiles have 60,000+ cells, which took up to ~18 ms in one frame:
+// done in slices of about 1 ms per frame instead (no limit while preloading). Returns true when finished.
+bool finish_tile_build(Tile& t, double budget_us) {
     TileWork& w = *t.work;
-    std::vector<int> cell_of(w.cells.size());
-    std::vector<std::vector<int>> kids(w.cells.size());
-    for (size_t i = 0; i < w.cells.size(); ++i) {
+    double t0 = qpc_us();
+    if (w.cell_of.size() != w.cells.size()) {
+        w.cell_of.assign(w.cells.size(), -1);
+        w.kids.assign(w.cells.size(), {});
+    }
+    std::vector<int>& cell_of = w.cell_of;
+    std::vector<std::vector<int>>& kids = w.kids;
+    for (size_t& i = w.setup_i; i < w.cells.size(); ++i) {
+        if ((i & 255) == 0 && i > 0 && qpc_us() - t0 > budget_us) return false;
         const CellBuild& cb = w.cells[i];
         int ci = alloc_cell();
         Cell& c = g_cells[ci];
@@ -766,6 +813,23 @@ void finish_tile_build(Tile& t) {
         t.lamps, (size_t)w.st.road_km, w.read_ms, w.build_ms, t.cells, w.keys.empty() ? "from DSF mesh" : "probed", w.elev.samples,
         lamps::region_mix(t.lat + 0.5, t.lon + 0.5).name, w.elev.ok() || !w.keys.empty() ? "" : " - NO ground height source: lamps at sea level");
     t.work.reset();
+    return true;
+}
+
+// Frees the cells a tile in setup has made so far (the tree is not built yet, so free_node cannot).
+void abort_setup(Tile& t) {
+    if (t.state != T_SETUP || !t.work) return;
+    for (size_t i = 0; i < t.work->setup_i && i < t.work->cell_of.size(); ++i)
+        if (t.work->cell_of[i] >= 0) free_cell(t.work->cell_of[i]);
+}
+
+void setup_tiles() {
+    double t0 = qpc_us(), budget = g_sync_load ? 1e9 : 1000.0;
+    for (auto& [k, t] : g_tiles) {
+        if (t.state != T_SETUP) continue;
+        double left = budget - (qpc_us() - t0);
+        if (left <= 0 || !finish_tile_build(t, left)) break;
+    }
 }
 
 void process_done() {
@@ -781,6 +845,7 @@ void process_done() {
             if (!c.alive || c.gen != j.gen) continue;
             c.fstate[j.band] = j.ok ? 2 : 3;
             c.lights[j.band] = j.count;
+            c.flick[j.band] = j.flick > 0;
             ++g_writes_done;
             continue;
         }
@@ -809,7 +874,7 @@ void process_done() {
                 push_job(std::move(b));
             }
         } else if (j.type == J_BUILD) {
-            finish_tile_build(t);
+            t.state = T_SETUP;
         }
     }
 }
@@ -832,7 +897,9 @@ void probe_tiles() {
                 w.lat_h[w.probed] = (float)alt;
             } else ++w.probe_miss;
             ++w.probed;
-            if ((w.probed & 63) == 0 && qpc_us() - t0 > 2000.0) break;
+            // X-Plane's probe is usually ~3 us but can take a millisecond or more (terrain still paging in):
+            // check the clock every 8 probes, and leave sooner while the sim is flying than while it is loading.
+            if ((w.probed & 7) == 0 && qpc_us() - t0 > (g_sync_load ? 50000.0 : 1000.0)) break;
         }
         if (w.probed >= w.keys.size()) {
             t.state = T_BUILDING;
@@ -846,7 +913,7 @@ void probe_tiles() {
             b.path = t.dir;
             push_job(std::move(b));
         }
-        if (qpc_us() - t0 > 2000.0) break;
+        if (qpc_us() - t0 > (g_sync_load ? 50000.0 : 1000.0)) break;
     }
     g_probe_ms += (qpc_us() - t0) / 1000.0;
 }
@@ -940,6 +1007,16 @@ void bench_frame(const Sample& s, double now) {
     dump_csv();
 }
 
+// Sends the current effect values to instances (only those holding a flickering lamp when `flicker_only`).
+void push_fx(bool flicker_only) {
+    for (auto& c : g_cells) {
+        if (!c.alive || !c.inst || c.cur < 0) continue;
+        if (flicker_only && !c.flick[c.cur]) continue;
+        if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
+        XPLMInstanceSetPositionDouble(c.inst, &c.pose, g_fx);
+    }
+}
+
 // Share of lamps on from the sun's elevation (or X-Plane's own street-light switch, if it is further along,
 // e.g. under heavy overcast), in steps of one group. Instances get the new value only when a step changes.
 void update_dusk() {
@@ -950,14 +1027,31 @@ void update_dusk() {
     if (q == g_dusk) return;
     log("stream: dusk: sun at %.1f deg, %.0f%% of lamps on", pitch, q * 100.0);
     g_dusk = q;
-    for (auto& c : g_cells) {
-        if (!c.alive || !c.inst) continue;
-        if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
-        XPLMInstanceSetPositionDouble(c.inst, &c.pose, &g_dusk);
+    push_fx(false);
+}
+
+// Late night and failing-lamp cycles. Values change in steps, and instances are only told on a change:
+// night twice a day (all instances), flicker every 2 s (only instances whose object holds a flickering lamp).
+void update_night_and_flicker() {
+    double h = XPLMGetDataf(dr_local_time) / 3600.0;
+    float night = (h >= kNightStartH && h < kNightEndH) ? 1.0f : 0.0f;
+    if (night != g_fx[1]) {
+        log("stream: %s (local %.2f h)", night > 0 ? "late night: part-night lamps off, LED lamps dimmed where that is the practice" : "late night over", h);
+        g_fx[1] = night;
+        push_fx(false);
+    }
+    double t = XPLMGetDataf(dr_run_time) / kFlickerCycleS;
+    float v = (float)(std::floor((t - std::floor(t)) * 20.0) / 20.0);
+    if (v != g_fx[2]) {
+        g_fx[2] = v;
+        push_fx(true);
     }
 }
 
 // ---- per frame ----------------------------------------------------------------------------------
+}  // namespace
+void preload();
+namespace {
 float loop_cb(float, float, int, void*) {
     double t_start = qpc_us();
     ++g_frame;
@@ -979,7 +1073,25 @@ float loop_cb(float, float, int, void*) {
         log("stream: %zu scenery packs, %zu library entries. %s", g_packs.size(), g_lib.size(), g_pack_note.c_str());
     }
     if (g_scenery_ready) {
+        if (g_preload_pending) preload();
+        // X-Plane can load the scenery with the aircraft at the airport and then place it on an approach.
+        // If it moved over 3 km within 30 s of the preload, preload once more where it is now.
+        if (!g_pre_redone && t_start - g_pre_t < 30e6) {
+            double la, lo, al;
+            XPLMLocalToWorld(XPLMGetDatad(dr_px), XPLMGetDatad(dr_py), XPLMGetDatad(dr_pz), &la, &lo, &al);
+            double dn = (la - g_pre_lat) * 111000.0, de = (lo - g_pre_lon) * 111000.0 * std::cos(la * geo::kDeg);
+            if (dn * dn + de * de > 3000.0 * 3000.0) {
+                g_pre_redone = true;
+                log("stream: aircraft moved %.0f km after the preload; preloading again", std::sqrt(dn * dn + de * de) / 1000);
+                preload();
+            }
+        }
         double vx = XPLMGetDataf(dr_vx), vy = XPLMGetDataf(dr_vy), vz = XPLMGetDataf(dr_vz);
+        // Right after a load the camera can still sit at X-Plane's old spot (lat 0, lon 0) for a few frames,
+        // which would throw away everything just preloaded. A camera over 50 km from the aircraft is not trusted.
+        double px = XPLMGetDatad(dr_px), py = XPLMGetDatad(dr_py), pz = XPLMGetDatad(dr_pz);
+        if ((vx - px) * (vx - px) + (vy - py) * (vy - py) + (vz - pz) * (vz - pz) > 50000.0 * 50000.0) { vx = px; vy = py; vz = pz; }
+        g_cx = vx; g_cy = vy; g_cz = vz;
         XPLMLocalToWorld(vx, vy, vz, &g_cam_lat, &g_cam_lon, &g_cam_alt);
         check_origin();
         double a = qpc_us();
@@ -989,7 +1101,9 @@ float loop_cb(float, float, int, void*) {
         }
         double b = qpc_us(); step_time(S_TILES, b - a);
         process_done();
+        setup_tiles();
         update_dusk();
+        update_night_and_flicker();
         a = qpc_us(); step_time(S_DONE, a - b);
         probe_tiles();
         b = qpc_us(); step_time(S_PROBE, b - a);
@@ -1068,7 +1182,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     std::strcpy(sig, "claude.lumengrid.spike");
     std::strcpy(desc, "LumenGrid streaming test: street lamps on the real roads, around you to the horizon. Built and optimized by Claude.");
     XPLMEnableFeature("XPLM_USE_NATIVE_PATHS", 1);
-    log_banner("LumenGrid Spike (streaming, regional lamp mix, dusk switch-on)", "0.16.1");
+    log_banner("LumenGrid Spike (streaming, regional mix, dusk, late night, aimed lamps, failing lamps)", "0.18.5");
 
     char path[512];
     XPLMGetPluginInfo(XPLMGetMyID(), nullptr, path, nullptr, nullptr);
@@ -1084,16 +1198,26 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     dr_zulu = XPLMFindDataRef("sim/time/zulu_time_sec");
     dr_gpu = XPLMFindDataRef("sim/time/gpu_time_per_frame_sec_approx");
     dr_vx = XPLMFindDataRef("sim/graphics/view/view_x");
+    dr_px = XPLMFindDataRef("sim/flightmodel/position/local_x");
+    dr_py = XPLMFindDataRef("sim/flightmodel/position/local_y");
+    dr_pz = XPLMFindDataRef("sim/flightmodel/position/local_z");
     dr_vy = XPLMFindDataRef("sim/graphics/view/view_y");
     dr_vz = XPLMFindDataRef("sim/graphics/view/view_z");
     dr_sun = XPLMFindDataRef("sim/graphics/scenery/sun_pitch_degrees");
     dr_xp_lights = XPLMFindDataRef("sim/graphics/scenery/percent_lights_on");
     // Our objects animate on this dataref: it must exist before any of them loads.
-    dr_dusk_own = XPLMRegisterDataAccessor(kDuskDataref, xplmType_Float, 0, nullptr, nullptr, dusk_get, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                           nullptr, nullptr, nullptr, nullptr, nullptr);
+    auto reg = [](const char* name, intptr_t i) {
+        return XPLMRegisterDataAccessor(name, xplmType_Float, 0, nullptr, nullptr, fx_get, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                        nullptr, (void*)i, nullptr);
+    };
+    dr_dusk_own = reg(kDuskDataref, 0);
+    dr_night_own = reg(kNightDataref, 1);
+    dr_flicker_own = reg(kFlickerDataref, 2);
+    dr_local_time = XPLMFindDataRef("sim/time/local_time_sec");
+    dr_run_time = XPLMFindDataRef("sim/time/total_running_time_sec");
     dr_lat_ref = XPLMFindDataRef("sim/flightmodel/position/lat_ref");
     dr_lon_ref = XPLMFindDataRef("sim/flightmodel/position/lon_ref");
-    if (!dr_zulu || !dr_gpu || !dr_vx || !dr_vy || !dr_vz || !dr_lat_ref || !dr_lon_ref || !dr_sun) {
+    if (!dr_px || !dr_py || !dr_pz || !dr_zulu || !dr_gpu || !dr_vx || !dr_vy || !dr_vz || !dr_lat_ref || !dr_lon_ref || !dr_sun || !dr_local_time || !dr_run_time) {
         log("stream: required dataref missing, not starting");
         return 0;
     }
@@ -1168,10 +1292,67 @@ PLUGIN_API void XPluginStop() {
     if (g_loop) XPLMDestroyFlightLoop(g_loop);
     if (g_probe) XPLMDestroyProbe(g_probe);
     if (g_menu) XPLMDestroyMenu(g_menu);
-    if (dr_dusk_own) XPLMUnregisterDataAccessor(dr_dusk_own);
+    for (XPLMDataRef d : {dr_dusk_own, dr_night_own, dr_flicker_own})
+        if (d) XPLMUnregisterDataAccessor(d);
     if (g_main_thread) CloseHandle(g_main_thread);
 }
 
 PLUGIN_API int XPluginEnable() { return 1; }
 PLUGIN_API void XPluginDisable() { destroy_all_instances(); }
-PLUGIN_API void XPluginReceiveMessage(XPLMPluginID, int, void*) {}
+// Preload: when X-Plane has loaded the scenery for a new flight (or a move), it is still showing its loading
+// screen. Building the lamps around the camera right there makes that screen last longer, but the flight
+// starts with every lamp out to the horizon already in place. Gives up after kPreloadMaxS and lets the normal
+// background streaming finish. Each pass is the same work the frame loop does, minus the time slicing.
+constexpr double kPreloadMaxS = 120.0;
+void preload() {
+    g_preload_pending = false;
+    if (qpc_us() - g_pre_t > 30e6) g_pre_redone = false;  // a new load, not the follow-up of the last one
+    if (!g_on || !g_loop) return;
+    double t0 = qpc_us();
+    auto secs = [&] { return (qpc_us() - t0) / 1e6; };
+    while (!g_scenery_ready && secs() < 30) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (!g_scenery_ready) { log("stream: preload skipped: scenery index not ready"); return; }
+    g_sync_load = true;
+    size_t loads0 = g_loads_done;
+    int calm = 0, passes = 0;
+    while (secs() < kPreloadMaxS) {
+        ++passes;
+        g_cx = XPLMGetDatad(dr_px); g_cy = XPLMGetDatad(dr_py); g_cz = XPLMGetDatad(dr_pz);
+        XPLMLocalToWorld(g_cx, g_cy, g_cz, &g_cam_lat, &g_cam_lon, &g_cam_alt);
+        g_cam_alt = std::max(g_cam_alt, 1500.0);  // load out to an approach's horizon, not just the ramp's
+        check_origin();
+        update_tiles();
+        process_done();
+        setup_tiles();
+        update_dusk();
+        update_night_and_flicker();
+        probe_tiles();
+        size_t swaps0 = g_swaps;
+        select_lamps();
+        ++g_frame;
+        bool busy = !g_load_reqs.empty() || g_swaps != swaps0;
+        for (auto& [k, t] : g_tiles)
+            if (t.state != T_READY && t.state != T_EMPTY) { busy = true; break; }
+        if (!busy)
+            for (auto& c : g_cells)
+                if (c.alive && std::find(std::begin(c.fstate), std::end(c.fstate), 1) != std::end(c.fstate)) { busy = true; break; }
+        calm = busy ? 0 : calm + 1;
+        if (calm >= 3) break;
+        if (!busy || g_load_reqs.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    g_sync_load = false;
+    g_pre_lat = g_cam_lat; g_pre_lon = g_cam_lon; g_pre_t = qpc_us();
+    size_t lv[kNumLevels] = {}, il[kNumLevels] = {};
+    size_t held = held_lights(lv, il);
+    log("stream: preload at %.3f %.3f, %.0f m: %s in %.1f s (%d passes): %zu tiles, %zu objects loaded, %zu lights shown", g_cam_lat, g_cam_lon, g_cam_alt, calm >= 3 ? "done" : "stopped at the time limit",
+        secs(), passes, g_tiles.size(), g_loads_done - loads0, held);
+}
+
+PLUGIN_API void XPluginReceiveMessage(XPLMPluginID, int msg, void*) {
+    if (msg != XPLM_MSG_SCENERY_LOADED) return;
+    // Preload where the aircraft is. If X-Plane has not placed it yet (still at 0,0), do it on the first frame.
+    double la, lo, al;
+    XPLMLocalToWorld(XPLMGetDatad(dr_px), XPLMGetDatad(dr_py), XPLMGetDatad(dr_pz), &la, &lo, &al);
+    if (std::abs(la) < 0.01 && std::abs(lo) < 0.01) { g_preload_pending = true; log("stream: preload waits for the aircraft to be placed"); }
+    else preload();
+}

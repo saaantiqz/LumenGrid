@@ -382,3 +382,31 @@ At the user's request, piece sizes are no longer fixed. Each tile is the root of
 - **X-Plane's lamps.** Objects for bands 0–1 (within 4 km) start at ATTR_LOD 750, so X-Plane's own lamps
   still cover the closest ring.
 - **Not measured yet.** Compare with 0.12.0's 484,239 lights and +9.86 ms at the LA view.
+
+## 0.17.0: aimed lamps, late night, failing lamps (2026-12-11)
+These come from X-Plane's own light definitions (`Resources/bitmaps/world/lites/lights.txt`):
+`spot_params_bb_pm` is a hardware billboard with a direction and a "width", where width is the omni share.
+No street-light type exposes flash parameters, so the effects below are driven by per-instance datarefs.
+- **Aimed lamps.** Every light faces up. What an aircraft sees is the lamp head and the lit road from
+  above.
+  - LED full-cutoff heads use width 0.25: bright from above, faint near the horizon.
+  - Sodium drop-lens heads use width 0.70: more glare sideways.
+  - Merged lights interpolate by warmth.
+  - Nothing to measure (no extra lights, no runtime work), but it must be checked by eye: the strength
+    of X-Plane's directional falloff is not documented.
+- **Late night (00:30–05:00 local), on `lumengrid/spike/night`:**
+  - **Switch-off (part-night lighting).** A regional share of small-street lamps (< 20,000 cd) is
+    switched off. Rough figures: France 35%, UK 15%, Germany/Benelux 15%, Scandinavia 5%.
+  - **Dimming.** A regional share of LED lamps is written twice, at full intensity and at 50%, and the
+    two copies swap at night. Rough figures: UK 50%, Scandinavia 35%, Germany/Benelux 30%, France 20%,
+    Australia/NZ 10%.
+  - Elsewhere, nothing changes. The figures are rough estimates.
+- **Failing lamps.** About 1/300 sodium and 1/1000 LED single lamps (band 0, within 2.5 km) cycle off for
+  30% of a 40 s cycle, each with its own phase.
+  - The plugin steps `lumengrid/spike/flicker` every 2 s and re-sends values only to instances whose
+    object holds a flickering lamp.
+- **Cost to measure.** The dimmed copies add stored lights in the regions that dim. Whether hidden
+  lights cost X-Plane CPU is not known yet.
+- **Result (0.17.1).** The user saw far lamps fade from 2,000 m: "went backwards". X-Plane's directional
+  falloff is much stronger than "width = omni share" suggests, and most of a city is seen at a shallow
+  angle. Aiming is off again; the other three effects stay.
