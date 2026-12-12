@@ -1,0 +1,38 @@
+A
+800
+LIBRARY
+
+# LumenGrid: hides X-Plane's own road street lamps, because the LumenGrid plugin draws street lamps
+# on the same roads itself. Each lamp object that road networks place is replaced by an empty object.
+# Only lamps that roads place are listed: airport and parking-area floodlights are untouched.
+# To undo: delete this folder (nothing in X-Plane itself was changed). Built and optimized by Claude.
+
+EXPORT lib/g10/streetlights/BridgeOverhead.obj empty.obj
+EXPORT lib/g10/streetlights/HwyLt1BarMnt.obj empty.obj
+EXPORT lib/g10/streetlights/HwyLt1GndMnt.obj empty.obj
+EXPORT lib/g10/streetlights/HwyLt2BarMnt.obj empty.obj
+EXPORT lib/g10/streetlights/HwyLt2GndMnt.obj empty.obj
+EXPORT lib/g10/streetlights/HwyLt3BarMnt.obj empty.obj
+EXPORT lib/g10/streetlights/PrimaryLt1.obj empty.obj
+EXPORT lib/g10/streetlights/ResLt1V1.obj empty.obj
+EXPORT lib/g10/streetlights/ResLt1V2.obj empty.obj
+EXPORT lib/g10/streetlights/ResLt2.obj empty.obj
+EXPORT lib/g10/streetlights/ResLt2Dim.obj empty.obj
+EXPORT lib/g10/streetlights/ResLt3.obj empty.obj
+EXPORT lib/g10/streetlights/ResShort.obj empty.obj
+EXPORT lib/g10/streetlights/RmpLt1BarMnt.obj empty.obj
+EXPORT lib/g10/streetlights/RmpLt1GndMnt.obj empty.obj
+EXPORT lib/g10/streetlights/RmpLt2BarMnt.obj empty.obj
+EXPORT lib/g10/streetlights/RmpLt2GndMnt.obj empty.obj
+EXPORT lib/street/streetlights/HighwayLight_01.obj empty.obj
+EXPORT lib/street/streetlights/HighwayLight_02.obj empty.obj
+EXPORT lib/street/streetlights/HighwayRampLight_01.obj empty.obj
+EXPORT lib/street/streetlights/HighwayRampLight_02.obj empty.obj
+EXPORT lib/street/streetlights/ParkingLot_01.obj empty.obj
+EXPORT lib/street/streetlights/PrimaryLight_01.obj empty.obj
+EXPORT lib/street/streetlights/ResidentialLight_01V1.obj empty.obj
+EXPORT lib/street/streetlights/ResidentialLight_01V2.obj empty.obj
+EXPORT lib/street/streetlights/ResidentialLight_02_dim.obj empty.obj
+EXPORT lib/street/streetlights/ResidentialLight_02.obj empty.obj
+EXPORT lib/street/streetlights/ResidentialLight_03.obj empty.obj
+EXPORT lib/street/streetlights/ResidentialLight_04.obj empty.obj

@@ -1,0 +1,80 @@
+// Host tool: reads the road networks X-Plane draws around a point, places lamps, prints statistics
+// and renders a top-down PNG of the result. Read-only on the X-Plane folder.
+//   roads_tool <xplane_root> <lat> <lon> <radius_km> <out.png>
+#include "common/png_write.h"
+#include "lamps/placer.h"
+#include "scenery/scenery.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+using namespace lg;
+
+static double now_ms() {
+    LARGE_INTEGER f, t;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return t.QuadPart * 1000.0 / f.QuadPart;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 6) { std::printf("usage: roads_tool <xplane_root> <lat> <lon> <radius_km> <out.png>\n"); return 2; }
+    std::string root = argv[1];
+    double clat = std::atof(argv[2]), clon = std::atof(argv[3]), rad_km = std::atof(argv[4]);
+    double t0 = now_ms();
+    auto packs = scen::scenery_pack_order(root);
+    scen::Library lib;
+    lib.load(packs, root);
+    std::printf("%zu scenery packs, %zu library entries (%.0f ms)\n", packs.size(), lib.size(), now_ms() - t0);
+
+    const double kx = 111320.0 * std::cos(clat * 3.14159265358979 / 180.0), ky = 110574.0, r_m = rad_km * 1000.0;
+    auto keep = [&](double la, double lo) {
+        double dx = (lo - clon) * kx, dy = (la - clat) * ky;
+        return dx * dx + dy * dy <= r_m * r_m;
+    };
+    std::vector<lamps::RoadLamp> all;
+    lamps::PlaceStats st;
+    std::vector<std::pair<std::string, std::shared_ptr<scen::NetDef>>> cache;
+    double dlat = r_m / ky, dlon = r_m / kx;
+    for (int la = (int)std::floor(clat - dlat); la <= (int)std::floor(clat + dlat); ++la)
+        for (int lo = (int)std::floor(clon - dlon); lo <= (int)std::floor(clon + dlon); ++lo) {
+            double t1 = now_ms();
+            scen::TileReport rep;
+            auto nets = scen::gather_tile_networks(la, lo, packs, lib, cache, rep);
+            double t2 = now_ms();
+            for (auto& n : nets) lamps::place_lamps(n, keep, all, st);
+            std::printf("tile %+03d%+04d: read %.0f ms, place %.0f ms\n", la, lo, t2 - t1, now_ms() - t2);
+            for (auto& l : rep.lines) std::printf("   %s\n", l.c_str());
+        }
+    size_t kinds[3] = {}, colors[3] = {};
+    for (auto& l : all) { ++kinds[l.kind % 3]; ++colors[l.color % 3]; }
+    std::printf("chains %zu (with lamp rules %zu), road %.0f km, candidates %zu, lamps %zu (%.1f per road km)\n", st.chains, st.chains_with_rules,
+                st.road_km, st.candidates, all.size(), st.road_km > 0 ? all.size() / st.road_km : 0.0);
+    std::printf("kinds: residential %zu, primary %zu, highway %zu | colours: HPS %zu, 3000K %zu, 4000K %zu | total %.0f ms\n", kinds[0], kinds[1],
+                kinds[2], colors[0], colors[1], colors[2], now_ms() - t0);
+
+    // Top-down render: north up, additive.
+    const int W = 2048;
+    std::vector<float> acc(size_t(W) * W * 3, 0.0f);
+    static const float col[3][3] = {{1.0f, 0.46f, 0.18f}, {1.0f, 0.70f, 0.42f}, {1.0f, 0.82f, 0.64f}};
+    for (auto& l : all) {
+        double dx = (l.lon - clon) * kx, dy = (l.lat - clat) * ky;
+        int px = (int)((dx / r_m * 0.5 + 0.5) * W), py = (int)((0.5 - dy / r_m * 0.5) * W);
+        if (px < 0 || py < 0 || px >= W || py >= W) continue;
+        float w = l.kind == scen::LAMP_HIGHWAY ? 0.5f : 0.25f;
+        for (int c = 0; c < 3; ++c) acc[(size_t(py) * W + px) * 3 + c] += col[l.color % 3][c] * w;
+    }
+    std::vector<uint8_t> img(size_t(W) * W * 4);
+    for (size_t i = 0; i < size_t(W) * W; ++i) {
+        for (int c = 0; c < 3; ++c) img[i * 4 + c] = (uint8_t)std::min(255.0f, 255.0f * std::sqrt(std::min(1.0f, acc[i * 3 + c])));
+        img[i * 4 + 3] = 255;
+    }
+    bool ok = write_png_rgba(argv[5], W, W, img.data());
+    std::printf("wrote %s: %s\n", argv[5], ok ? "ok" : "FAILED");
+    return ok ? 0 : 1;
+}

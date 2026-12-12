@@ -1,0 +1,91 @@
+#pragma once
+// Writes lamp chunks as X-Plane OBJ8 files for the path-B spike.
+//  B1: one LIGHT_PARAM spot_params_bb_pm (photometric, candela) per lamp.
+//  B2: one tiny emissive octahedron per lamp, physically scaled with GLOBAL_luminance (cd/m^2),
+//      split into distance bands; each band's size is ~1.2 px at its far edge and its
+//      luminance is set so every lamp keeps the same luminous intensity (energy conserved).
+// No X-Plane dependency: unit-tested on the host.
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace lg::spike {
+
+struct ObjLamp {
+    float x, y, z;       // metres in the chunk's OBJ frame (x east, y up, z south)
+    uint8_t color;       // 0 = HPS ~2050 K, 1 = LED 3000 K, 2 = LED 4000 K
+    uint8_t level;       // 0..3 brightness variant (0.85, 0.95, 1.05, 1.15)
+    uint16_t street_pos; // index along its street (thinning keeps multiples of 2^k)
+};
+
+constexpr int kColors = 3, kLevels = 4;
+extern const float kColorLin[kColors][3];  // normalised linear RGB (max channel 1)
+extern const float kLevel[kLevels];
+// Lamp colour index for the light objects: 0..2 as kColorLin, 3 = cool LED 5000-5700 K (first-generation
+// retrofits and much of Asia and the Middle East). The B2/carpet palettes keep only the first three.
+constexpr int kLampColors = 4;
+const float* lamp_color(int c);
+
+// Per-instance dataref that hides the B2 meshes by day (value 1).
+constexpr const char* kDayDataref = "lumengrid/spike/day";
+
+struct Band { float near_m, far_m, radius_m; int thin_shift; };
+std::vector<Band> default_bands();
+
+// Relative luminance Y of a linear RGB colour.
+float luminance_y(const float rgb[3]);
+// Mean projected area of a regular octahedron with vertex distance r: sqrt(3) * r^2.
+inline double octa_mean_area(double r) { return 1.7320508075688772 * r * r; }
+// GLOBAL_luminance (cd/m^2) for one band so that a level-1.0 lamp has intensity_cd.
+double band_luminance(double intensity_cd, const Band& b);
+
+// Texture pair shared by all B2 meshes: palette cells (colour x level), 16x16 px.
+bool write_palette_textures(const std::string& dir);  // lamp_alb.png, lamp_lit.png
+void palette_uv(int color, int level, float& s, float& t);
+
+bool write_b1_lights_obj(const std::string& path, const std::vector<ObjLamp>& lamps, double intensity_cd, float max_dist_m = 100000);
+// Merged-light LOD object: one LIGHT_PARAM spot_params_bb_pm per light, grouped in ATTR_LOD ranges.
+struct LodLight { float x, y, z, r, g, b, cd; };
+struct LodLevel { float near_m, far_m; std::vector<LodLight> lights; };
+// named_light: nullptr = photometric LIGHT_PARAM spot_params_bb_pm per light; otherwise LIGHT_NAMED <name> x y z
+// (fixed colour/intensity from X-Plane's lights.txt, used to compare per-light cost).
+bool write_lod_lights_obj(const std::string& path, const std::vector<LodLevel>& levels, const char* named_light = nullptr);
+// Realistic variant: each light gets a switch-on group (0..kDuskGroups-1, from a hash of its position, so
+// single lamps switch one by one and merged far lights switch by block) and a slight colour drift (aging,
+// binning: +-4 %). Group k is wrapped in ANIM_hide while `dusk_dataref` <= (k + 0.5) / kDuskGroups.
+constexpr int kDuskGroups = 4;
+int dusk_group(const LodLight& l);
+bool write_lod_lights_obj_dusk(const std::string& path, const std::vector<LodLevel>& levels, const char* dusk_dataref);
+
+// Sub-pixel merging: lamps falling in the same horizontal cell of `cell_m` metres become one light at
+// their intensity-weighted centroid, with the summed intensity and weighted colour (light is conserved).
+// cell_m <= 0 keeps every lamp.
+struct LodSpec { float near_m, far_m, cell_m; };
+struct SrcLamp { float x, y, z; uint8_t color, level; float cd; };
+std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const std::vector<LodSpec>& specs);
+// The same merge applied to already-merged lights (merging is associative: per-channel intensities add,
+// positions are intensity-weighted). cell_m <= 0 returns the input.
+std::vector<LodLight> merge_lights(const std::vector<LodLight>& in, float cell_m);
+
+// ---- Far carpet (hybrid v2) ----------------------------------------------------------------------
+// One small emissive octahedron per merged light, for distances where X-Plane's own lights cost too
+// much CPU. Its photometric intensity is encoded in a shared texture (16 colour steps from sodium to
+// 4000 K x 32 brightness steps of 2^(1/4)), so one GLOBAL_luminance serves every dot of a band.
+// Brightness is scaled at run time by a per-instance value (ATTR_light_level on `gain_dataref`,
+// 0..1, where kCarpetPhysicalGain = physically matched); value ~0 hides the carpet (daytime).
+constexpr int kCarpetHues = 16, kCarpetLevels = 32;
+constexpr double kCarpetMinCd = 10000.0;                         // level 0
+constexpr double kCarpetRefCd = kCarpetMinCd * 215.2694823;      // level 31 = 2^(31/4) x level 0
+constexpr double kCarpetHeadroom = 16.0;                         // gain 1.0 = 16x physical (X-Plane's own lights read brighter than physical)
+constexpr float kCarpetPhysicalGain = (float)(1.0 / kCarpetHeadroom);
+bool write_carpet_texture(const std::string& dir);  // carpet_lit.png (albedo: lamp_alb.png)
+// Texture cell for a light: hue from its (max-normalised) colour, level from its intensity.
+// `extra_scale` returns the factor > 1 to apply to the dot's area when cd exceeds the top level.
+void carpet_cell(const LodLight& l, int& hue, int& level, double& extra_scale);
+double carpet_luminance(float radius_m);  // GLOBAL_luminance for the band's dot radius
+bool write_carpet_obj(const std::string& path, const std::vector<LodLight>& lights, float radius_m, const char* gain_dataref);
+
+// Returns number of lamps written (after thinning).
+size_t write_b2_mesh_obj(const std::string& path, const std::vector<ObjLamp>& lamps, const Band& band, double intensity_cd);
+
+}  // namespace lg::spike

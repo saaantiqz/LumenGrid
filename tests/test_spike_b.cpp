@@ -1,0 +1,212 @@
+// Unit tests: PNG writer, instance orientation math, lamp OBJ generation (path-B spike).
+#include "common/png_write.h"
+#include "common/xp_orient.h"
+#include "spike/lamp_obj.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+static int g_fail = 0;
+#define CHECK(c)                                                                           \
+    do {                                                                                   \
+        if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++g_fail; }   \
+    } while (0)
+
+using namespace lg;
+
+static std::string slurp(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+int main(int argc, char** argv) {
+    std::string tmp = argc > 1 ? argv[1] : ".";
+    if (tmp.back() != '/' && tmp.back() != '\\') tmp += "/";
+
+    // --- CRC32 known value ("123456789" -> CBF43926)
+    const char* s = "123456789";
+    CHECK(crc32((const uint8_t*)s, 9) == 0xCBF43926u);
+
+    // --- PNG structure
+    uint8_t px[2 * 2 * 4] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255};
+    auto png = encode_png_rgba(2, 2, px);
+    CHECK(png.size() > 50);
+    CHECK(std::memcmp(png.data(), "\x89PNG\r\n\x1a\n", 8) == 0);
+    CHECK(std::memcmp(&png[12], "IHDR", 4) == 0);
+    CHECK(std::memcmp(&png[png.size() - 8], "IEND", 4) == 0);
+
+    // --- Orientation round trip for many angles
+    double worst = 0;
+    for (double h = -170; h <= 180; h += 37)
+        for (double p = -60; p <= 60; p += 23)
+            for (double r = -50; r <= 50; r += 19) {
+                orient::HPR a{h, p, r};
+                orient::HPR b = orient::decompose(orient::compose(a));
+                geo::Mat3 A = orient::compose(a), B = orient::compose(b);
+                for (int c = 0; c < 3; ++c)
+                    for (int k = 0; k < 3; ++k) worst = std::fmax(worst, std::fabs(A.m[c][k] - B.m[c][k]));
+            }
+    CHECK(worst < 1e-9);
+    // Identity -> zero angles; heading 90 maps OBJ +z (south) to local -x (west)? check sign convention
+    orient::HPR z = orient::decompose(orient::compose({0, 0, 0}));
+    CHECK(std::fabs(z.heading_deg) < 1e-9 && std::fabs(z.pitch_deg) < 1e-9 && std::fabs(z.roll_deg) < 1e-9);
+    {
+        // Heading 90 (facing east): the object's north (-z) should point to local east (+x).
+        geo::Mat3 R = orient::compose({90, 0, 0});
+        geo::Vec3 north_obj{0, 0, -1};
+        geo::Vec3 v = R.apply(north_obj);
+        CHECK(std::fabs(v.x - 1) < 1e-9 && std::fabs(v.z) < 1e-9);
+    }
+
+    // --- Band luminance conserves intensity: L * Y * area == I for the brightest-level, lowest-Y colour
+    {
+        auto bands = lg::spike::default_bands();
+        CHECK(bands.size() == 4);
+        float ymin = 1e9f;
+        for (auto& c : lg::spike::kColorLin) ymin = std::fmin(ymin, lg::spike::luminance_y(c));
+        for (auto& b : bands) {
+            double L = lg::spike::band_luminance(14500, b);
+            double I = L * ymin * lg::spike::octa_mean_area(b.radius_m) / double(1 << b.thin_shift);
+            CHECK(std::fabs(I / (14500 * lg::spike::kLevel[lg::spike::kLevels - 1]) - 1) < 1e-6);
+        }
+    }
+
+    // --- OBJ files
+    std::vector<lg::spike::ObjLamp> lamps;
+    for (int i = 0; i < 100; ++i) lamps.push_back({float(i * 40), 8.f, -5.f, uint8_t(i % 3), uint8_t(i % 4), uint16_t(i)});
+    CHECK(lg::spike::write_b1_lights_obj(tmp + "t_b1.obj", lamps, 14500));
+    {
+        std::string t = slurp(tmp + "t_b1.obj");
+        CHECK(t.rfind("I\n800\nOBJ\n", 0) == 0);
+        size_t n = 0, pos = 0;
+        while ((pos = t.find("LIGHT_PARAM spot_params_bb_pm", pos)) != std::string::npos) { ++n; ++pos; }
+        CHECK(n == 100);
+    }
+    auto bands = lg::spike::default_bands();
+    CHECK(lg::spike::write_b2_mesh_obj(tmp + "t_b2.obj", lamps, bands[0], 14500) == 100);
+    CHECK(lg::spike::write_b2_mesh_obj(tmp + "t_b2_thin.obj", lamps, bands[3], 14500) == 50);  // thin_shift 1 keeps even positions
+    {
+        std::string t = slurp(tmp + "t_b2.obj");
+        CHECK(t.find("POINT_COUNTS 600 0 0 2400") != std::string::npos);
+        CHECK(t.find("TRIS 0 2400") != std::string::npos);
+        CHECK(t.find("GLOBAL_luminance") != std::string::npos);
+        size_t vt = 0, pos = 0;
+        while ((pos = t.find("\nVT ", pos)) != std::string::npos) { ++vt; ++pos; }
+        CHECK(vt == 600);
+        CHECK(t.find("ATTR_LOD 0 2500") != std::string::npos);
+        CHECK(t.find("ANIM_hide 0.5 1.5 lumengrid/spike/day") != std::string::npos);
+    }
+    // A far band must still start its LODs at 0 (X-Plane rule) with a degenerate lead triangle.
+    CHECK(lg::spike::write_b2_mesh_obj(tmp + "t_b2_far.obj", lamps, bands[1], 14500) == 100);
+    {
+        std::string t = slurp(tmp + "t_b2_far.obj");
+        CHECK(t.find("POINT_COUNTS 600 0 0 2403") != std::string::npos);
+        CHECK(t.find("ATTR_LOD 0 2500\nTRIS 0 3\n") != std::string::npos);
+        CHECK(t.find("ATTR_LOD 2500 7000") != std::string::npos);
+        CHECK(t.find("TRIS 3 2400") != std::string::npos);
+        // lowest vertex of lamp 0 (y=8, r=4.2) sits at lamp height after the lift
+        CHECK(t.find("VT 0.0 8.0 -5.0") != std::string::npos);
+    }
+    CHECK(lg::spike::write_b1_lights_obj(tmp + "t_b1_near.obj", lamps, 14500, 2500));
+    CHECK(slurp(tmp + "t_b1_near.obj").find("ATTR_LOD 0 2500\n") != std::string::npos);
+    {
+        std::vector<lg::spike::LodLevel> lv = {{0, 5000, {{1, 2, 3, 1, 0.5f, 0.2f, 14500}}}, {5000, 15000, {{4, 5, 6, 1, 1, 1, 29000}}}};
+        CHECK(lg::spike::write_lod_lights_obj(tmp + "t_lod.obj", lv));
+        std::string t = slurp(tmp + "t_lod.obj");
+        CHECK(t.find("ATTR_LOD 0 5000\nLIGHT_PARAM spot_params_bb_pm 1.0 2.0 3.0 1.000 0.500 0.200 14500cd 0 0 0 1\n") != std::string::npos);
+        CHECK(t.find("ATTR_LOD 5000 15000\n") != std::string::npos);
+        CHECK(lg::spike::write_lod_lights_obj(tmp + "t_lodn.obj", lv, "LPS_street_light"));
+        CHECK(slurp(tmp + "t_lodn.obj").find("LIGHT_NAMED LPS_street_light 4.0 5.0 6.0\n") != std::string::npos);
+    }
+    {
+        // two lamps 10 m apart merge in a 30 m cell; light is conserved; a far lamp stays separate
+        std::vector<lg::spike::SrcLamp> src = {{0, 8, 0, 0, 0, 14500}, {10, 8, 0, 2, 0, 14500}, {100, 8, 0, 2, 0, 14500}};
+        auto lv = lg::spike::build_lod_levels(src, {{0, 5000, 0}, {5000, 15000, 30}});
+        CHECK(lv.size() == 2 && lv[0].lights.size() == 3 && lv[1].lights.size() == 2);
+        if (lv.size() == 2 && lv[1].lights.size() == 2) {
+            const auto& m = lv[1].lights[0];
+            CHECK(std::fabs(m.x - 5.0f) < 1e-3);
+            CHECK(std::fabs(m.r - 1.0f) < 1e-6);
+            // summed linear light per channel: red = 14500 + 14500 = 29000
+            CHECK(std::fabs(m.cd * m.r - 29000.0f) < 1.0f);
+            CHECK(std::fabs(m.cd * m.g - 14500.0f * (lg::spike::kColorLin[0][1] + lg::spike::kColorLin[2][1])) < 1.0f);
+        }
+    }
+    CHECK(lg::spike::write_palette_textures(tmp));
+    CHECK(slurp(tmp + "lamp_lit.png").size() > 100);
+
+    // Far carpet: texture, cell choice, light conservation, OBJ text.
+    CHECK(lg::spike::write_carpet_texture(tmp));
+    CHECK(slurp(tmp + "carpet_lit.png").size() > 100);
+    {
+        const float* hps = lg::spike::kColorLin[0];
+        const float* led4 = lg::spike::kColorLin[2];
+        int h, l;
+        double extra;
+        lg::spike::carpet_cell({0, 0, 0, hps[0], hps[1], hps[2], 14500.0f}, h, l, extra);
+        CHECK(h == 0 && extra == 1.0);
+        lg::spike::carpet_cell({0, 0, 0, led4[0], led4[1], led4[2], 14500.0f}, h, l, extra);
+        CHECK(h == lg::spike::kCarpetHues - 1);
+        // Every intensity in range lands on a level within half a step (2^(1/8)) of it.
+        for (double cd = lg::spike::kCarpetMinCd; cd <= lg::spike::kCarpetRefCd; cd *= 1.37) {
+            lg::spike::carpet_cell({0, 0, 0, 1, 0.5f, 0.2f, (float)cd}, h, l, extra);
+            double got = lg::spike::kCarpetRefCd * std::pow(2.0, (l - (lg::spike::kCarpetLevels - 1)) / 4.0);
+            CHECK(std::fabs(std::log2(got / cd)) <= 0.126);
+        }
+        lg::spike::carpet_cell({0, 0, 0, 1, 0.5f, 0.2f, (float)(lg::spike::kCarpetRefCd * 4)}, h, l, extra);
+        CHECK(l == lg::spike::kCarpetLevels - 1 && std::fabs(extra - 4.0) < 1e-3);
+        // At the physical gain, a top-level dot has the reference intensity.
+        double I = lg::spike::carpet_luminance(10.0f) * lg::spike::kCarpetPhysicalGain * lg::spike::luminance_y(hps) * lg::spike::octa_mean_area(10.0);
+        CHECK(std::fabs(I / lg::spike::kCarpetRefCd - 1) < 1e-6);
+        std::vector<lg::spike::LodLight> dots = {{0, 0, 0, 1, 0.5f, 0.2f, 20000}, {100, 0, 0, 1, 0.8f, 0.6f, 60000}};
+        CHECK(lg::spike::write_carpet_obj(tmp + "t_carpet.obj", dots, 5.0f, "lumengrid/spike/gain"));
+        std::string t = slurp(tmp + "t_carpet.obj");
+        CHECK(t.find("POINT_COUNTS 12 0 0 48") != std::string::npos);
+        CHECK(t.find("TEXTURE_LIT carpet_lit.png") != std::string::npos);
+        CHECK(t.find("ATTR_LOD 0 200000\nANIM_begin\nANIM_hide -1 0.0005 lumengrid/spike/gain\nATTR_light_level 0 1 lumengrid/spike/gain\nTRIS 0 48\nANIM_end") !=
+              std::string::npos);
+    }
+
+    // --- merge_lights: light is conserved and merging twice equals merging once at the coarser cell
+    {
+        std::vector<lg::spike::SrcLamp> src;
+        for (int i = 0; i < 400; ++i)
+            src.push_back({(float)((i * 37) % 1000), 5.0f, (float)((i * 91) % 1000), (uint8_t)(i % 3), (uint8_t)(i % 4), 10000.0f + 50.0f * (i % 7)});
+        auto fine = lg::spike::build_lod_levels(src, {{0, 0, 60}})[0].lights;
+        auto direct = lg::spike::build_lod_levels(src, {{0, 0, 300}})[0].lights;
+        auto twice = lg::spike::merge_lights(fine, 300);
+        auto total = [](const std::vector<lg::spike::LodLight>& v) { double r = 0, g = 0, b = 0; for (auto& l : v) { r += l.r * l.cd; g += l.g * l.cd; b += l.b * l.cd; } return std::vector<double>{r, g, b}; };
+        auto t1 = total(fine), t2 = total(twice), t3 = total(direct);
+        for (int k = 0; k < 3; ++k) CHECK(std::fabs(t1[k] - t2[k]) < 1e-3 * t1[k] && std::fabs(t3[k] - t2[k]) < 1e-3 * t3[k]);
+        CHECK(twice.size() == direct.size());
+        CHECK(lg::spike::merge_lights(fine, 0).size() == fine.size());
+    }
+
+    // --- dusk groups: every light written once, inside its group's ANIM_hide block; groups roughly even
+    {
+        std::vector<lg::spike::LodLight> ls;
+        for (int i = 0; i < 2000; ++i) ls.push_back({(float)(i % 50) * 31.0f, 8.0f, (float)(i / 50) * 29.0f, 1.0f, 0.8f, 0.6f, 15000.0f});
+        int cnt[lg::spike::kDuskGroups] = {};
+        for (auto& l : ls) ++cnt[lg::spike::dusk_group(l)];
+        for (int c : cnt) CHECK(c > 400 && c < 600);
+        CHECK(lg::spike::write_lod_lights_obj_dusk(tmp + "t_dusk.obj", {{750, 1000000, ls}}, "lumengrid/spike/dusk"));
+        FILE* f = std::fopen((tmp + "t_dusk.obj").c_str(), "rb");
+        std::string txt;
+        if (f) { char b[4096]; size_t n; while ((n = std::fread(b, 1, sizeof b, f)) > 0) txt.append(b, n); std::fclose(f); }
+        size_t lights = 0, anims = 0;
+        for (size_t p = 0; (p = txt.find("LIGHT_PARAM", p)) != std::string::npos; ++p) ++lights;
+        for (size_t p = 0; (p = txt.find("ANIM_hide -1", p)) != std::string::npos; ++p) ++anims;
+        CHECK(lights == ls.size() && anims == 4);
+        CHECK(txt.find("ATTR_LOD 750 1000000") != std::string::npos && txt.find("ANIM_hide -1 0.8750 lumengrid/spike/dusk") != std::string::npos);
+    }
+
+    std::printf(g_fail ? "spike_b: %d failures\n" : "spike_b: all passed\n", g_fail);
+    return g_fail ? EXIT_FAILURE : EXIT_SUCCESS;
+}
