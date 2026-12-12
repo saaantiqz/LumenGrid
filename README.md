@@ -1,5 +1,12 @@
 # LumenGrid
 
+> [!WARNING]
+> **100% vibe coded by Claude.** ✨
+> Every line of LumenGrid (the plugin, the road reader, its own 7-Zip decoder, the tests, even this README)
+> was written and optimized by **Claude (Anthropic)**, from plain-English requests and screenshots.
+> No human wrote the code. A human (**saantiqz**) flew it night after night, pointed at what looked wrong
+> and said "fix it". Treat it like any community add-on: it has been tested, but not by a team.
+
 Street lights for every city in X-Plane 12, from up close to the horizon.
 
 **Built and optimized by Claude (Anthropic). Tested by saantiqz.**
@@ -18,6 +25,7 @@ Features:
 - preloading during X-Plane's loading screen, so flights start fully lit
 - far lamps merged and streamed on background threads, about 0.3 ms of plugin time per frame
 
+**Download:** [latest release](https://github.com/saaantiqz/LumenGrid/releases/latest).
 User documentation: [release/README.txt](release/README.txt).
 
 ## Requirements

@@ -2,6 +2,9 @@ LumenGrid 1.0.0
 Street lights for every city in X-Plane 12, from up close to the horizon.
 Built and optimized by Claude (Anthropic). Tested by saantiqz.
 
+NOTE: LumenGrid was completely vibe coded by Claude. Every line of code was
+written by Claude (Anthropic) from plain-English requests; a human tested it.
+
 
 WHAT IT DOES
 ------------
@@ -79,7 +82,7 @@ LICENSE
 LumenGrid is free software under the GNU General Public License v3.0 or later.
 You may use, share and change it; if you share a changed version, you must
 publish its full source under the same license and keep the credits.
-Source code: (link to be added)
+Source code: https://github.com/saaantiqz/LumenGrid
 
 
 CREDITS
