@@ -13,6 +13,8 @@
 > (brightness, glow, colour). Together they give the most realistic night we have tested.
 > LumenGrid works fine on its own and with other lighting mods too. Bay's mod is a separate add-on by its
 > own author, not part of LumenGrid.
+>
+> **Optional:** YALP (paid add-on) for extra glow around the lights.
 
 Street lights for every city in X-Plane 12, from up close to the horizon.
 

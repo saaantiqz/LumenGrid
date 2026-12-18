@@ -4,6 +4,8 @@
 > [!TIP]
 > ## ⭐ Recommended: use with Bay's Lighting Mod v2
 > LumenGrid adds the street lights; Bay's Lighting Mod v2 sets how every light in X-Plane looks. Together they give the most realistic night we have tested. LumenGrid also works on its own and with other lighting mods. Bay's mod is a separate add-on by its own author.
+>
+> **Optional:** YALP (paid add-on) for extra glow around the lights.
 
 ## LumenGrid 1.1.0
 

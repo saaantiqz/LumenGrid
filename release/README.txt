@@ -8,6 +8,8 @@ Built and optimized by Claude (Anthropic). Tested by saantiqz.
   light in X-Plane looks. Together they give the most realistic night we
   have tested. LumenGrid also works on its own and with other lighting
   mods. Bay's mod is a separate add-on by its own author.
+
+  OPTIONAL: YALP (paid add-on) for extra glow around the lights.
 ========================================================================
 
 NOTE: LumenGrid was completely vibe coded by Claude. Every line of code was
