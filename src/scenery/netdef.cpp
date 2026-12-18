@@ -51,6 +51,9 @@ bool parse_net(const std::string& text, NetDef& out) {
             cur->width = num(t[2]);
             cur->center = cur->width * 0.5f;
             last_was_lamp = false;
+        } else if ((k == "CAR_DRAPED" || k == "CAR_GRADED") && cur) {
+            cur->cars = true;
+            if (cur->lanes < 255) ++cur->lanes;
         } else if (k == "ROAD_CENTER" && t.size() >= 2 && cur) {
             cur->center = num(t[1]);
         } else if (k == "ROAD_DRAPED" && t.size() >= 3) {

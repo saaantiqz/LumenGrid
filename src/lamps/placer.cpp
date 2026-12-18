@@ -10,6 +10,8 @@
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace lg::lamps {
 
@@ -18,25 +20,37 @@ RegionMix region_mix(double lat, double lon) {
     // First match wins: specific areas before the larger ones that contain them.
     static const Box kBoxes[] = {
         {33.0, 35.0, -119.5, -116.5, {0.05f, 0.10f, 0.05f, 0.40f, "Los Angeles (98% LED)"}},
-        {40.4, 41.0, -74.3, -73.6, {0.08f, 0.04f, 0.05f, 0.50f, "New York City (LED 4000 K programme)"}},
+        // NYC's LED programme covered highway lighting too: aerial photos of Queens/Manhattan show white expressways.
+        {40.4, 41.0, -74.3, -73.6, {0.08f, 0.04f, 0.05f, 0.25f, "New York City (LED 4000 K programme)"}},
         {41.6, 42.1, -88.0, -87.5, {0.10f, 0.05f, 0.05f, 0.50f, "Chicago (LED programme)"}},
         {24.0, 72.0, -170.0, -52.0, {0.30f, 0.15f, 0.20f, 0.40f, "USA/Canada"}},
+        // Aerial photos (2026 survey, ~16 cities): Mexico City and Sao Paulo read mostly white after their LED programmes.
+        {19.0, 19.8, -99.5, -98.8, {0.15f, 0.10f, 0.45f, 0.35f, "Mexico City (LED programme)"}},
         {5.0, 24.0, -118.0, -60.0, {0.55f, 0.10f, 0.15f, 0.65f, "Mexico/Central America/Caribbean"}},
+        {-24.2, -23.2, -47.2, -46.2, {0.15f, 0.10f, 0.45f, 0.35f, "Sao Paulo (LED programme)"}},
         {-56.0, 13.0, -82.0, -34.0, {0.50f, 0.15f, 0.20f, 0.60f, "South America"}},
         {51.28, 51.70, -0.52, 0.34, {0.05f, 0.40f, 0.05f, 0.12f, "London (boroughs nearly all LED)"}},
         {49.8, 61.0, -11.0, 2.0, {0.15f, 0.40f, 0.05f, 0.20f, "UK/Ireland"}},
         {36.0, 45.8, 6.6, 19.0, {0.20f, 0.20f, 0.10f, 0.40f, "Italy"}},
         {45.5, 55.5, 2.5, 17.0, {0.50f, 0.30f, 0.05f, 0.55f, "Germany/Benelux/Alps"}},
-        {36.0, 51.5, -10.0, 8.0, {0.45f, 0.40f, 0.00f, 0.50f, "France/Iberia"}},
+        // Madrid and Paris photos read golden/orange: Iberia keeps a lot of sodium, French LED is mostly warm 3000 K.
+        {36.0, 43.0, -10.0, 3.4, {0.60f, 0.25f, 0.00f, 0.65f, "Iberia"}},
+        {36.0, 51.5, -10.0, 8.0, {0.50f, 0.40f, 0.00f, 0.55f, "France"}},
         {55.0, 71.5, 4.0, 32.0, {0.25f, 0.35f, 0.05f, 0.40f, "Scandinavia/Baltic"}},
-        {22.5, 26.5, 51.0, 56.5, {0.15f, 0.05f, 0.40f, 0.30f, "UAE/Qatar (large LED programmes)"}},
+        // Dubai photos: cool-white districts but orange highway and arterial ribbons.
+        {22.5, 26.5, 51.0, 56.5, {0.25f, 0.05f, 0.40f, 0.55f, "UAE/Qatar (large LED programmes)"}},
+        // Cairo photos: mostly white with orange arterials, far less sodium than the rest of Africa.
+        {22.0, 31.7, 25.0, 35.0, {0.35f, 0.05f, 0.35f, 0.55f, "Egypt"}},
         {12.0, 42.0, 34.0, 63.0, {0.40f, 0.05f, 0.30f, 0.55f, "Middle East"}},
         {5.0, 37.0, 63.0, 98.0, {0.25f, 0.05f, 0.55f, 0.50f, "South Asia (national LED programme)"}},
-        {30.0, 46.0, 124.5, 146.0, {0.10f, 0.25f, 0.35f, 0.40f, "Japan/Korea"}},
-        {18.0, 54.0, 98.0, 135.0, {0.35f, 0.05f, 0.40f, 0.60f, "China"}},
+        // Japan: cool-white neighbourhoods but expressways still read as orange sodium ribbons from the air (Tokyo photos).
+        {30.0, 46.0, 124.5, 146.0, {0.10f, 0.25f, 0.35f, 0.60f, "Japan/Korea"}},
+        // Shanghai photos: strongly golden road network with white districts.
+        {18.0, 54.0, 98.0, 135.0, {0.45f, 0.05f, 0.35f, 0.70f, "China"}},
         {35.0, 72.0, 17.0, 180.0, {0.70f, 0.05f, 0.10f, 0.80f, "Eastern Europe/Russia/Central Asia"}},
         {-11.0, 23.0, 92.0, 141.0, {0.45f, 0.05f, 0.30f, 0.60f, "South-East Asia"}},
-        {-48.0, -10.0, 112.0, 179.0, {0.30f, 0.25f, 0.05f, 0.50f, "Australia/New Zealand"}},
+        // Sydney photos: orange motorways through mixed suburbs.
+        {-48.0, -10.0, 112.0, 179.0, {0.30f, 0.25f, 0.05f, 0.65f, "Australia/New Zealand"}},
         {-35.0, 37.5, -18.0, 52.0, {0.70f, 0.05f, 0.10f, 0.80f, "Africa"}},
     };
     for (const Box& b : kBoxes)
@@ -109,6 +123,13 @@ const Cdf& cdf_for(const float prd[4], const float amp[4]) {
     return g_cdf.emplace(key, c).first->second;
 }
 
+// Side-street lamp technology from a district draw u in [0,1), in the region's proportions.
+uint8_t residential_color(const RegionMix& mix, float u) {
+    if (u < mix.res_hps) return 0;
+    float v = (u - mix.res_hps) / std::max(1e-3f, 1.0f - mix.res_hps) * (1.0f - mix.res_hps);
+    return v < mix.res_3000 ? 1 : v < mix.res_3000 + mix.res_cool ? 3 : 2;
+}
+
 }  // namespace
 
 float freq_noise(double x, double y, const float prd[4], const float amp[4]) {
@@ -155,13 +176,36 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                  const std::function<LampHead(const scen::LampRule&)>& head_of) {
     constexpr double kDegLat = 110574.0;  // metres per degree of latitude (mid-latitude average)
     std::vector<double> px, py, cum;
+    // Built-up test: road length per ~450 m cell. Suburban grids hold 4-6 km of road per cell, villages 2-4,
+    // open country under 1. Only built-up cells get lamps on unlit roads and house light, so the countryside
+    // between towns stays dark.
+    constexpr double kCellDeg = 1.0 / 250.0, kBuiltKm = 2.5;
+    std::unordered_map<uint64_t, float> dens;
+    auto dkey = [&](double lat, double lon) {
+        return ((uint64_t)(uint32_t)(int32_t)std::floor(lat / kCellDeg) << 32) | (uint32_t)(int32_t)std::floor(lon / kCellDeg);
+    };
+    for (const scen::Chain& c : tn.dsf.chains) {
+        if (c.count < 2 || c.def >= tn.defs.size() || !tn.defs[c.def]) continue;
+        const scen::RoadType* rt = tn.defs[c.def]->resolve(c.subtype);
+        if (!rt || !rt->cars) continue;
+        const scen::LL* p = &tn.dsf.pts[c.first];
+        for (uint32_t i = 1; i < c.count; ++i) {
+            double kxm = 111320.0 * std::cos(p[i].lat * 3.14159265358979 / 180.0);
+            double km = std::hypot((p[i].lon - p[i - 1].lon) * kxm, (p[i].lat - p[i - 1].lat) * kDegLat) / 1000.0;
+            dens[dkey(0.5 * (p[i].lat + p[i - 1].lat), 0.5 * (p[i].lon + p[i - 1].lon))] += (float)km;
+        }
+    }
+    std::unordered_set<uint64_t> mast_cells;  // junction high masts: at most one group per 800 m cell
+    auto built = [&](double lat, double lon) { auto it = dens.find(dkey(lat, lon)); return it != dens.end() && it->second >= kBuiltKm; };
     for (const scen::Chain& c : tn.dsf.chains) {
         if (c.count < 2) continue;
         ++st.chains;
         if (c.def >= tn.defs.size() || !tn.defs[c.def]) continue;
         const scen::RoadType* rt = tn.defs[c.def]->resolve(c.subtype);
-        if (!rt || rt->lamps.empty()) continue;
-        ++st.chains_with_rules;
+        if (!rt) continue;
+        const bool lit = !rt->lamps.empty();
+        if (!lit && !rt->cars) continue;
+        if (lit) ++st.chains_with_rules;
 
         const scen::LL* p = &tn.dsf.pts[c.first];
         // Local metres: x east, y north, from a fixed per-degree origin so the noise field is continuous.
@@ -227,6 +271,110 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                 }
                 h = hash32(h + 1);
                 s += r.dist_min + (r.dist_max - r.dist_min) * unit(h);
+            }
+        }
+
+        // --- far traffic and roadside commercial light on lit arterials and highways. From the air these are
+        // much of a city's light: freeways read as white/red streams, arterials are dotted with car parks and
+        // petrol stations. Far only: up close X-Plane draws its own cars and buildings.
+        // Road class for traffic, car parks and junction masts: from X-Plane's lamp models where they tell
+        // (highway / primary lamps), else from the lane count, which every road network has (third-party
+        // networks such as simHeaven use their own lamp models).
+        int top = 0;
+        for (const scen::LampRule& r : rt->lamps) top = std::max<int>(top, r.kind);
+        if (rt->lanes >= 6) top = scen::LAMP_HIGHWAY;
+        else if (rt->lanes >= 4) top = std::max<int>(top, scen::LAMP_PRIMARY);
+        const bool hwy = top == scen::LAMP_HIGHWAY;
+        size_t seg = 0;
+        // Point on the chain at arc length s, pushed `side` metres to the right of travel.
+        auto at = [&](double s, double side, double& x, double& y) {
+            while (seg + 2 < c.count && cum[seg + 1] < s) ++seg;
+            while (seg > 0 && cum[seg] > s) --seg;
+            double sl = cum[seg + 1] - cum[seg], t = sl > 1e-6 ? (s - cum[seg]) / sl : 0.0;
+            double dx = px[seg + 1] - px[seg], dy = py[seg + 1] - py[seg], dl = std::hypot(dx, dy);
+            x = px[seg] + dx * t; y = py[seg] + dy * t;
+            if (dl > 1e-6) { x += dy / dl * side; y -= dx / dl * side; }
+        };
+        auto emit = [&](double x, double y, uint8_t kind, uint8_t color, float head, uint32_t hh, uint8_t far_only = 1) {
+            double lat = lat0 + y / kDegLat, lon = lon0 + x / kx;
+            if (!keep(lat, lon)) return;
+            RoadLamp L{};
+            L.lat = lat; L.lon = lon; L.kind = kind; L.color = color; L.head_m = head;
+            L.level = (uint8_t)(hh & 3); L.far_only = far_only;
+            out.push_back(L);
+            ++st.lamps;
+        };
+        auto is_built = [&](double x, double y) { return built(lat0 + y / kDegLat, lon0 + x / kx); };
+        const RegionMix rmix = region_mix(lat0 + py[0] / kDegLat, lon0 + px[0] / kx);
+        const double halfw = std::max(3.0, (double)rt->width * 0.5);
+        // Unlit roads inside built-up areas: X-Plane's road type has no lamps, but real towns light these
+        // streets. Sparse, low side-street lamps, drawn like our other lamps (from X-Plane's lamp range out).
+        if (!lit) {
+            uint32_t uh = hash32(chain_seed ^ 0x0711u);
+            for (double s = 10.0 + unit(uh) * 100.0; s < len; uh = hash32(uh + 1), s += 100.0 + 80.0 * unit(uh)) {
+                double x, y;
+                uh = hash32(uh + 1);
+                at(s, (unit(uh) < 0.5f ? -1.0 : 1.0) * (halfw + 1.0), x, y);
+                if (!is_built(x, y) || unit(hash32(uh ^ 0xDEADu)) < kDeadShare) continue;
+                uint32_t d = hash2((int32_t)std::floor(x / 2000.0), (int32_t)std::floor(y / 2000.0), 0xD157u + (uint32_t)lat0 * 131u + (uint32_t)lon0);
+                emit(x, y, scen::LAMP_RESIDENTIAL, residential_color(rmix, unit(d)), 7.0f, uh, 0);
+            }
+        }
+        // House and window light: porches, yards, lit windows along streets in built-up areas. Warm, dim, and
+        // far only (X-Plane's own buildings have lit windows up close). Not along motorways.
+        if (!hwy) {
+            uint32_t hh = hash32(chain_seed ^ 0x4005Eu);
+            for (double s = unit(hh) * 300.0; s < len; hh = hash32(hh + 1), s += 300.0 + 350.0 * unit(hh)) {
+                double x, y;
+                hh = hash32(hh + 1);
+                at(s, (unit(hh) < 0.5f ? -1.0 : 1.0) * (halfw + 10.0 + 15.0 * unit(hash32(hh ^ 0x5u))), x, y);
+                if (is_built(x, y)) emit(x, y, kKindHouse, 6, 3.0f, hh);
+            }
+        }
+        // Motorway junctions: high-mast lighting, among the brightest points of a city from the air.
+        if (hwy) {
+            const int32_t mx = (int32_t)std::floor(px[0] / 800.0), my = (int32_t)std::floor(py[0] / 800.0);
+            uint32_t mh = hash2(mx, my, 0x3A57u + (uint32_t)lat0 * 131u + (uint32_t)lon0);
+            if (unit(mh) < 0.25f && mast_cells.insert(((uint64_t)(uint32_t)mx << 32) | (uint32_t)my).second) {
+                const uint8_t color = unit(hash32(mh ^ 0xC1u)) < rmix.hwy_hps ? 0 : 2;
+                for (int k = 0; k < 3; ++k) {
+                    uint32_t kh = hash32(mh + 0x200u + (uint32_t)k);
+                    emit(px[0] + (unit(kh) - 0.5) * 60.0, py[0] + (unit(hash32(kh)) - 0.5) * 60.0, kKindMast, color, 25.0f, kh);
+                }
+            }
+        }
+        if (top < scen::LAMP_PRIMARY) continue;
+        // Traffic: one carriageway of headlights, the other of tail lights; busy and quiet stretches (~3 km).
+        const double half = hwy ? 6.0 : 4.0, gmin = hwy ? 70.0 : 150.0, gmax = hwy ? 180.0 : 400.0;
+        for (int side = 0; side < 2; ++side) {
+            uint32_t th = hash32(chain_seed ^ (0x7AFF1Cu + (uint32_t)side * 0x9E3779B1u));  // own seed per side: no bias
+            seg = 0;
+            for (double s = unit(th) * gmax; s < len; th = hash32(th + 1), s += gmin + (gmax - gmin) * unit(th)) {
+                double x, y;
+                at(s, side ? -half : half, x, y);
+                th = hash32(th + 1);
+                if (unit(th) > 0.35f + 0.65f * value_noise(x / 3000.0, y / 3000.0, 0x7A11u)) continue;
+                emit(x, y, side ? kKindTaillights : kKindHeadlights, side ? 5 : 4, 1.0f, th);
+            }
+        }
+        // Commercial lots along arterials: a cluster of floodlights set back from the road, in the region's
+        // lamp mix (mostly LED, some sodium), more of them where the noise says the strip is busy.
+        if (hwy) continue;
+        const RegionMix& mix = rmix;
+        uint32_t ch = hash32(chain_seed ^ 0xC0AA5u);
+        seg = 0;
+        for (double s = 200.0; s < len; s += 450.0) {
+            double x, y;
+            ch = hash32(ch + 1);
+            const double set = (unit(ch) < 0.5f ? -1.0 : 1.0) * (30.0 + 35.0 * unit(hash32(ch ^ 0x51u)));
+            at(s, set, x, y);
+            ch = hash32(ch + 1);
+            if (unit(ch) > 0.25f * (0.4f + value_noise(x / 1500.0, y / 1500.0, 0x10A7u))) continue;
+            const uint8_t color = unit(hash32(ch ^ 0xC01u)) < mix.res_hps ? 0 : unit(hash32(ch ^ 0xC02u)) < 0.4f ? 3 : 2;
+            const int n = 3 + (int)(hash32(ch ^ 0x77u) % 5);
+            for (int k = 0; k < n; ++k) {
+                uint32_t kh = hash32(ch + 0x100u + (uint32_t)k);
+                emit(x + (unit(kh) - 0.5) * 45.0, y + (unit(hash32(kh)) - 0.5) * 45.0, kKindLot, color, 9.0f, kh);
             }
         }
     }

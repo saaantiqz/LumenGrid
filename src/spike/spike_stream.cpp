@@ -60,7 +60,16 @@ namespace {
 // ---- configuration ------------------------------------------------------------------------------
 // Residential / arterial / highway (cd). Arterials and highways carry about 2x and 3x the lamp power of side
 // streets (150-250 W vs 70-100 W HPS equivalents), which is why they read as bright lines from the air.
-constexpr float kKindCd[3] = {14500.0f, 30000.0f, 43500.0f};
+// 1.1.0: 35 % lower than 1.0.0 (users and real night photos: cities read as points with dark gaps, not a glowing
+// sheet). The night switch-off threshold in lamp_obj.cpp (only side streets go dark) is scaled to match.
+// Then far traffic: one point stands for a few cars (headlights seen from above and the side, tail lights much
+// dimmer), and roadside commercial floodlights (car parks, petrol stations, shops) brighter than a street lamp.
+// Tuned against ~20 aerial night photos (LA, European cities): side streets read as a dim, sparse fill between
+// clearly brighter arterial/highway lines (low-wattage LED with downward optics), and car parks/stadiums stand
+// out as the brightest patches. Ratio side street : arterial : highway about 1 : 2.6 : 3.8.
+// House/window light is dim and warm; motorway high masts (25 m, several floodlights each) are the brightest.
+// Extras are sparse (to keep the light count low), so each point stands for more cars/windows/floodlights.
+constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 24000.0f, 3500.0f, 45000.0f};
 constexpr int kNumBands = 10;
 // near, far, merge cell (0 = every lamp). Bands 0-6 are mode G's; 7-9 extend it to the horizon.
 const spike::LodSpec kBands[kNumBands] = {{0, 2500, 0},        {2500, 4000, 20},      {4000, 6500, 32},     {6500, 10000, 50},
@@ -83,7 +92,7 @@ inline float premerge_for(int depth, double size_m) { return depth == kTreeDepth
 constexpr float kXpLampLodM = 750.0f;
 constexpr double kHyst = 0.06;
 constexpr double kProbeM = 60000.0;                // tiles this close are measured with terrain probes
-constexpr double kMinRadiusM = 50000.0, kMaxRadiusM = 500000.0;
+constexpr double kMinRadiusM = 50000.0, kMaxRadiusM = 650000.0;
 constexpr int kElevN = 256;                        // DSF terrain grid per tile (~400 m)
 constexpr int kMaxInFlight = 6;
 // Dusk switch-on: photocells turn lamps on one by one around sunset. Published value = share of switch-on
@@ -311,7 +320,8 @@ std::shared_ptr<const Lights> cell_lights(const TileWork& w, const std::vector<u
     for (uint32_t i : idx) {
         const auto& l = w.lamps[i];
         Vec3 d = geo::to_ecef(l.lat, l.lon, ground[i] + l.head_m) - O;
-        src.push_back({(float)d.dot(e), (float)d.dot(u), (float)-d.dot(n), l.color, l.level, kKindCd[l.kind % 3] * spike::kLevel[l.level & 3]});
+        src.push_back({(float)d.dot(e), (float)d.dot(u), (float)-d.dot(n), l.color, l.level, kKindCd[l.kind % lamps::kNumKinds] * spike::kLevel[l.level & 3], l.far_only,
+                       (uint8_t)(l.kind == lamps::kKindHeadlights || l.kind == lamps::kKindTaillights ? 1 : l.kind == lamps::kKindHouse ? 2 : 0)});
     }
     auto lv = spike::build_lod_levels(src, {{0, 0, cell_m}});
     return std::make_shared<const Lights>(std::move(lv[0].lights));
@@ -381,12 +391,20 @@ void job_write(Job& j) {
     Lights merged;
     const Lights* use = &in;
     if (j.cell_m > 0) { merged = spike::merge_lights(in, j.cell_m); use = &merged; }
+    else {  // nearest band: X-Plane's own cars and buildings are there, so leave out far-only traffic and lots
+        for (const auto& l : in) if (!l.far_only) merged.push_back(l);
+        use = &merged;
+    }
     std::vector<spike::LodLevel> one = {{j.lod_near, 1000000, *use}};
     spike::LightFx fx;
     fx.dusk_dataref = kDuskDataref;
     fx.night_dataref = kNightDataref;
     fx.flicker_dataref = kFlickerDataref;
     fx.night_off = j.night.off;
+    // Late at night (00:30-05:00) roads empty and households sleep, everywhere: most traffic and about half
+    // of the house light are gone.
+    fx.cls_night_off[1] = 0.65f;
+    fx.cls_night_off[2] = 0.5f;
     fx.night_dim = j.night.dim;
     fx.flicker = j.band == 0;  // single lamps only: a merged far light is many lamps
     // Aiming tested 2026-12-11: X-Plane's directional falloff is far stronger than its notes suggest; from 2,000 m
@@ -475,7 +493,7 @@ inline void step_time(int k, double us) { g_step_sum[k] += us; g_step_max[k] = s
 XPLMMenuID g_menu = nullptr;
 int g_mi_on = 0, g_mi_off = 0;
 bool g_on = true;
-double g_cam_lat = 0, g_cam_lon = 0, g_cam_alt = 0, g_radius = kMinRadiusM;
+double g_cam_lat = 0, g_cam_lon = 0, g_cam_alt = 0, g_radius = kMinRadiusM, g_vis_radius = kMinRadiusM;
 double g_ref_x = NAN, g_ref_y = 0, g_ref_z = 0;
 double g_last_tile_update = 0;
 uint32_t g_frame = 0;
@@ -627,6 +645,11 @@ int show_band(const Cell& c) {
 void visit(int ci, double cx, double cy, double cz) {
     Cell& c = g_cells[ci];
     cell_near(c, cx, cy, cz);
+    if (c.near_m > g_vis_radius) {  // beyond the visible radius: prepare the farthest band, but draw nothing yet
+        c.want = -1;
+        ensure(ci, kNumBands - 1);
+        return;
+    }
     c.want = want_band(c);
     ensure(ci, c.want);
     if (c.want > 0 && c.near_m < kBands[c.want - 1].far_m * 1.2) ensure(ci, c.want - 1);
@@ -756,7 +779,11 @@ double tile_near(int lat, int lon) {
 void abort_setup(Tile& t);
 void update_tiles() {
     // Horizon distance from the camera height, plus 30 km so lamps just below the horizon still show.
-    g_radius = std::clamp(std::sqrt(2.0 * 6371000.0 * std::max(g_cam_alt, 50.0)) + 30000.0, kMinRadiusM, kMaxRadiusM);
+    // Tiles are read and built ahead of that (a quarter of the horizon further, at least 40 km), so at cruise
+    // the far city blocks are ready before they come into view instead of appearing one by one.
+    const double horizon = std::sqrt(2.0 * 6371000.0 * std::max(g_cam_alt, 50.0));
+    g_vis_radius = std::clamp(horizon + 30000.0, kMinRadiusM, kMaxRadiusM);
+    g_radius = std::clamp(g_vis_radius + std::max(40000.0, 0.25 * horizon), kMinRadiusM, kMaxRadiusM);
     double dlat = g_radius / 110574.0, dlon = g_radius / (111320.0 * std::max(0.05, std::cos(g_cam_lat * geo::kDeg)));
     for (int la = (int)std::floor(g_cam_lat - dlat); la <= (int)std::floor(g_cam_lat + dlat); ++la)
         for (int lo = (int)std::floor(g_cam_lon - dlon); lo <= (int)std::floor(g_cam_lon + dlon); ++lo) {
@@ -1058,10 +1085,15 @@ void push_fx(bool flicker_only) {
 
 // Share of lamps on from the sun's elevation (or X-Plane's own street-light switch, if it is further along,
 // e.g. under heavy overcast), in steps of one group. Instances get the new value only when a step changes.
+bool g_fade_low = false;  // user option: thin our lights out near the ground so runway lights stand out
+XPLMDataRef dr_agl = nullptr;
+constexpr double kFadeTopM = 457.0, kFadeKeep = 0.3;  // full below 1,500 ft AGL fades to 30 % at the ground
+
 void update_dusk() {
     double pitch = XPLMGetDataf(dr_sun);
     double f = std::clamp((kDuskStartDeg - pitch) / (kDuskStartDeg - kDuskFullDeg), 0.0, 1.0);
     if (dr_xp_lights) f = std::max(f, (double)XPLMGetDataf(dr_xp_lights));
+    if (g_fade_low && dr_agl) f *= std::clamp(kFadeKeep + (1.0 - kFadeKeep) * XPLMGetDataf(dr_agl) / kFadeTopM, kFadeKeep, 1.0);
     float q = (float)(std::floor(f * spike::kDuskGroups + 1e-6) / spike::kDuskGroups);
     if (q == g_dusk) return;
     log("stream: dusk: sun at %.1f deg, %.0f%% of lamps on", pitch, q * 100.0);
@@ -1187,13 +1219,33 @@ float loop_cb(float, float, int, void*) {
 }
 
 // ---- menu ---------------------------------------------------------------------------------------
-enum { M_ON = 1, M_OFF, M_BENCH, M_ABOUT };
-constexpr const char* kVersion = "1.0.0";
+enum { M_ON = 1, M_OFF, M_BENCH, M_ABOUT, M_FADE };
+int g_mi_fade = 0;
+XPLMCommandRef g_cmd_toggle = nullptr, g_cmd_fade = nullptr;
+
+std::string prefs_path() { return g_dir + "LumenGrid_prefs.txt"; }
+void save_prefs() {
+    if (FILE* f = std::fopen(prefs_path().c_str(), "w")) { std::fprintf(f, "fade_low %d\n", g_fade_low ? 1 : 0); std::fclose(f); }
+}
+void load_prefs() {
+    if (FILE* f = std::fopen(prefs_path().c_str(), "r")) {
+        int v = 0;
+        if (std::fscanf(f, " fade_low %d", &v) == 1) g_fade_low = v != 0;
+        std::fclose(f);
+    }
+}
+void set_fade(bool on) {
+    g_fade_low = on;
+    XPLMCheckMenuItem(g_menu, g_mi_fade, on ? xplm_Menu_Checked : xplm_Menu_Unchecked);
+    save_prefs();
+    log("stream: fade near the ground %s", on ? "on" : "off");
+}
+constexpr const char* kVersion = "1.1.0";
 
 // ---- About window: plain text in an X-Plane floating window ---------------------------------------
 XPLMWindowID g_about = nullptr;
 const char* const kAboutLines[] = {
-    "LumenGrid 1.0.0",
+    "LumenGrid 1.1.0",
     "",
     "Street lights for every city in X-Plane 12, from up close to the horizon.",
     "",
@@ -1205,6 +1257,10 @@ const char* const kAboutLines[] = {
     "- Lamps switch on gradually at dusk",
     "- Late at night some streets go dark or dim, where that is the practice",
     "- A few failing lamps flicker, a few are burned out",
+    "- Far traffic on motorways and main roads, car parks, motorway junctions",
+    "- Lamps and house light in built-up areas, the countryside stays dark",
+    "- Traffic and house light thin out late at night",
+    "- Optional fade near the ground; commands lumengrid/toggle, fade_low_toggle",
     "- Lamps load during the loading screen, so flights start fully lit",
     "- Far lamps are merged and streamed on background threads to keep it light",
     "",
@@ -1266,7 +1322,16 @@ void menu_cb(void*, void* item) {
             log("stream: benchmark started: 3 rounds of OFF, ON - 12 s each. Hands off for 75 seconds.");
             break;
         case M_ABOUT: show_about(); break;
+        case M_FADE: set_fade(!g_fade_low); break;
     }
+}
+
+// Bindable commands (Settings > Keyboard / Joystick): lumengrid/toggle and lumengrid/fade_low_toggle.
+int cmd_cb(XPLMCommandRef cmd, XPLMCommandPhase phase, void*) {
+    if (phase != xplm_CommandBegin) return 0;
+    if (cmd == g_cmd_toggle) { g_bench.running = false; set_on(!g_on); }
+    else if (cmd == g_cmd_fade) set_fade(!g_fade_low);
+    return 0;
 }
 
 }  // namespace
@@ -1313,6 +1378,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     dr_night_own = reg(kNightDataref, 1);
     dr_flicker_own = reg(kFlickerDataref, 2);
     dr_local_time = XPLMFindDataRef("sim/time/local_time_sec");
+    dr_agl = XPLMFindDataRef("sim/flightmodel/position/y_agl");
     dr_run_time = XPLMFindDataRef("sim/time/total_running_time_sec");
     dr_lat_ref = XPLMFindDataRef("sim/flightmodel/position/lat_ref");
     dr_lon_ref = XPLMFindDataRef("sim/flightmodel/position/lon_ref");
@@ -1353,6 +1419,14 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     g_mi_on = XPLMAppendMenuItem(g_menu, "Lamps: ON", (void*)M_ON, 0);
     g_mi_off = XPLMAppendMenuItem(g_menu, "Lamps: OFF", (void*)M_OFF, 0);
     XPLMAppendMenuSeparator(g_menu);
+    g_mi_fade = XPLMAppendMenuItem(g_menu, "Fade near the ground (below 1,500 ft)", (void*)M_FADE, 0);
+    load_prefs();
+    XPLMCheckMenuItem(g_menu, g_mi_fade, g_fade_low ? xplm_Menu_Checked : xplm_Menu_Unchecked);
+    g_cmd_toggle = XPLMCreateCommand("lumengrid/toggle", "LumenGrid: lamps on/off");
+    g_cmd_fade = XPLMCreateCommand("lumengrid/fade_low_toggle", "LumenGrid: fade near the ground on/off");
+    XPLMRegisterCommandHandler(g_cmd_toggle, cmd_cb, 1, nullptr);
+    XPLMRegisterCommandHandler(g_cmd_fade, cmd_cb, 1, nullptr);
+    XPLMAppendMenuSeparator(g_menu);
     XPLMAppendMenuItem(g_menu, "Run benchmark (75 s, hands off)", (void*)M_BENCH, 0);
     XPLMAppendMenuSeparator(g_menu);
     {
@@ -1374,6 +1448,8 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
 
 PLUGIN_API void XPluginStop() {
     if (g_about) { XPLMDestroyWindow(g_about); g_about = nullptr; }
+    if (g_cmd_toggle) XPLMUnregisterCommandHandler(g_cmd_toggle, cmd_cb, 1, nullptr);
+    if (g_cmd_fade) XPLMUnregisterCommandHandler(g_cmd_fade, cmd_cb, 1, nullptr);
     {
         std::lock_guard<std::mutex> lk(g_mx);
         g_quit = true;

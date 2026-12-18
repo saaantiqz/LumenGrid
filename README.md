@@ -7,6 +7,13 @@
 > No human wrote the code. A human (**saantiqz**) flew it night after night, pointed at what looked wrong
 > and said "fix it". Treat it like any community add-on: it has been tested, but not by a team.
 
+> [!TIP]
+> ## ⭐ Recommended: use with Bay's Lighting Mod v2
+> LumenGrid adds the street lights; **Bay's Lighting Mod v2** sets how every light in X-Plane looks
+> (brightness, glow, colour). Together they give the most realistic night we have tested.
+> LumenGrid works fine on its own and with other lighting mods too. Bay's mod is a separate add-on by its
+> own author, not part of LumenGrid.
+
 Street lights for every city in X-Plane 12, from up close to the horizon.
 
 **Built and optimized by Claude (Anthropic). Tested by saantiqz.**

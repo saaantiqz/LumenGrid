@@ -85,6 +85,11 @@ int main(int argc, char** argv) {
     }
     CHECK(net.resolve(703) && net.resolve(703)->lamps[0].kind == scen::LAMP_HIGHWAY);
     CHECK(net.resolve(999) == nullptr);
+    {   // CAR lanes mark a real road (rails and power lines have none)
+        scen::NetDef n2;
+        CHECK(scen::parse_net("A\n800\nROADS\nROAD_TYPE 5 10 10 0 1 1 1\nCAR_DRAPED 1 2.0 13 0 0 0\nROAD_TYPE 6 4 4 0 1 1 1\n", n2));
+        CHECK(n2.resolve(5) && n2.resolve(5)->cars && n2.resolve(6) && !n2.resolve(6)->cars);
+    }
 
     // --- synthetic DSF: one overlay chain of 3 points, 1 km east-west at 34N
     Buf prop; prop.str("sim/overlay"); prop.str("1"); prop.str("sim/exclude_net"); prop.str("-119/33/-118/34");
@@ -139,6 +144,25 @@ int main(int argc, char** argv) {
         // Travelling east, lateral -5 m (left) puts lamps 5 m north of the road.
         CHECK(std::fabs((out[0].lat - lat) * 110574.0 - 5.0) < 0.2);
         CHECK(out[0].head_m > 5 && out[0].kind == scen::LAMP_RESIDENTIAL);
+        for (const auto& l : out) CHECK(l.kind < lamps::kKindHeadlights && !l.far_only);  // side street: no traffic
+    }
+    // --- highway: far-only traffic streams, headlights on one side and tail lights on the other
+    {
+        scen::TileNetworks th = tn;
+        th.dsf.chains[0].subtype = 703;
+        std::vector<lamps::RoadLamp> o2;
+        lamps::PlaceStats s2;
+        lamps::place_lamps(th, [](double, double) { return true; }, o2, s2);
+        size_t nh = 0, tail = 0, lot = 0;
+        double north_h = 0, north_t = 0;
+        for (const auto& l : o2) {
+            if (l.kind == lamps::kKindHeadlights) { ++nh; north_h += (l.lat - lat) * 110574.0; CHECK(l.far_only && l.color == 4 && l.head_m < 2); }
+            if (l.kind == lamps::kKindTaillights) { ++tail; north_t += (l.lat - lat) * 110574.0; CHECK(l.far_only && l.color == 5); }
+            if (l.kind == lamps::kKindLot) ++lot;
+        }
+        CHECK(nh >= 5 && nh <= 40 && tail >= 5 && tail <= 40);  // 1 km at 25-75 m gaps, some skipped
+        CHECK(lot == 0);                                             // no car parks on a highway
+        if (nh && tail) CHECK(north_h / nh < -3 && north_t / tail > 3);  // east-bound: right side is south
     }
 
     // --- noise equalisation: band [0.2, 0.3) chosen ~10 % of the time
@@ -199,7 +223,12 @@ int main(int argc, char** argv) {
         CHECK(la.res_hps < 0.1f && moscow.res_hps > 0.6f);
         CHECK(std::string(rome.name) == "Italy" && std::string(berlin.name).find("Germany") == 0 && std::string(tokyo.name) == "Japan/Korea");
         CHECK(std::string(london.name).rfind("London", 0) == 0);
+        CHECK(std::string(lamps::region_mix(40.4, -3.7).name) == "Iberia" && std::string(lamps::region_mix(48.85, 2.35).name) == "France");
+        CHECK(std::string(lamps::region_mix(30.05, 31.25).name) == "Egypt" && lamps::region_mix(-23.55, -46.63).res_hps < 0.2f);
         for (auto m : {la, moscow, london, rome, berlin, tokyo}) CHECK(m.res_hps + m.res_3000 + m.res_cool <= 1.0f && m.hwy_hps <= 1.0f);
+        // Cities convert side streets before highways, so no region may have more sodium on residential streets.
+        for (double lat = -50; lat <= 70; lat += 2.5)
+            for (double lon = -175; lon <= 175; lon += 2.5) { auto m = lamps::region_mix(lat, lon); CHECK(m.hwy_hps >= m.res_hps); }
     }
     CHECK(scen::lamp_kind_for("lib/street/streetlights/HighwayRampLight_01.obj") == scen::LAMP_HIGHWAY);
     // --- lamp head on the arm: road heading north, lamp on the left turned 90 deg clockwise (X-Plane's

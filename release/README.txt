@@ -1,6 +1,14 @@
-LumenGrid 1.0.0
+LumenGrid 1.1.0
 Street lights for every city in X-Plane 12, from up close to the horizon.
 Built and optimized by Claude (Anthropic). Tested by saantiqz.
+
+========================================================================
+  RECOMMENDED: use with BAY'S LIGHTING MOD V2
+  LumenGrid adds the street lights; Bay's Lighting Mod v2 sets how every
+  light in X-Plane looks. Together they give the most realistic night we
+  have tested. LumenGrid also works on its own and with other lighting
+  mods. Bay's mod is a separate add-on by its own author.
+========================================================================
 
 NOTE: LumenGrid was completely vibe coded by Claude. Every line of code was
 written by Claude (Anthropic) from plain-English requests; a human tested it.
@@ -19,9 +27,16 @@ city from the air, not a small lit patch in the dark.
 - Regional lamp colours: the real mix of orange sodium lamps and white LEDs for
   each region, based on published conversion figures (e.g. London mostly LED,
   Germany and France still partly sodium).
+- Far traffic: streams of headlights and red tail lights on motorways and
+  main roads, out where X-Plane's own cars stop.
+- Roadside car parks and petrol stations, and high-mast lighting at
+  motorway junctions.
+- Built-up areas (suburbs, villages) get lamps even on roads X-Plane leaves
+  unlit, plus far house and window light. The countryside stays dark.
 - Lamps switch on gradually at dusk.
 - Late at night (00:30-05:00 local), where it is the real practice, some small
   streets go dark (France, UK, Germany...) and some LEDs dim (UK, Scandinavia...).
+- Late at night most traffic and about half of the house light go dark.
 - A few failing lamps flicker on and off, and a few are burned out.
 - Lamps load during X-Plane's loading screen, so a flight starts fully lit.
   The loading screen takes a little longer the first time in a new area
@@ -55,13 +70,23 @@ IN THE SIM
 ----------
 Plugins > LumenGrid:
 - Lamps: ON / OFF     turn the extra lamps on or off at any time
+- Fade near the ground (below 1,500 ft)
+                      thins LumenGrid's lights on final so runway lights
+                      stand out (off by default, remembered)
 - Run benchmark       measures what LumenGrid costs on your PC (75 s, hands
                       off); the result is written to X-Plane's Log.txt
 - About LumenGrid     what the plugin does, and credits
 
+Commands you can bind to a key or joystick button (Settings > Keyboard):
+- lumengrid/toggle            lamps on/off
+- lumengrid/fade_low_toggle   fade near the ground on/off
+
 
 PERFORMANCE
 -----------
+1.1.0 adds traffic, house light and more lamps in towns (about 60 % more
+lights placed over a big city, most of them far away and merged). The
+figures below are from 1.0.0; 1.1.0 costs somewhat more.
 Measured over Los Angeles at night, 2,000 m, about 260,000 lights in view out
 to 190 km (i5-10400F, RX 9060 XT, 1080p):
 - LumenGrid's own work: about 0.3 ms per frame

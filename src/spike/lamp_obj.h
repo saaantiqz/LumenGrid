@@ -47,7 +47,9 @@ void palette_uv(int color, int level, float& s, float& t);
 
 bool write_b1_lights_obj(const std::string& path, const std::vector<ObjLamp>& lamps, double intensity_cd, float max_dist_m = 100000);
 // Merged-light LOD object: one LIGHT_PARAM spot_params_bb_pm per light, grouped in ATTR_LOD ranges.
-struct LodLight { float x, y, z, r, g, b, cd; };
+// cls: 0 street/flood lamp, 1 traffic, 2 house light. Classes are never merged together, so late-night
+// effects can treat them differently (traffic thins out, houses go dark, lamps follow the council policy).
+struct LodLight { float x, y, z, r, g, b, cd; uint8_t far_only = 0, cls = 0; };
 struct LodLevel { float near_m, far_m; std::vector<LodLight> lights; };
 // named_light: nullptr = photometric LIGHT_PARAM spot_params_bb_pm per light; otherwise LIGHT_NAMED <name> x y z
 // (fixed colour/intensity from X-Plane's lights.txt, used to compare per-light cost).
@@ -72,6 +74,7 @@ struct LightFx {
     const char* night_dataref = nullptr;
     const char* flicker_dataref = nullptr;
     float night_off = 0, night_dim = 0, dim_factor = 0.5f;
+    float cls_night_off[3] = {0, 0, 0};  // share of traffic / house lights gone late at night (everywhere)
     bool flicker = false;
     bool aim = true;
 };
@@ -82,7 +85,7 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
 // their intensity-weighted centroid, with the summed intensity and weighted colour (light is conserved).
 // cell_m <= 0 keeps every lamp.
 struct LodSpec { float near_m, far_m, cell_m; };
-struct SrcLamp { float x, y, z; uint8_t color, level; float cd; };
+struct SrcLamp { float x, y, z; uint8_t color, level; float cd; uint8_t far_only = 0, cls = 0; };
 std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const std::vector<LodSpec>& specs);
 // The same merge applied to already-merged lights (merging is associative: per-channel intensities add,
 // positions are intensity-weighted). cell_m <= 0 returns the input.

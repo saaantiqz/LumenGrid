@@ -31,6 +31,8 @@ struct LampRule {
 
 struct RoadType {
     float width = 0, center = 0;
+    bool cars = false;               // has CAR_DRAPED/CAR_GRADED lanes: a real road, not a railway or power line
+    uint8_t lanes = 0;               // number of CAR lanes (both directions): 4+ main road, 6+ motorway
     std::vector<LampRule> lamps;
 };
 

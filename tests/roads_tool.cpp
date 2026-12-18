@@ -53,8 +53,9 @@ int main(int argc, char** argv) {
             std::printf("tile %+03d%+04d: read %.0f ms, place %.0f ms\n", la, lo, t2 - t1, now_ms() - t2);
             for (auto& l : rep.lines) std::printf("   %s\n", l.c_str());
         }
-    size_t kinds[3] = {}, colors[3] = {};
-    for (auto& l : all) { ++kinds[l.kind % 3]; ++colors[l.color % 3]; }
+    size_t kinds[3] = {}, colors[3] = {}, extra[lamps::kNumKinds] = {};
+    for (auto& l : all) { ++extra[l.kind % lamps::kNumKinds]; if (l.kind < 3) { ++kinds[l.kind]; ++colors[l.color % 3]; } }
+    std::printf("extra: headlights %zu, taillights %zu, lots %zu, houses %zu, masts %zu, all lights %zu\n", extra[3], extra[4], extra[5], extra[6], extra[7], all.size());
     std::printf("chains %zu (with lamp rules %zu), road %.0f km, candidates %zu, lamps %zu (%.1f per road km)\n", st.chains, st.chains_with_rules,
                 st.road_km, st.candidates, all.size(), st.road_km > 0 ? all.size() / st.road_km : 0.0);
     std::printf("kinds: residential %zu, primary %zu, highway %zu | colours: HPS %zu, 3000K %zu, 4000K %zu | total %.0f ms\n", kinds[0], kinds[1],

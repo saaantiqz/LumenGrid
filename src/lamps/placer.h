@@ -17,7 +17,11 @@ struct RoadLamp {
     uint8_t kind;      // scen::LampKind
     uint8_t color;     // 0 HPS, 1 LED 3000 K, 2 LED 4000 K, 3 LED cool 5000-5700 K
     uint8_t level;     // 0..3 brightness variant
+    uint8_t far_only;  // 1 = not drawn in the nearest band (X-Plane draws its own cars and buildings up close)
 };
+// Light kinds beyond scen::LampKind (street lamps 0-2): far traffic and roadside commercial lighting.
+// Also: house and window light in built-up areas, and high-mast lighting at motorway junctions.
+constexpr uint8_t kKindHeadlights = 3, kKindTaillights = 4, kKindLot = 5, kKindHouse = 6, kKindMast = 7, kNumKinds = 8;
 
 struct PlaceStats { size_t chains = 0, chains_with_rules = 0, candidates = 0, lamps = 0; double road_km = 0; };
 

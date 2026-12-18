@@ -214,7 +214,7 @@ int main(int argc, char** argv) {
         std::vector<lg::spike::LodLight> ls;
         for (int i = 0; i < 6000; ++i) {
             bool sodium = i % 2;
-            ls.push_back({(float)(i % 80) * 23.0f, 8.0f, (float)(i / 80) * 27.0f, 1.0f, sodium ? 0.463f : 0.82f, sodium ? 0.176f : 0.64f, 15000.0f});
+            ls.push_back({(float)(i % 80) * 23.0f, 8.0f, (float)(i / 80) * 27.0f, 1.0f, sodium ? 0.463f : 0.82f, sodium ? 0.176f : 0.64f, 9400.0f});  // side-street brightness (kKindCd[0])
         }
         lg::spike::LightFx fx;
         fx.dusk_dataref = "d";
@@ -244,8 +244,32 @@ int main(int argc, char** argv) {
         CHECK(count("ANIM_begin") == count("ANIM_end"));
         CHECK(count("LIGHT_PARAM") == ls.size() + fc.dimmed);
         CHECK(count("ATTR_LOD 0 ") == 1);  // starts at 0 (X-Plane's rule)
-        CHECK(count("7500cd") >= fc.dimmed);                              // dimmed copies at half intensity
+        CHECK(count("4700cd") >= fc.dimmed);                              // dimmed copies at half intensity
         CHECK(count(" 0 1 0 0.25") > 0 && count(" 0 1 0 0.70") > 0);       // LED aimed narrower than sodium (when aim is on)
+    }
+
+    // --- light classes: a lamp, a car and a house in one merge cell stay three lights; late at night the
+    // traffic and house classes thin out everywhere (no council policy needed), lamps do not.
+    {
+        std::vector<lg::spike::SrcLamp> src = {{1, 8, 1, 2, 0, 9000, 1, 0}, {2, 1, 2, 4, 0, 3600, 1, 1}, {3, 3, 3, 6, 0, 1300, 1, 2}};
+        auto lv = lg::spike::build_lod_levels(src, {{0, 1000, 50}});
+        CHECK(lv.size() == 1 && lv[0].lights.size() == 3);
+        auto again = lg::spike::merge_lights(lv[0].lights, 60);
+        CHECK(again.size() == 3);
+        CHECK(lg::spike::merge_lights(lv[0].lights, 400).size() == 1);  // far bands merge every class
+        std::vector<lg::spike::LodLight> many;
+        for (int i = 0; i < 3000; ++i) {
+            uint8_t cls = (uint8_t)(i % 3);
+            many.push_back({(float)(i % 60) * 41.0f, 3.0f, (float)(i / 60) * 37.0f, 1.0f, 0.62f, 0.30f, 3000.0f, 1, cls});
+        }
+        lg::spike::LightFx fx;
+        fx.night_dataref = "n";
+        fx.cls_night_off[1] = 0.65f;
+        fx.cls_night_off[2] = 0.5f;
+        lg::spike::FxCounts fc;
+        CHECK(lg::spike::write_lights_fx(tmp + "t_cls.obj", {{0, 100000, many}}, fx, &fc));
+        CHECK(fc.night_off > 450 + 550 && fc.night_off < 650 + 750);  // ~65 % of 1000 cars + ~50 % of 1000 houses
+        CHECK(fc.flicker == 0 && fc.dimmed == 0);
     }
 
     std::printf(g_fail ? "spike_b: %d failures\n" : "spike_b: all passed\n", g_fail);
