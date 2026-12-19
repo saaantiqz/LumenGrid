@@ -198,10 +198,10 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
                     // Width: the omni share of a directional billboard. Interpolated by warmth (blue channel) so
                     // merged mixed lights land in between.
                     float hps = std::clamp((0.42f - l.b) / 0.24f, 0.0f, 1.0f);
-                    std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 1 0 %.2f\n", l.x, l.y, l.z, l.r, l.g, l.b, it.cd,
+                    std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 1 0 %.2f\n", l.x, l.y, l.z, l.r, l.g, l.b, it.cd * fx.cd_scale,
                                  0.25f + 0.45f * hps);
                 } else
-                    std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 0 0 1\n", l.x, l.y, l.z, l.r, l.g, l.b, it.cd);
+                    std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 0 0 1\n", l.x, l.y, l.z, l.r, l.g, l.b, it.cd * fx.cd_scale);
             }
             while (depth--) std::fprintf(f, "ANIM_end\n");
         }

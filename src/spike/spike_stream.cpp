@@ -25,6 +25,8 @@
 #include <XPLMProcessing.h>
 #include <XPLMScenery.h>
 #include <XPLMUtilities.h>
+#include <XPStandardWidgets.h>
+#include <XPWidgets.h>
 
 #include "common/geo.h"
 #include "common/log.h"
@@ -34,6 +36,8 @@
 #include "spike/lamp_obj.h"
 
 #include <windows.h>
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")
 #include <intrin.h>
 
 #include <algorithm>
@@ -41,6 +45,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cctype>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -102,6 +107,7 @@ constexpr const char* kNightDataref = "lumengrid/night";      // 1 during late-n
 constexpr const char* kFlickerDataref = "lumengrid/flicker";  // 0..1 sawtooth driving failing lamps
 constexpr double kNightStartH = 0.5, kNightEndH = 5.0;              // local time
 constexpr double kFlickerCycleS = 40.0;
+std::atomic<float> g_cd_scale{1.0f};  // light size option, read by the workers when writing light files
 constexpr double kDuskStartDeg = 1.5, kDuskFullDeg = -3.0;  // sun elevation: first lamps on, all on
 
 // ---- small helpers ------------------------------------------------------------------------------
@@ -137,6 +143,7 @@ struct TileWork {
     lamps::PlaceStats st;
     double read_ms = 0, build_ms = 0;
     bool probe = false;
+    lamps::PlaceOptions opt;  // which lights to place (menu), fixed when the tile is read
     double lat0 = 0, lon0 = 0, dlat = 0, dlon = 0;  // probe lattice
     std::vector<std::pair<int, int>> keys;
     std::unordered_map<uint64_t, uint32_t> index;
@@ -168,6 +175,9 @@ struct Cell {
     double lx = 0, ly = 0, lz = 0, near_m = 1e12;
     XPLMDrawInfoDouble_t pose{};
     uint32_t stamp = 0;  // last frame it was within reach (unloading)
+    uint32_t ver_all = 0, ver_flick = 0;  // which dusk/night and flicker values its instance has been given
+    uint16_t wg[kNumBands] = {};          // light-file generation of each band's file (brightness changes)
+    bool stale[kNumBands] = {};           // loaded object is from an older generation: shown until the new one is in
 };
 std::vector<Cell> g_cells;
 std::vector<int> g_free_cells;
@@ -200,6 +210,7 @@ struct Job {
     float cell_m = 0, lod_near = 0;
     lamps::NightPolicy night{};
     std::string path;
+    uint16_t wgen = 0;  // WRITE: light-file generation
     // results
     bool ok = false;
     uint32_t count = 0, flick = 0;
@@ -265,7 +276,7 @@ void job_read(Job& j) {
         if (n) { sum.x /= n; sum.y /= n; sum.z /= n; sum.ok = true; }
         return heads[&r] = sum;
     };
-    for (auto& n : nets) lamps::place_lamps(n, keep, w.lamps, w.st, head_of);
+    for (auto& n : nets) lamps::place_lamps(n, keep, w.lamps, w.st, head_of, w.opt);
     w.report = std::move(rep.lines);
     if (!w.lamps.empty()) {
         std::string base = scen::base_mesh_path(w.lat, w.lon, g_packs), err;
@@ -406,6 +417,7 @@ void job_write(Job& j) {
     fx.cls_night_off[1] = 0.65f;
     fx.cls_night_off[2] = 0.5f;
     fx.night_dim = j.night.dim;
+    fx.cd_scale = g_cd_scale.load();
     fx.flicker = j.band == 0;  // single lamps only: a merged far light is many lamps
     // Aiming tested 2026-12-11: X-Plane's directional falloff is far stronger than its notes suggest; from 2,000 m
     // most of the city is seen at a shallow angle and the far lamps faded. Off: lamps shine evenly again.
@@ -484,6 +496,7 @@ bool g_pre_redone = false;
 XPLMDataRef dr_zulu, dr_gpu, dr_vx, dr_vy, dr_vz, dr_lat_ref, dr_lon_ref, dr_sun, dr_xp_lights, dr_dusk_own;
 float g_fx[3] = {1.0f, 0.0f, 0.0f};  // dusk, night, flicker: the values every instance gets
 float& g_dusk = g_fx[0];
+uint32_t g_ver_all = 1, g_ver_flick = 1;  // bumped on a change; see pace_fx()
 float fx_get(void* ref) { return g_fx[(intptr_t)ref]; }
 XPLMDataRef dr_night_own = nullptr, dr_flicker_own = nullptr, dr_local_time = nullptr, dr_run_time = nullptr;
 // Per-step plugin time for the status line (sum and max over the window, microseconds).
@@ -496,6 +509,9 @@ bool g_on = true;
 double g_cam_lat = 0, g_cam_lon = 0, g_cam_alt = 0, g_radius = kMinRadiusM, g_vis_radius = kMinRadiusM;
 double g_ref_x = NAN, g_ref_y = 0, g_ref_z = 0;
 double g_last_tile_update = 0;
+lamps::PlaceOptions g_opt;  // menu: which lights to place
+int g_range_km = 0;         // settings: how far out lamps are shown (0: to the horizon)
+int g_reload_n = 0;          // bumped when the options change: tiles are read again into new folders
 uint32_t g_frame = 0;
 int g_loads_pending = 0, g_loads_failed = 0;
 bool g_sync_load = false;
@@ -503,7 +519,14 @@ int g_pose_budget = 0;  // pose precomputes left this frame  // preload while X-
 size_t g_loads_done = 0, g_unloads = 0, g_writes_done = 0, g_swaps = 0, g_tiles_built = 0, g_unload_cursor = 0;
 double g_probe_ms = 0;
 
-struct LoadRef { int cell; uint32_t gen; int band; };
+struct LoadRef { int cell; uint32_t gen; int band; uint16_t wg; };
+// Light-file generation: bumped when the brightness changes, so every band is written again under a new name
+// (X-Plane keeps loaded objects by path) and swapped in place while the old one stays on screen.
+uint16_t g_wgen = 0;
+void band_suffix(char* out, size_t n, int band, uint16_t wg) {
+    if (wg) std::snprintf(out, n, "_%d_w%u.obj", band, (unsigned)wg);
+    else std::snprintf(out, n, "_%d.obj", band);
+}
 struct LoadReq { double prio; int cell; int band; };
 std::vector<LoadReq> g_load_reqs;
 
@@ -538,7 +561,22 @@ void loaded_cb(XPLMObjectRef obj, void* ref) {
     bool mine = r->cell >= 0 && r->cell < (int)g_cells.size() && g_cells[r->cell].alive && g_cells[r->cell].gen == r->gen;
     if (!obj) ++g_loads_failed;
     else if (!mine) XPLMUnloadObject(obj);
-    else { g_cells[r->cell].obj[r->band] = obj; ++g_loads_done; }
+    else {
+        Cell& c = g_cells[r->cell];
+        const int b = r->band;
+        if (r->wg != c.wg[b]) {  // finished after a brightness change: only a stand-in until the new file loads
+            if (c.obj[b]) XPLMUnloadObject(obj);
+            else { c.obj[b] = obj; c.stale[b] = true; }
+        } else {
+            if (c.obj[b]) {  // swap in place of the older brightness
+                if (c.cur == b && c.inst) { XPLMDestroyInstance(c.inst); c.inst = nullptr; c.cur = -1; }
+                XPLMUnloadObject(c.obj[b]);
+            }
+            c.obj[b] = obj;
+            c.stale[b] = false;
+        }
+        ++g_loads_done;
+    }
     if (mine) g_cells[r->cell].loading[r->band] = false;
     delete r;
 }
@@ -621,11 +659,12 @@ void ensure(int ci, int b) {
         // (centre distance 750 m + the block's radius); otherwise its near side doubled X-Plane's lamps.
         j.lod_near = b <= 1 ? kXpLampLodM + (float)c.radius : 0.0f;
         j.night = lamps::night_policy(c.lat, c.lon);
-        char suffix[16];
-        std::snprintf(suffix, sizeof suffix, "_%d.obj", b);
+        j.wgen = c.wg[b] = g_wgen;
+        char suffix[24];
+        band_suffix(suffix, sizeof suffix, b, g_wgen);
         j.path = g_gen_dir + c.path + suffix;
         push_job(std::move(j));
-    } else if (c.fstate[b] == 2 && !c.obj[b] && !c.loading[b]) {
+    } else if (c.fstate[b] == 2 && (!c.obj[b] || c.stale[b]) && !c.loading[b]) {
         g_load_reqs.push_back({c.near_m, ci, b});
     }
     // Ready before it is shown, but at most ~150 per frame: each costs 7 coordinate conversions, and a big
@@ -704,6 +743,8 @@ void apply(Node& n) {
             c.inst = XPLMCreateInstance(c.obj[c.cur], drefs);
             XPLMInstanceSetAutoShift(c.inst);
             XPLMInstanceSetPositionDouble(c.inst, &c.pose, g_fx);
+            c.ver_all = g_ver_all;
+            c.ver_flick = g_ver_flick;
         }
         ++g_swaps;
     }
@@ -730,16 +771,16 @@ void select_lamps() {
     for (const LoadReq& r : g_load_reqs) {
         if (g_loads_pending >= kMaxInFlight) break;
         Cell& c = g_cells[r.cell];
-        if (c.obj[r.band] || c.loading[r.band]) continue;
+        if ((c.obj[r.band] && !c.stale[r.band]) || c.loading[r.band]) continue;
         c.loading[r.band] = true;
         ++g_loads_pending;
-        char suffix[16];
-        std::snprintf(suffix, sizeof suffix, "_%d.obj", r.band);
+        char suffix[24];
+        band_suffix(suffix, sizeof suffix, r.band, c.wg[r.band]);
         std::string p = g_rel_gen + c.path + suffix;
         for (auto& ch : p)
             if (ch == '\\') ch = '/';
-        if (g_sync_load) loaded_cb(XPLMLoadObject(p.c_str()), new LoadRef{r.cell, c.gen, r.band});
-        else XPLMLoadObjectAsync(p.c_str(), loaded_cb, new LoadRef{r.cell, c.gen, r.band});
+        if (g_sync_load) loaded_cb(XPLMLoadObject(p.c_str()), new LoadRef{r.cell, c.gen, r.band, c.wg[r.band]});
+        else XPLMLoadObjectAsync(p.c_str(), loaded_cb, new LoadRef{r.cell, c.gen, r.band, c.wg[r.band]});
     }
     double t_load = qpc_us();
     step_time(S_LOAD, t_load - t_walk);
@@ -753,6 +794,7 @@ void select_lamps() {
             if (!c.obj[b] || b == c.cur) continue;
             bool keep = reach && std::abs(b - c.want) <= 1;
             if (c.level == 0 && b == c.want) keep = true;  // the tile's own object stays (cheap, far view)
+            if (c.want < 0 && b == kNumBands - 1) keep = reach;  // prepared just past the horizon: keep, don't reload
             if (!keep) { XPLMUnloadObject(c.obj[b]); c.obj[b] = nullptr; ++g_unloads; }
         }
     }
@@ -783,6 +825,7 @@ void update_tiles() {
     // the far city blocks are ready before they come into view instead of appearing one by one.
     const double horizon = std::sqrt(2.0 * 6371000.0 * std::max(g_cam_alt, 50.0));
     g_vis_radius = std::clamp(horizon + 30000.0, kMinRadiusM, kMaxRadiusM);
+    if (g_range_km > 0) g_vis_radius = std::max(kMinRadiusM, std::min(g_vis_radius, g_range_km * 1000.0));  // user distance limit
     g_radius = std::clamp(g_vis_radius + std::max(40000.0, 0.25 * horizon), kMinRadiusM, kMaxRadiusM);
     double dlat = g_radius / 110574.0, dlon = g_radius / (111320.0 * std::max(0.05, std::cos(g_cam_lat * geo::kDeg)));
     for (int la = (int)std::floor(g_cam_lat - dlat); la <= (int)std::floor(g_cam_lat + dlat); ++la)
@@ -799,12 +842,14 @@ void update_tiles() {
             t.gen = ++g_tile_gen;
             t.near_m = d;
             char dir[32];
-            std::snprintf(dir, sizeof dir, "t%+03d%+04d", la, lon);
+            if (g_reload_n) std::snprintf(dir, sizeof dir, "t%+03d%+04d_r%d", la, lon, g_reload_n);
+            else std::snprintf(dir, sizeof dir, "t%+03d%+04d", la, lon);
             t.dir = dir;
             t.work = std::make_shared<TileWork>();
             t.work->lat = la;
             t.work->lon = lon;
             t.work->probe = d < kProbeM;
+            t.work->opt = g_opt;
             t.state = T_READING;
             Job j;
             j.type = J_READ;
@@ -889,6 +934,40 @@ void abort_setup(Tile& t) {
         if (t.work->cell_of[i] >= 0) free_cell(t.work->cell_of[i]);
 }
 
+// Options changed: drop every tile and read them again (new folder names, so a late delete of an old folder
+// can never hit the new files). Lights come back nearest first within a few seconds.
+void reload_all_tiles() {
+    for (auto& [k, t] : g_tiles) {
+        abort_setup(t);
+        free_node(t.root);
+        if (t.state == T_READY || t.state == T_SETUP) {
+            Job j;
+            j.type = J_DELETE_DIR;
+            j.prio = 1e12;
+            j.path = g_gen_dir + t.dir;
+            push_job(std::move(j));
+        }
+    }
+    g_tiles.clear();
+    ++g_reload_n;
+    g_last_tile_update = 0;
+    log("stream: light options changed - reloading lamps");
+}
+
+// Brightness changed: the lamps stay where they are, only their light files are written again. Each band
+// keeps showing the old file until the new one is loaded, then swaps, so nothing goes dark.
+void refresh_light_files() {
+    ++g_wgen;
+    for (Cell& c : g_cells) {
+        if (!c.alive) continue;
+        for (int b = 0; b < kNumBands; ++b) {
+            if (c.fstate[b] != 0) c.fstate[b] = 0;
+            if (c.obj[b]) c.stale[b] = true;
+        }
+    }
+    log("stream: brightness changed - rewriting light files (generation %u)", (unsigned)g_wgen);
+}
+
 void setup_tiles() {
     double t0 = qpc_us(), budget = g_sync_load ? 1e9 : 1000.0;
     for (auto& [k, t] : g_tiles) {
@@ -908,7 +987,7 @@ void process_done() {
         if (j.type == J_WRITE) {
             if (j.cell < 0 || j.cell >= (int)g_cells.size()) continue;
             Cell& c = g_cells[j.cell];
-            if (!c.alive || c.gen != j.gen) continue;
+            if (!c.alive || c.gen != j.gen || c.wg[j.band] != j.wgen) continue;  // freed, or written before a brightness change
             c.fstate[j.band] = j.ok ? 2 : 3;
             c.lights[j.band] = j.count;
             c.flick[j.band] = j.flick > 0;
@@ -1074,12 +1153,25 @@ void bench_frame(const Sample& s, double now) {
 }
 
 // Sends the current effect values to instances (only those holding a flickering lamp when `flicker_only`).
-void push_fx(bool flicker_only) {
-    for (auto& c : g_cells) {
+// A change of dusk/night (all instances) or flicker (instances holding a failing lamp) is only recorded here;
+// pace_fx() hands it to the instances a few at a time. Telling ~1,000 instances in one frame cost 7-14 ms
+// every 2 s (the flicker step), a hitch users noticed in 1.1.0.
+size_t g_fx_cursor = 0;
+void push_fx(bool flicker_only) { ++(flicker_only ? g_ver_flick : g_ver_all); }
+
+void pace_fx() {
+    if (g_cells.empty()) return;
+    const int max_sets = g_sync_load ? 1 << 30 : 40;  // ~40 instance updates per frame: about 0.2-0.4 ms
+    int sets = 0;
+    for (size_t n = 0, N = std::min<size_t>(g_cells.size(), g_sync_load ? g_cells.size() : 8192); n < N && sets < max_sets; ++n) {
+        Cell& c = g_cells[g_fx_cursor++ % g_cells.size()];
         if (!c.alive || !c.inst || c.cur < 0) continue;
-        if (flicker_only && !c.flick[c.cur]) continue;
+        if (c.ver_all == g_ver_all && (c.ver_flick == g_ver_flick || !c.flick[c.cur])) continue;
         if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
         XPLMInstanceSetPositionDouble(c.inst, &c.pose, g_fx);
+        c.ver_all = g_ver_all;
+        c.ver_flick = g_ver_flick;
+        ++sets;
     }
 }
 
@@ -1123,6 +1215,7 @@ void update_night_and_flicker() {
 }  // namespace
 void preload();
 namespace {
+void settings_tick();
 float loop_cb(float, float, int, void*) {
     double t_start = qpc_us();
     ++g_frame;
@@ -1175,11 +1268,13 @@ float loop_cb(float, float, int, void*) {
         setup_tiles();
         update_dusk();
         update_night_and_flicker();
+        pace_fx();
         a = qpc_us(); step_time(S_DONE, a - b);
         probe_tiles();
         b = qpc_us(); step_time(S_PROBE, b - a);
         select_lamps();
     }
+    settings_tick();
 
     s.plugin_us = (float)(qpc_us() - t_start);
     if (g_bench.running) bench_frame(s, t_start);
@@ -1218,34 +1313,398 @@ float loop_cb(float, float, int, void*) {
     return -1.0f;
 }
 
-// ---- menu ---------------------------------------------------------------------------------------
-enum { M_ON = 1, M_OFF, M_BENCH, M_ABOUT, M_FADE };
-int g_mi_fade = 0;
-XPLMCommandRef g_cmd_toggle = nullptr, g_cmd_fade = nullptr;
+// ---- settings: sliders, presets, import / export ------------------------------------------------
+// Everything the user can tune. Lights are placed and written by background workers, so changes to what
+// is placed (amounts, roads between towns) or to the brightness reload the lamps; distance and the ground
+// fade act at once.
+struct Settings {
+    lamps::PlaceOptions opt;
+    float bright = 1.0f;  // 0.25-2: intensity, which is also the dot size in X-Plane
+    int range_km = 0;     // 0: to the horizon
+    bool fade = false;
+};
+Settings g_set;
+
+enum { M_ON = 1, M_OFF, M_BENCH, M_ABOUT, M_SETTINGS };
+XPLMCommandRef g_cmd_toggle = nullptr, g_cmd_fade = nullptr, g_cmd_settings = nullptr;
+
+std::string settings_to_text(const Settings& s, const std::string& name) {
+    char b[512];
+    std::snprintf(b, sizeof b,
+                  "LumenGrid preset: %s\nbrightness %.2f\nrange_km %d\ntraffic %.2f\nhouses %.2f\nextras %.2f\nmotorway %d\ncountry %d\nfade_low %d\n",
+                  name.c_str(), s.bright, s.range_km, s.opt.traffic, s.opt.houses, s.opt.extras, s.opt.motorway, s.opt.country, s.fade ? 1 : 0);
+    return b;
+}
+// Tolerant reader: unknown or missing lines keep their defaults, values are clamped. Returns false when
+// nothing in the text looks like LumenGrid settings.
+bool settings_from_text(const std::string& text, Settings& out) {
+    Settings s = out;
+    int got = 0;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t e = text.find('\n', pos);
+        std::string line = text.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
+        pos = e == std::string::npos ? text.size() : e + 1;
+        char key[32];
+        float v;
+        if (std::sscanf(line.c_str(), " %31s %f", key, &v) != 2) continue;
+        std::string k = key;
+        ++got;
+        if (k == "brightness") s.bright = std::clamp(v, 0.25f, 2.0f);
+        else if (k == "size") s.bright = v < 0.5f ? 0.5f : v < 1.5f ? 1.0f : 1.6f;  // 1.1.1 test builds: 0/1/2
+        else if (k == "range_km") s.range_km = std::clamp((int)std::lround(v), 0, 650);
+        else if (k == "traffic") s.opt.traffic = std::clamp(v, 0.0f, 2.0f);
+        else if (k == "houses") s.opt.houses = std::clamp(v, 0.0f, 2.0f);
+        else if (k == "extras") s.opt.extras = std::clamp(v, 0.0f, 2.0f);
+        else if (k == "motorway") s.opt.motorway = (int8_t)std::clamp((int)std::lround(v), -1, 1);
+        else if (k == "country") s.opt.country = (int8_t)std::clamp((int)std::lround(v), -1, 1);
+        else if (k == "fade_low") s.fade = v != 0;
+        else --got;
+    }
+    if (!got) return false;
+    out = s;
+    return true;
+}
 
 std::string prefs_path() { return g_dir + "LumenGrid_prefs.txt"; }
-void save_prefs() {
-    if (FILE* f = std::fopen(prefs_path().c_str(), "w")) { std::fprintf(f, "fade_low %d\n", g_fade_low ? 1 : 0); std::fclose(f); }
+std::string presets_dir() { return g_dir + "presets\\"; }
+bool read_file(const std::string& path, std::string& out) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char buf[4096];
+    size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+    std::fclose(f);
+    out.assign(buf, n);
+    return true;
 }
+bool write_file(const std::string& path, const std::string& text) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::fwrite(text.data(), 1, text.size(), f);
+    return std::fclose(f) == 0;
+}
+void save_prefs() { write_file(prefs_path(), settings_to_text(g_set, "current")); }
 void load_prefs() {
-    if (FILE* f = std::fopen(prefs_path().c_str(), "r")) {
-        int v = 0;
-        if (std::fscanf(f, " fade_low %d", &v) == 1) g_fade_low = v != 0;
-        std::fclose(f);
+    std::string t;
+    if (read_file(prefs_path(), t)) settings_from_text(t, g_set);
+    g_fade_low = g_set.fade;
+    g_opt = g_set.opt;
+    g_cd_scale = g_set.bright;
+    g_range_km = g_set.range_km;
+}
+
+void sync_settings_ui();
+void apply_settings(const Settings& s) {
+    const bool reload = !(s.opt == g_set.opt) || std::fabs(s.bright - g_set.bright) > 1e-3f;
+    g_set = s;
+    g_fade_low = s.fade;
+    g_range_km = s.range_km;
+    g_last_tile_update = 0;  // new distance takes effect on the next frame
+    if (reload) {
+        const bool placed = !(s.opt == g_opt);
+        g_opt = s.opt;
+        g_cd_scale = s.bright;
+        if (placed) reload_all_tiles();  // what is placed changed: read the roads again
+        else refresh_light_files();      // brightness only: rewrite and swap in place, nothing goes dark
     }
+    save_prefs();
+    log("stream: settings: brightness %.0f%%, distance %s%d km, traffic %.0f%%, houses %.0f%%, car parks %.0f%%, motorways %d, roads %d, fade %d",
+        s.bright * 100, s.range_km ? "" : "horizon ", s.range_km, s.opt.traffic * 100, s.opt.houses * 100, s.opt.extras * 100, s.opt.motorway,
+        s.opt.country, s.fade ? 1 : 0);
 }
 void set_fade(bool on) {
-    g_fade_low = on;
-    XPLMCheckMenuItem(g_menu, g_mi_fade, on ? xplm_Menu_Checked : xplm_Menu_Unchecked);
-    save_prefs();
-    log("stream: fade near the ground %s", on ? "on" : "off");
+    Settings s = g_set;
+    s.fade = on;
+    apply_settings(s);
+    sync_settings_ui();
 }
-constexpr const char* kVersion = "1.1.0";
+
+// Presets: a few built in, plus every .txt in LumenGrid\presets (shared presets are dropped in there).
+struct Preset { std::string name; Settings s; bool user = false; };
+std::vector<Preset> g_presets;
+int g_preset_i = 0;
+void scan_presets() {
+    std::string keep = g_presets.empty() ? "" : g_presets[g_preset_i].name;
+    g_presets.clear();
+    Settings d;
+    g_presets.push_back({"Default (auto by region)", d});
+    { Settings s = d; s.bright = 0.5f; g_presets.push_back({"Sharp small dots", s}); }
+    { Settings s = d; s.opt.motorway = 0; s.opt.country = 0; g_presets.push_back({"Dark between towns everywhere", s}); }
+    { Settings s = d; s.range_km = 100; s.opt.traffic = 0.5f; s.opt.houses = 0.5f; s.opt.extras = 0.5f; g_presets.push_back({"Performance", s}); }
+    { Settings s = d; s.range_km = 50; s.opt.traffic = 0; s.opt.houses = 0; s.opt.extras = 0; g_presets.push_back({"Low-end PC", s}); }
+    { Settings s = d; s.bright = 1.5f; s.opt.traffic = 1.5f; s.opt.houses = 1.5f; s.opt.extras = 1.5f; g_presets.push_back({"Bright busy city", s}); }
+    CreateDirectoryA(presets_dir().c_str(), nullptr);
+    std::vector<Preset> user;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((presets_dir() + "*.txt").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            std::string fn = fd.cFileName, t;
+            Preset p{fn.substr(0, fn.size() - 4), Settings{}, true};
+            if (read_file(presets_dir() + fn, t) && settings_from_text(t, p.s)) user.push_back(p);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    std::sort(user.begin(), user.end(), [](const Preset& a, const Preset& b) { return a.name < b.name; });
+    for (auto& p : user) g_presets.push_back(p);
+    g_preset_i = 0;
+    for (size_t i = 0; i < g_presets.size(); ++i)
+        if (g_presets[i].name == keep) g_preset_i = (int)i;
+}
+
+bool clipboard_set(const std::string& text) {
+    if (!OpenClipboard(nullptr)) return false;
+    EmptyClipboard();
+    HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
+    bool ok = false;
+    if (m) {
+        std::memcpy(GlobalLock(m), text.c_str(), text.size() + 1);
+        GlobalUnlock(m);
+        ok = SetClipboardData(CF_TEXT, m) != nullptr;
+        if (!ok) GlobalFree(m);
+    }
+    CloseClipboard();
+    return ok;
+}
+bool clipboard_get(std::string& out) {
+    if (!OpenClipboard(nullptr)) return false;
+    bool ok = false;
+    if (HANDLE m = GetClipboardData(CF_TEXT)) {
+        if (const char* p = (const char*)GlobalLock(m)) {
+            out.assign(p, strnlen(p, 8192));
+            ok = true;
+            GlobalUnlock(m);
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+// The window: X-Plane's standard widgets. Sliders work in whole steps (percent / km).
+XPWidgetID g_swin = nullptr, g_status = nullptr, g_preset_name = nullptr, g_save_name = nullptr;
+XPWidgetID g_sl_bright, g_sl_range, g_sl_traffic, g_sl_houses, g_sl_extras, g_v_bright, g_v_range, g_v_traffic, g_v_houses, g_v_extras;
+XPWidgetID g_rb_mw[3], g_rb_cr[3], g_cb_fade, g_bt_apply, g_bt_prev, g_bt_next, g_bt_load, g_bt_save, g_bt_copy, g_bt_paste, g_bt_folder, g_bt_rescan;
+Settings g_ui;  // what the window shows; applied on its own ~1 s after the last change (distance and fade at once)
+double g_ui_changed_at = 0;
+constexpr int kRangeHorizon = 400;  // slider end: "to the horizon"
+
+void set_status(const char* msg) { if (g_status) XPSetWidgetDescriptor(g_status, msg); }
+bool ui_pending() { return !(g_ui.opt == g_set.opt) || std::fabs(g_ui.bright - g_set.bright) > 1e-3f; }
+void ui_values() {
+    char b[64];
+    std::snprintf(b, sizeof b, "%.0f %%", g_ui.bright * 100); XPSetWidgetDescriptor(g_v_bright, b);
+    if (g_ui.range_km) std::snprintf(b, sizeof b, "%d km", g_ui.range_km); else std::snprintf(b, sizeof b, "horizon");
+    XPSetWidgetDescriptor(g_v_range, b);
+    std::snprintf(b, sizeof b, "%.0f %%", g_ui.opt.traffic * 100); XPSetWidgetDescriptor(g_v_traffic, b);
+    std::snprintf(b, sizeof b, "%.0f %%", g_ui.opt.houses * 100); XPSetWidgetDescriptor(g_v_houses, b);
+    std::snprintf(b, sizeof b, "%.0f %%", g_ui.opt.extras * 100); XPSetWidgetDescriptor(g_v_extras, b);
+    if (!g_presets.empty()) {
+        std::string n = g_presets[g_preset_i].name + (g_presets[g_preset_i].user ? "  (yours)" : "");
+        XPSetWidgetDescriptor(g_preset_name, n.c_str());
+    }
+    XPSetWidgetDescriptor(g_bt_apply, ui_pending() ? "Applying in a moment..." : "All changes applied.");
+}
+void sync_settings_ui() {
+    if (!g_swin) return;
+    g_ui = g_set;
+    XPSetWidgetProperty(g_sl_bright, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.bright * 100));
+    XPSetWidgetProperty(g_sl_range, xpProperty_ScrollBarSliderPosition, g_ui.range_km ? g_ui.range_km : kRangeHorizon);
+    XPSetWidgetProperty(g_sl_traffic, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.opt.traffic * 100));
+    XPSetWidgetProperty(g_sl_houses, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.opt.houses * 100));
+    XPSetWidgetProperty(g_sl_extras, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.opt.extras * 100));
+    for (int k = 0; k < 3; ++k) {
+        XPSetWidgetProperty(g_rb_mw[k], xpProperty_ButtonState, g_ui.opt.motorway == k - 1);
+        XPSetWidgetProperty(g_rb_cr[k], xpProperty_ButtonState, g_ui.opt.country == k - 1);
+    }
+    XPSetWidgetProperty(g_cb_fade, xpProperty_ButtonState, g_ui.fade);
+    ui_values();
+}
+
+int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
+    if (msg == xpMessage_CloseButtonPushed) { XPHideWidget(g_swin); return 1; }
+    if (msg == xpMsg_ScrollBarSliderPositionChanged) {
+        XPWidgetID w = (XPWidgetID)p1;
+        int v = (int)XPGetWidgetProperty(w, xpProperty_ScrollBarSliderPosition, nullptr);
+        g_ui_changed_at = qpc_us();
+        if (w == g_sl_bright) g_ui.bright = v / 100.0f;
+        else if (w == g_sl_traffic) g_ui.opt.traffic = v / 100.0f;
+        else if (w == g_sl_houses) g_ui.opt.houses = v / 100.0f;
+        else if (w == g_sl_extras) g_ui.opt.extras = v / 100.0f;
+        else if (w == g_sl_range) {  // acts at once: only changes how far out lamps are shown
+            g_ui.range_km = v >= kRangeHorizon ? 0 : v;
+            Settings s = g_set;
+            s.range_km = g_ui.range_km;
+            g_set.range_km = s.range_km;
+            g_range_km = s.range_km;
+            g_last_tile_update = 0;
+            save_prefs();
+        }
+        ui_values();
+        return 1;
+    }
+    if (msg == xpMsg_ButtonStateChanged) {
+        XPWidgetID w = (XPWidgetID)p1;
+        for (int k = 0; k < 3; ++k) {
+            if (w == g_rb_mw[k]) g_ui.opt.motorway = (int8_t)(k - 1);
+            if (w == g_rb_cr[k]) g_ui.opt.country = (int8_t)(k - 1);
+        }
+        g_ui_changed_at = qpc_us();
+        for (int k = 0; k < 3; ++k) {  // radio groups
+            XPSetWidgetProperty(g_rb_mw[k], xpProperty_ButtonState, g_ui.opt.motorway == k - 1);
+            XPSetWidgetProperty(g_rb_cr[k], xpProperty_ButtonState, g_ui.opt.country == k - 1);
+        }
+        if (w == g_cb_fade) { g_ui.fade = p2 != 0; Settings s = g_set; s.fade = g_ui.fade; apply_settings(s); }
+        ui_values();
+        return 1;
+    }
+    if (msg != xpMsg_PushButtonPressed) return 0;
+    XPWidgetID w = (XPWidgetID)p1;
+    if (w == g_bt_prev || w == g_bt_next) {
+        int n = (int)g_presets.size();
+        g_preset_i = ((g_preset_i + (w == g_bt_next ? 1 : -1)) % n + n) % n;
+    } else if (w == g_bt_load) {
+        apply_settings(g_presets[g_preset_i].s);
+        sync_settings_ui();
+        std::string m = "Preset loaded: " + g_presets[g_preset_i].name;
+        set_status(m.c_str());
+    } else if (w == g_bt_save) {
+        char raw[64] = {};
+        XPGetWidgetDescriptor(g_save_name, raw, sizeof raw - 1);
+        std::string name;
+        for (const char* c = raw; *c; ++c)
+            if (std::isalnum((unsigned char)*c) || *c == ' ' || *c == '-' || *c == '_') name += *c;
+        while (!name.empty() && name.back() == ' ') name.pop_back();
+        if (name.empty()) { set_status("Type a name for the preset first."); return 1; }
+        Settings s = g_ui;
+        s.range_km = g_set.range_km;
+        s.fade = g_set.fade;
+        CreateDirectoryA(presets_dir().c_str(), nullptr);
+        if (write_file(presets_dir() + name + ".txt", settings_to_text(s, name))) {
+            scan_presets();
+            for (size_t i = 0; i < g_presets.size(); ++i)
+                if (g_presets[i].user && g_presets[i].name == name) g_preset_i = (int)i;
+            std::string m = "Saved as LumenGrid\\presets\\" + name + ".txt (share that file).";
+            set_status(m.c_str());
+        } else set_status("Could not save the preset.");
+    } else if (w == g_bt_copy) {
+        Settings s = g_ui;
+        s.range_km = g_set.range_km;
+        s.fade = g_set.fade;
+        set_status(clipboard_set(settings_to_text(s, "shared")) ? "Settings copied. Paste them in a message to share." : "Could not use the clipboard.");
+    } else if (w == g_bt_paste) {
+        std::string t;
+        Settings s = g_set;
+        if (clipboard_get(t) && settings_from_text(t, s)) { apply_settings(s); sync_settings_ui(); set_status("Settings pasted and applied."); }
+        else set_status("The clipboard holds no LumenGrid settings.");
+    } else if (w == g_bt_folder) {
+        CreateDirectoryA(presets_dir().c_str(), nullptr);
+        ShellExecuteA(nullptr, "open", presets_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        set_status("Drop shared preset files in this folder, then press Rescan.");
+    } else if (w == g_bt_rescan) {
+        scan_presets();
+        char b[64];
+        std::snprintf(b, sizeof b, "%zu presets found.", g_presets.size());
+        set_status(b);
+    }
+    ui_values();
+    return 1;
+}
+
+// Called every frame: applies the window's changes once the sliders have been still for a moment, so a drag
+// does not reload the lamps at every step.
+void settings_tick() {
+    if (!g_swin || !ui_pending() || qpc_us() - g_ui_changed_at < 1.2e6) return;
+    const bool placed = !(g_ui.opt == g_set.opt);
+    Settings s = g_ui;
+    s.range_km = g_set.range_km;
+    s.fade = g_set.fade;
+    apply_settings(s);
+    set_status(placed ? "Applied: lamps are being placed again, nearest first (a little while)."
+                      : "Applied: lights update in a few seconds, nearest first.");
+    ui_values();
+}
+
+void show_settings() {
+    if (!g_swin) {
+        int l, t, r, b;
+        XPLMGetScreenBoundsGlobal(&l, &t, &r, &b);
+        const int W = 520, H = 470, x0 = l + (r - l - W) / 2, y0 = t - (t - b - H) / 2;
+        g_swin = XPCreateWidget(x0, y0, x0 + W, y0 - H, 1, "LumenGrid settings", 1, nullptr, xpWidgetClass_MainWindow);
+        XPSetWidgetProperty(g_swin, xpProperty_MainWindowHasCloseBoxes, 1);
+        XPAddWidgetCallback(g_swin, settings_cb);
+        int y = y0 - 34;
+        auto caption = [&](int x, int yy, int w, const char* text) { return XPCreateWidget(x, yy, x + w, yy - 18, 1, text, 0, g_swin, xpWidgetClass_Caption); };
+        auto slider = [&](const char* label, int lo, int hi, XPWidgetID& sl, XPWidgetID& val) {
+            caption(x0 + 14, y, 190, label);
+            sl = XPCreateWidget(x0 + 205, y, x0 + 425, y - 18, 1, "", 0, g_swin, xpWidgetClass_ScrollBar);
+            XPSetWidgetProperty(sl, xpProperty_ScrollBarType, xpScrollBarTypeSlider);
+            XPSetWidgetProperty(sl, xpProperty_ScrollBarMin, lo);
+            XPSetWidgetProperty(sl, xpProperty_ScrollBarMax, hi);
+            XPSetWidgetProperty(sl, xpProperty_ScrollBarPageAmount, 10);
+            val = caption(x0 + 435, y, 75, "");
+            y -= 28;
+        };
+        auto button = [&](int x, int yy, int w, const char* text, int type = xpPushButton, int behavior = xpButtonBehaviorPushButton) {
+            XPWidgetID bt = XPCreateWidget(x, yy, x + w, yy - 20, 1, text, 0, g_swin, xpWidgetClass_Button);
+            XPSetWidgetProperty(bt, xpProperty_ButtonType, type);
+            XPSetWidgetProperty(bt, xpProperty_ButtonBehavior, behavior);
+            return bt;
+        };
+        slider("Brightness / dot size", 25, 200, g_sl_bright, g_v_bright);
+        slider("Distance (right = horizon)", 20, kRangeHorizon, g_sl_range, g_v_range);
+        slider("Highway traffic", 0, 200, g_sl_traffic, g_v_traffic);
+        slider("House lights", 0, 200, g_sl_houses, g_v_houses);
+        slider("Car parks and junction masts", 0, 200, g_sl_extras, g_v_extras);
+        const char* three[3] = {"Auto (dark in Europe)", "Lit", "Dark"};
+        auto radios = [&](const char* label, XPWidgetID* rb) {
+            caption(x0 + 14, y, 190, label);
+            int x = x0 + 205;
+            for (int k = 0; k < 3; ++k) {
+                int w = k == 0 ? 160 : 55;
+                rb[k] = button(x, y, 18, "", xpRadioButton, xpButtonBehaviorRadioButton);
+                caption(x + 20, y, w - 20, three[k]);
+                x += w + 10;
+            }
+            y -= 26;
+        };
+        radios("Motorways between towns", g_rb_mw);
+        radios("Roads between towns", g_rb_cr);
+        g_cb_fade = button(x0 + 14, y, 18, "", xpRadioButton, xpButtonBehaviorCheckBox);
+        caption(x0 + 36, y, 380, "Fade near the ground (below 1,500 ft, runway lights stand out)");
+        y -= 30;
+        g_bt_apply = caption(x0 + 14, y, W - 28, "All changes applied.");
+        y -= 34;
+        caption(x0 + 14, y, 300, "PRESETS");
+        y -= 24;
+        g_bt_prev = button(x0 + 14, y, 30, "<");
+        g_preset_name = caption(x0 + 52, y, 290, "");
+        g_bt_next = button(x0 + 345, y, 30, ">");
+        g_bt_load = button(x0 + 385, y, 120, "Load preset");
+        y -= 28;
+        g_save_name = XPCreateWidget(x0 + 14, y, x0 + 260, y - 20, 1, "My preset", 0, g_swin, xpWidgetClass_TextField);
+        XPSetWidgetProperty(g_save_name, xpProperty_MaxCharacters, 40);
+        g_bt_save = button(x0 + 270, y, 235, "Save current as preset (export)");
+        y -= 28;
+        g_bt_copy = button(x0 + 14, y, 240, "Copy settings (to share)");
+        g_bt_paste = button(x0 + 265, y, 240, "Paste settings (import)");
+        y -= 28;
+        g_bt_folder = button(x0 + 14, y, 240, "Open presets folder");
+        g_bt_rescan = button(x0 + 265, y, 240, "Rescan presets folder");
+        y -= 32;
+        g_status = caption(x0 + 14, y, W - 28, "Changes apply on their own. Presets: load, save, copy or paste.");
+        scan_presets();
+    }
+    sync_settings_ui();
+    XPShowWidget(g_swin);
+    XPBringRootWidgetToFront(g_swin);
+}
+
+constexpr const char* kVersion = "1.1.1";
 
 // ---- About window: plain text in an X-Plane floating window ---------------------------------------
 XPLMWindowID g_about = nullptr;
 const char* const kAboutLines[] = {
-    "LumenGrid 1.1.0",
+    "LumenGrid 1.1.1",
     "",
     "Street lights for every city in X-Plane 12, from up close to the horizon.",
     "",
@@ -1260,6 +1719,8 @@ const char* const kAboutLines[] = {
     "- Far traffic on motorways and main roads, car parks, motorway junctions",
     "- Lamps and house light in built-up areas, the countryside stays dark",
     "- Traffic and house light thin out late at night",
+    "- Plugins > LumenGrid > Settings: brightness, distance, traffic, houses,",
+    "  roads between towns (Auto: dark in Europe), presets, import / export",
     "- Optional fade near the ground; commands lumengrid/toggle, fade_low_toggle",
     "- Lamps load during the loading screen, so flights start fully lit",
     "- Far lamps are merged and streamed on background threads to keep it light",
@@ -1322,7 +1783,7 @@ void menu_cb(void*, void* item) {
             log("stream: benchmark started: 3 rounds of OFF, ON - 12 s each. Hands off for 75 seconds.");
             break;
         case M_ABOUT: show_about(); break;
-        case M_FADE: set_fade(!g_fade_low); break;
+        case M_SETTINGS: show_settings(); break;
     }
 }
 
@@ -1331,6 +1792,7 @@ int cmd_cb(XPLMCommandRef cmd, XPLMCommandPhase phase, void*) {
     if (phase != xplm_CommandBegin) return 0;
     if (cmd == g_cmd_toggle) { g_bench.running = false; set_on(!g_on); }
     else if (cmd == g_cmd_fade) set_fade(!g_fade_low);
+    else if (cmd == g_cmd_settings) show_settings();
     return 0;
 }
 
@@ -1419,13 +1881,14 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     g_mi_on = XPLMAppendMenuItem(g_menu, "Lamps: ON", (void*)M_ON, 0);
     g_mi_off = XPLMAppendMenuItem(g_menu, "Lamps: OFF", (void*)M_OFF, 0);
     XPLMAppendMenuSeparator(g_menu);
-    g_mi_fade = XPLMAppendMenuItem(g_menu, "Fade near the ground (below 1,500 ft)", (void*)M_FADE, 0);
+    XPLMAppendMenuItem(g_menu, "Settings and presets...", (void*)M_SETTINGS, 0);
     load_prefs();
-    XPLMCheckMenuItem(g_menu, g_mi_fade, g_fade_low ? xplm_Menu_Checked : xplm_Menu_Unchecked);
     g_cmd_toggle = XPLMCreateCommand("lumengrid/toggle", "LumenGrid: lamps on/off");
     g_cmd_fade = XPLMCreateCommand("lumengrid/fade_low_toggle", "LumenGrid: fade near the ground on/off");
     XPLMRegisterCommandHandler(g_cmd_toggle, cmd_cb, 1, nullptr);
     XPLMRegisterCommandHandler(g_cmd_fade, cmd_cb, 1, nullptr);
+    g_cmd_settings = XPLMCreateCommand("lumengrid/settings", "LumenGrid: open settings");
+    XPLMRegisterCommandHandler(g_cmd_settings, cmd_cb, 1, nullptr);
     XPLMAppendMenuSeparator(g_menu);
     XPLMAppendMenuItem(g_menu, "Run benchmark (75 s, hands off)", (void*)M_BENCH, 0);
     XPLMAppendMenuSeparator(g_menu);
@@ -1450,6 +1913,8 @@ PLUGIN_API void XPluginStop() {
     if (g_about) { XPLMDestroyWindow(g_about); g_about = nullptr; }
     if (g_cmd_toggle) XPLMUnregisterCommandHandler(g_cmd_toggle, cmd_cb, 1, nullptr);
     if (g_cmd_fade) XPLMUnregisterCommandHandler(g_cmd_fade, cmd_cb, 1, nullptr);
+    if (g_cmd_settings) XPLMUnregisterCommandHandler(g_cmd_settings, cmd_cb, 1, nullptr);
+    if (g_swin) { XPDestroyWidget(g_swin, 1); g_swin = nullptr; }
     {
         std::lock_guard<std::mutex> lk(g_mx);
         g_quit = true;

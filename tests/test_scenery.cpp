@@ -165,6 +165,51 @@ int main(int argc, char** argv) {
         if (nh && tail) CHECK(north_h / nh < -3 && north_t / tail > 3);  // east-bound: right side is south
     }
 
+    // --- light options: the same lone 1 km road moved to Europe is a road between towns -> dark by default,
+    // lit when asked; a European motorway keeps its traffic but loses its lamps; traffic can be switched off.
+    {
+        CHECK(lamps::rural_roads_dark(48.1, 11.6) && !lamps::rural_roads_dark(34.0, -118.2) && !lamps::rural_roads_dark(35.7, 139.7));
+        scen::TileNetworks te = tn;
+        for (auto& q : te.dsf.pts) { q.lat += 15.0; q.lon += 130.0; }  // ~48 N, 11 E (Bavaria)
+        auto count = [](const std::vector<lamps::RoadLamp>& v, bool street) {
+            size_t n = 0;
+            for (const auto& l : v) n += (l.kind < lamps::kKindHeadlights) == street;
+            return n;
+        };
+        std::vector<lamps::RoadLamp> o3;
+        lamps::PlaceStats s3;
+        lamps::place_lamps(te, [](double, double) { return true; }, o3, s3);
+        CHECK(count(o3, true) == 0);
+        lamps::PlaceOptions lit;
+        lit.country = 1;
+        o3.clear();
+        lamps::place_lamps(te, [](double, double) { return true; }, o3, s3, nullptr, lit);
+        CHECK(count(o3, true) >= 15);  // the road is ~0.75 km at 48 N (same degrees of longitude)
+        lamps::PlaceOptions dark;
+        dark.country = 0;
+        o3.clear();
+        lamps::place_lamps(tn, [](double, double) { return true; }, o3, s3, nullptr, dark);  // US road forced dark
+        CHECK(count(o3, true) == 0);
+        te.dsf.chains[0].subtype = 703;
+        o3.clear();
+        lamps::place_lamps(te, [](double, double) { return true; }, o3, s3);
+        CHECK(count(o3, true) == 0 && count(o3, false) >= 10);  // autobahn: no lamps, traffic stays
+        lamps::PlaceOptions notraffic;
+        notraffic.traffic = false;
+        o3.clear();
+        lamps::place_lamps(te, [](double, double) { return true; }, o3, s3, nullptr, notraffic);
+        CHECK(count(o3, false) == 0);
+        // amounts: double traffic gives clearly more cars than normal
+        o3.clear();
+        lamps::place_lamps(te, [](double, double) { return true; }, o3, s3);
+        size_t normal = count(o3, false);
+        lamps::PlaceOptions busy;
+        busy.traffic = 2.0f;
+        o3.clear();
+        lamps::place_lamps(te, [](double, double) { return true; }, o3, s3, nullptr, busy);
+        CHECK(count(o3, false) > normal * 3 / 2);
+    }
+
     // --- noise equalisation: band [0.2, 0.3) chosen ~10 % of the time
     {
         float prd[4] = {512, 256, 128, 0}, amp[4] = {0.5f, 0.25f, 0.25f, 0};

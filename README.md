@@ -32,7 +32,14 @@ Features:
 - late-night switch-off and dimming, where that is the real practice
 - a few failing and burned-out lamps
 - preloading during X-Plane's loading screen, so flights start fully lit
-- far lamps merged and streamed on background threads, about 0.3 ms of plugin time per frame
+- far traffic, lit towns and suburbs, car parks and junction masts; in Europe, dark motorways and roads between towns
+- a settings window (Plugins → LumenGrid → Settings and presets): sliders for brightness, distance, traffic,
+  houses and car parks, plus presets you can save, share and import
+- far lamps merged and streamed on background threads
+
+> **Give it time to load.** Lights are built in the background, nearest first. After a settings change,
+> brightness updates in a few seconds; traffic, houses or road changes place the lamps again, which can take
+> up to a minute over a big city.
 
 **Download:** [latest release](https://github.com/saaantiqz/LumenGrid/releases/latest).
 User documentation: [release/README.txt](release/README.txt).

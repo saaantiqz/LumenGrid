@@ -77,6 +77,7 @@ struct LightFx {
     float cls_night_off[3] = {0, 0, 0};  // share of traffic / house lights gone late at night (everywhere)
     bool flicker = false;
     bool aim = true;
+    float cd_scale = 1.0f;  // user "Light size": X-Plane sizes a billboard by its intensity, so smaller = dimmer
 };
 struct FxCounts { size_t lights = 0, night_off = 0, dimmed = 0, flicker = 0; };
 bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& levels, const LightFx& fx, FxCounts* counts = nullptr);

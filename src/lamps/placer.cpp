@@ -58,6 +58,11 @@ RegionMix region_mix(double lat, double lon) {
     return {0.50f, 0.10f, 0.15f, 0.60f, "elsewhere"};
 }
 
+bool rural_roads_dark(double lat, double lon) {
+    // Europe, Iceland to the Urals' western edge, Gibraltar to the North Cape (Turkey's European side included).
+    return lat >= 35.0 && lat <= 71.5 && lon >= -25.0 && lon <= 40.0;
+}
+
 NightPolicy night_policy(double lat, double lon) {
     struct Box { double s, n, w, e; NightPolicy p; };
     static const Box kBoxes[] = {
@@ -173,7 +178,7 @@ void head_offset(const LampHead& h, double fe, double fn, float angle_deg, doubl
 }
 
 void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, double)>& keep, std::vector<RoadLamp>& out, PlaceStats& st,
-                 const std::function<LampHead(const scen::LampRule&)>& head_of) {
+                 const std::function<LampHead(const scen::LampRule&)>& head_of, const PlaceOptions& opt) {
     constexpr double kDegLat = 110574.0;  // metres per degree of latitude (mid-latitude average)
     std::vector<double> px, py, cum;
     // Built-up test: road length per ~450 m cell. Suburban grids hold 4-6 km of road per cell, villages 2-4,
@@ -197,6 +202,14 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
     }
     std::unordered_set<uint64_t> mast_cells;  // junction high masts: at most one group per 800 m cell
     auto built = [&](double lat, double lon) { auto it = dens.find(dkey(lat, lon)); return it != dens.end() && it->second >= kBuiltKm; };
+    // In or next to a built-up cell: for keeping lamps on lit roads where roads between towns are dark. The
+    // neighbours fill the sparse cells inside cities (parks, big blocks) and keep the lamps at a town's edge.
+    auto near_built = [&](double lat, double lon) {
+        for (int i = -1; i <= 1; ++i)
+            for (int j = -1; j <= 1; ++j)
+                if (built(lat + i * kCellDeg, lon + j * kCellDeg)) return true;
+        return false;
+    };
     for (const scen::Chain& c : tn.dsf.chains) {
         if (c.count < 2) continue;
         ++st.chains;
@@ -220,6 +233,13 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
         const double len = cum.back();
         st.road_km += len / 1000.0;
         const uint32_t chain_seed = hash2((int32_t)std::lround(px[0] * 8), (int32_t)std::lround(py[0] * 8), c.subtype);
+        // Lamps between towns: kept or dropped by the options (auto: by region). Inside built-up areas always kept.
+        const bool dark = rural_roads_dark(lat0 + py[0] / kDegLat, lon0 + px[0] / kx);
+        const bool motorway_ok = opt.motorway > 0 || (opt.motorway < 0 && !dark);
+        const bool country_ok = opt.country > 0 || (opt.country < 0 && !dark);
+        bool hwy_road = rt->lanes >= 6;
+        for (const scen::LampRule& r : rt->lamps) hwy_road |= r.kind == scen::LAMP_HIGHWAY;
+        const bool rural_ok = hwy_road ? motorway_ok : country_ok;
 
         for (size_t ri = 0; ri < rt->lamps.size(); ++ri) {
             const scen::LampRule& r = rt->lamps[ri];
@@ -244,7 +264,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                 float n = freq_noise(x, y, r.prd, r.amp);
                 if (n >= r.freq_lo && n < r.freq_hi) {
                     double lat = lat0 + (y + hy) / kDegLat, lon = lon0 + (x + hx) / kx;
-                    if (keep(lat, lon)) {
+                    if (keep(lat, lon) && (rural_ok || near_built(lat, lon))) {
                         RoadLamp L{};
                         L.lat = lat;
                         L.lon = lon;
@@ -322,9 +342,10 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
         }
         // House and window light: porches, yards, lit windows along streets in built-up areas. Warm, dim, and
         // far only (X-Plane's own buildings have lit windows up close). Not along motorways.
-        if (!hwy) {
+        if (!hwy && opt.houses > 0.01f) {
             uint32_t hh = hash32(chain_seed ^ 0x4005Eu);
-            for (double s = unit(hh) * 300.0; s < len; hh = hash32(hh + 1), s += 300.0 + 350.0 * unit(hh)) {
+            const double hk = 1.0 / opt.houses;  // spacing shrinks as the amount grows
+            for (double s = unit(hh) * 300.0 * hk; s < len; hh = hash32(hh + 1), s += (300.0 + 350.0 * unit(hh)) * hk) {
                 double x, y;
                 hh = hash32(hh + 1);
                 at(s, (unit(hh) < 0.5f ? -1.0 : 1.0) * (halfw + 10.0 + 15.0 * unit(hash32(hh ^ 0x5u))), x, y);
@@ -332,10 +353,10 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
             }
         }
         // Motorway junctions: high-mast lighting, among the brightest points of a city from the air.
-        if (hwy) {
+        if (hwy && opt.extras > 0.01f && (motorway_ok || near_built(lat0 + py[0] / kDegLat, lon0 + px[0] / kx))) {
             const int32_t mx = (int32_t)std::floor(px[0] / 800.0), my = (int32_t)std::floor(py[0] / 800.0);
             uint32_t mh = hash2(mx, my, 0x3A57u + (uint32_t)lat0 * 131u + (uint32_t)lon0);
-            if (unit(mh) < 0.25f && mast_cells.insert(((uint64_t)(uint32_t)mx << 32) | (uint32_t)my).second) {
+            if (unit(mh) < 0.25f * opt.extras && mast_cells.insert(((uint64_t)(uint32_t)mx << 32) | (uint32_t)my).second) {
                 const uint8_t color = unit(hash32(mh ^ 0xC1u)) < rmix.hwy_hps ? 0 : 2;
                 for (int k = 0; k < 3; ++k) {
                     uint32_t kh = hash32(mh + 0x200u + (uint32_t)k);
@@ -345,21 +366,24 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
         }
         if (top < scen::LAMP_PRIMARY) continue;
         // Traffic: one carriageway of headlights, the other of tail lights; busy and quiet stretches (~3 km).
-        const double half = hwy ? 6.0 : 4.0, gmin = hwy ? 70.0 : 150.0, gmax = hwy ? 180.0 : 400.0;
-        for (int side = 0; side < 2; ++side) {
+        const double tk = 1.0 / std::max(1.0f, opt.traffic);  // above normal: tighter gaps too
+        const double half = hwy ? 6.0 : 4.0, gmin = (hwy ? 70.0 : 150.0) * tk, gmax = (hwy ? 180.0 : 400.0) * tk;
+        for (int side = 0; side < 2 && opt.traffic > 0.01f; ++side) {
             uint32_t th = hash32(chain_seed ^ (0x7AFF1Cu + (uint32_t)side * 0x9E3779B1u));  // own seed per side: no bias
             seg = 0;
             for (double s = unit(th) * gmax; s < len; th = hash32(th + 1), s += gmin + (gmax - gmin) * unit(th)) {
                 double x, y;
                 at(s, side ? -half : half, x, y);
                 th = hash32(th + 1);
-                if (unit(th) > 0.35f + 0.65f * value_noise(x / 3000.0, y / 3000.0, 0x7A11u)) continue;
+                float busy = 0.35f + 0.65f * value_noise(x / 3000.0, y / 3000.0, 0x7A11u);
+                if (!hwy && !rural_ok && !is_built(x, y)) busy *= 0.2f;  // dark country roads: the odd car only
+                if (unit(th) > busy * std::min(1.0f, opt.traffic)) continue;
                 emit(x, y, side ? kKindTaillights : kKindHeadlights, side ? 5 : 4, 1.0f, th);
             }
         }
         // Commercial lots along arterials: a cluster of floodlights set back from the road, in the region's
         // lamp mix (mostly LED, some sodium), more of them where the noise says the strip is busy.
-        if (hwy) continue;
+        if (hwy || opt.extras <= 0.01f) continue;
         const RegionMix& mix = rmix;
         uint32_t ch = hash32(chain_seed ^ 0xC0AA5u);
         seg = 0;
@@ -369,7 +393,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
             const double set = (unit(ch) < 0.5f ? -1.0 : 1.0) * (30.0 + 35.0 * unit(hash32(ch ^ 0x51u)));
             at(s, set, x, y);
             ch = hash32(ch + 1);
-            if (unit(ch) > 0.25f * (0.4f + value_noise(x / 1500.0, y / 1500.0, 0x10A7u))) continue;
+            if (unit(ch) > 0.25f * opt.extras * (0.4f + value_noise(x / 1500.0, y / 1500.0, 0x10A7u))) continue;
             const uint8_t color = unit(hash32(ch ^ 0xC01u)) < mix.res_hps ? 0 : unit(hash32(ch ^ 0xC02u)) < 0.4f ? 3 : 2;
             const int n = 3 + (int)(hash32(ch ^ 0x77u) % 5);
             for (int k = 0; k < n; ++k) {

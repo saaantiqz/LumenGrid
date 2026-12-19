@@ -39,6 +39,8 @@ int main(int argc, char** argv) {
         double dx = (lo - clon) * kx, dy = (la - clat) * ky;
         return dx * dx + dy * dy <= r_m * r_m;
     };
+    lamps::PlaceOptions opt;  // optional 6th argument "lit": light roads between towns everywhere (1.1.0 behaviour)
+    if (argc > 6 && std::string(argv[6]) == "lit") opt.motorway = opt.country = 1;
     std::vector<lamps::RoadLamp> all;
     lamps::PlaceStats st;
     std::vector<std::pair<std::string, std::shared_ptr<scen::NetDef>>> cache;
@@ -49,7 +51,7 @@ int main(int argc, char** argv) {
             scen::TileReport rep;
             auto nets = scen::gather_tile_networks(la, lo, packs, lib, cache, rep);
             double t2 = now_ms();
-            for (auto& n : nets) lamps::place_lamps(n, keep, all, st);
+            for (auto& n : nets) lamps::place_lamps(n, keep, all, st, nullptr, opt);
             std::printf("tile %+03d%+04d: read %.0f ms, place %.0f ms\n", la, lo, t2 - t1, now_ms() - t2);
             for (auto& l : rep.lines) std::printf("   %s\n", l.c_str());
         }

@@ -1,4 +1,4 @@
-LumenGrid 1.1.0
+LumenGrid 1.1.1
 Street lights for every city in X-Plane 12, from up close to the horizon.
 Built and optimized by Claude (Anthropic). Tested by saantiqz.
 
@@ -35,6 +35,8 @@ city from the air, not a small lit patch in the dark.
   motorway junctions.
 - Built-up areas (suburbs, villages) get lamps even on roads X-Plane leaves
   unlit, plus far house and window light. The countryside stays dark.
+- In Europe, motorways and roads between towns stay dark (as they really
+  are), so you see lit towns and black countryside. Changeable in Settings.
 - Lamps switch on gradually at dusk.
 - Late at night (00:30-05:00 local), where it is the real practice, some small
   streets go dark (France, UK, Germany...) and some LEDs dim (UK, Scandinavia...).
@@ -71,17 +73,39 @@ To uninstall, delete the LumenGrid folder.
 IN THE SIM
 ----------
 Plugins > LumenGrid:
-- Lamps: ON / OFF     turn the extra lamps on or off at any time
-- Fade near the ground (below 1,500 ft)
-                      thins LumenGrid's lights on final so runway lights
-                      stand out (off by default, remembered)
-- Run benchmark       measures what LumenGrid costs on your PC (75 s, hands
-                      off); the result is written to X-Plane's Log.txt
-- About LumenGrid     what the plugin does, and credits
+- Lamps: ON / OFF          turn the extra lamps on or off at any time
+- Settings and presets...  opens the settings window (below)
+- Run benchmark            measures what LumenGrid costs on your PC (75 s,
+                           hands off); the result is written to Log.txt
+- About LumenGrid          what the plugin does, and credits
+
+SETTINGS WINDOW
+Changes apply on their own about a second after you stop moving a slider.
+- Brightness / dot size    25-200 %. Lower = smaller, sharper dots
+- Distance                 20-400 km, or all the way right = to the horizon
+                           (lower it if your FPS drops at cruise)
+- Highway traffic, House lights, Car parks and junction masts: 0-200 %
+- Motorways / Roads between towns: Auto (dark in Europe), Lit or Dark
+- Fade near the ground     thins LumenGrid's lights below 1,500 ft so
+                           runway lights stand out on final
+Presets: pick one with < > and press Load preset. Save your own with
+"Save current as preset": it becomes a file in LumenGrid\presets\ that you
+can share. To import one, drop the file in that folder (Open presets folder)
+and press Rescan. "Copy settings" / "Paste settings" share them as text,
+e.g. in a Discord or forum message.
+
+GIVE IT TIME TO LOAD
+LumenGrid builds the lights in the background, nearest first. After a
+change in the settings (or arriving in a new area) give it some time:
+- Brightness: a few seconds.
+- Traffic, houses, car parks, roads between towns: the lamps are placed
+  again from the roads, which can take up to a minute over a big city.
+  Far areas fill in last. The sim stays usable meanwhile.
 
 Commands you can bind to a key or joystick button (Settings > Keyboard):
 - lumengrid/toggle            lamps on/off
 - lumengrid/fade_low_toggle   fade near the ground on/off
+- lumengrid/settings          open the settings window
 
 
 PERFORMANCE

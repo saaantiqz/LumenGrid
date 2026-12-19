@@ -48,9 +48,21 @@ LampHead read_lamp_head(const std::string& obj_path);
 // road turned clockwise by `angle_deg`, as X-Plane's OBJECT_GRADED/DRAPED place it.
 void head_offset(const LampHead& h, double dir_e, double dir_n, float angle_deg, double& de, double& dn);
 
+// Which lights to place (menu options). Lamps outside built-up areas: -1 auto (by region: dark in Europe, where
+// motorways and country roads are mostly unlit between towns; lit elsewhere, as X-Plane's road types are), 0 off, 1 on.
+struct PlaceOptions {
+    int8_t motorway = -1, country = -1;
+    // Amounts, 0 = none, 1 = normal, up to 2 = double (settings sliders). extras: car parks and junction high masts.
+    float traffic = 1.0f, houses = 1.0f, extras = 1.0f;
+    bool operator==(const PlaceOptions& o) const {
+        return motorway == o.motorway && country == o.country && traffic == o.traffic && houses == o.houses && extras == o.extras;
+    }
+};
+// True where roads between towns are mostly unlit (Europe).
+bool rural_roads_dark(double lat, double lon);
 // `keep(lat, lon)` filters lamps (e.g. by radius). Appends to `out`. `head_of` gives the model's light
 // position for a rule (or !ok: a typical height is used, at the pole).
 void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, double)>& keep, std::vector<RoadLamp>& out, PlaceStats& st,
-                 const std::function<LampHead(const scen::LampRule&)>& head_of = nullptr);
+                 const std::function<LampHead(const scen::LampRule&)>& head_of = nullptr, const PlaceOptions& opt = {});
 
 }  // namespace lg::lamps
