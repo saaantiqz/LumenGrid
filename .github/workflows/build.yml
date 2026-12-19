@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14        # arm64 runner; the build makes a universal binary
+          - os: macos-latest    # arm64 runner; the build makes a universal binary
             name: mac_x64
           - os: ubuntu-22.04    # older glibc, so the plugin also runs on older distros
             name: lin_x64
