@@ -38,6 +38,8 @@
 #include <windows.h>
 #include <shellapi.h>
 #pragma comment(lib, "shell32.lib")
+#include <winhttp.h>
+#pragma comment(lib, "winhttp.lib")
 #include <intrin.h>
 
 #include <algorithm>
@@ -1216,6 +1218,7 @@ void update_night_and_flicker() {
 void preload();
 namespace {
 void settings_tick();
+void update_tick();
 float loop_cb(float, float, int, void*) {
     double t_start = qpc_us();
     ++g_frame;
@@ -1275,6 +1278,7 @@ float loop_cb(float, float, int, void*) {
         select_lamps();
     }
     settings_tick();
+    update_tick();
 
     s.plugin_us = (float)(qpc_us() - t_start);
     if (g_bench.running) bench_frame(s, t_start);
@@ -1324,8 +1328,10 @@ struct Settings {
     bool fade = false;
 };
 Settings g_set;
+bool g_update_check = true;  // look on GitHub for a newer version at start (Settings window; not part of presets)
+std::string g_skip_ver;      // "Skip this version" in the update notice
 
-enum { M_ON = 1, M_OFF, M_BENCH, M_ABOUT, M_SETTINGS };
+enum { M_ON = 1, M_OFF, M_BENCH, M_ABOUT, M_SETTINGS, M_UPDATE };
 XPLMCommandRef g_cmd_toggle = nullptr, g_cmd_fade = nullptr, g_cmd_settings = nullptr;
 
 std::string settings_to_text(const Settings& s, const std::string& name) {
@@ -1383,10 +1389,23 @@ bool write_file(const std::string& path, const std::string& text) {
     std::fwrite(text.data(), 1, text.size(), f);
     return std::fclose(f) == 0;
 }
-void save_prefs() { write_file(prefs_path(), settings_to_text(g_set, "current")); }
+void save_prefs() {
+    write_file(prefs_path(), settings_to_text(g_set, "current") + "update_check " + (g_update_check ? "1" : "0") + "\nskip_version " +
+                                 (g_skip_ver.empty() ? "-" : g_skip_ver) + "\n");
+}
 void load_prefs() {
     std::string t;
-    if (read_file(prefs_path(), t)) settings_from_text(t, g_set);
+    if (read_file(prefs_path(), t)) {
+        settings_from_text(t, g_set);
+        size_t p = t.find("update_check ");
+        if (p != std::string::npos) g_update_check = t.compare(p + 13, 1, "0") != 0;
+        p = t.find("skip_version ");
+        if (p != std::string::npos) {
+            size_t e = t.find_first_of("\r\n", p + 13);
+            g_skip_ver = t.substr(p + 13, e == std::string::npos ? std::string::npos : e - p - 13);
+            if (g_skip_ver == "-") g_skip_ver.clear();
+        }
+    }
     g_fade_low = g_set.fade;
     g_opt = g_set.opt;
     g_cd_scale = g_set.bright;
@@ -1483,6 +1502,7 @@ bool clipboard_get(std::string& out) {
 // The window: X-Plane's standard widgets. Sliders work in whole steps (percent / km).
 XPWidgetID g_swin = nullptr, g_status = nullptr, g_preset_name = nullptr, g_save_name = nullptr;
 XPWidgetID g_sl_bright, g_sl_range, g_sl_traffic, g_sl_houses, g_sl_extras, g_v_bright, g_v_range, g_v_traffic, g_v_houses, g_v_extras;
+XPWidgetID g_cb_update = nullptr;
 XPWidgetID g_rb_mw[3], g_rb_cr[3], g_cb_fade, g_bt_apply, g_bt_prev, g_bt_next, g_bt_load, g_bt_save, g_bt_copy, g_bt_paste, g_bt_folder, g_bt_rescan;
 Settings g_ui;  // what the window shows; applied on its own ~1 s after the last change (distance and fade at once)
 double g_ui_changed_at = 0;
@@ -1517,6 +1537,7 @@ void sync_settings_ui() {
         XPSetWidgetProperty(g_rb_cr[k], xpProperty_ButtonState, g_ui.opt.country == k - 1);
     }
     XPSetWidgetProperty(g_cb_fade, xpProperty_ButtonState, g_ui.fade);
+    XPSetWidgetProperty(g_cb_update, xpProperty_ButtonState, g_update_check);
     ui_values();
 }
 
@@ -1553,6 +1574,7 @@ int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
             XPSetWidgetProperty(g_rb_mw[k], xpProperty_ButtonState, g_ui.opt.motorway == k - 1);
             XPSetWidgetProperty(g_rb_cr[k], xpProperty_ButtonState, g_ui.opt.country == k - 1);
         }
+        if (w == g_cb_update) { g_update_check = p2 != 0; save_prefs(); return 1; }
         if (w == g_cb_fade) { g_ui.fade = p2 != 0; Settings s = g_set; s.fade = g_ui.fade; apply_settings(s); }
         ui_values();
         return 1;
@@ -1628,7 +1650,7 @@ void show_settings() {
     if (!g_swin) {
         int l, t, r, b;
         XPLMGetScreenBoundsGlobal(&l, &t, &r, &b);
-        const int W = 520, H = 470, x0 = l + (r - l - W) / 2, y0 = t - (t - b - H) / 2;
+        const int W = 520, H = 496, x0 = l + (r - l - W) / 2, y0 = t - (t - b - H) / 2;
         g_swin = XPCreateWidget(x0, y0, x0 + W, y0 - H, 1, "LumenGrid settings", 1, nullptr, xpWidgetClass_MainWindow);
         XPSetWidgetProperty(g_swin, xpProperty_MainWindowHasCloseBoxes, 1);
         XPAddWidgetCallback(g_swin, settings_cb);
@@ -1671,6 +1693,9 @@ void show_settings() {
         radios("Roads between towns", g_rb_cr);
         g_cb_fade = button(x0 + 14, y, 18, "", xpRadioButton, xpButtonBehaviorCheckBox);
         caption(x0 + 36, y, 380, "Fade near the ground (below 1,500 ft, runway lights stand out)");
+        y -= 26;
+        g_cb_update = button(x0 + 14, y, 18, "", xpRadioButton, xpButtonBehaviorCheckBox);
+        caption(x0 + 36, y, 460, "Check for a new version when X-Plane starts (asks GitHub, sends nothing about you)");
         y -= 30;
         g_bt_apply = caption(x0 + 14, y, W - 28, "All changes applied.");
         y -= 34;
@@ -1721,6 +1746,7 @@ const char* const kAboutLines[] = {
     "- Traffic and house light thin out late at night",
     "- Plugins > LumenGrid > Settings: brightness, distance, traffic, houses,",
     "  roads between towns (Auto: dark in Europe), presets, import / export",
+    "- Tells you when a new version is out (Settings: on/off)",
     "- Optional fade near the ground; commands lumengrid/toggle, fade_low_toggle",
     "- Lamps load during the loading screen, so flights start fully lit",
     "- Far lamps are merged and streamed on background threads to keep it light",
@@ -1771,6 +1797,130 @@ void show_about() {
     XPLMBringWindowToFront(g_about);
 }
 
+
+// ---- update check ---------------------------------------------------------------------------------
+// Once at start (if on) a background thread asks GitHub for the latest release tag. Nothing about the user is
+// sent: a plain HTTPS GET with a generic User-Agent. A newer version shows a small notice once (per version,
+// "Skip" remembers it) and renames the menu item into a link to the download page.
+constexpr const char* kDownloadUrl = "https://forums.x-plane.org/files/file/103071-lumengrid-street-lights-to-the-horizon-for-every-city/";
+std::thread g_upd_thread;
+std::mutex g_upd_mx;
+std::string g_upd_latest;          // e.g. "1.1.2", empty on failure
+std::atomic<int> g_upd_state{0};   // 0 idle, 1 checking, 2 finished (result in g_upd_latest)
+bool g_upd_manual = false;         // started from the menu: also say "up to date" / "could not check"
+int g_mi_update = -1;
+XPWidgetID g_upd_win = nullptr, g_upd_text = nullptr, g_upd_open = nullptr, g_upd_later = nullptr, g_upd_skip = nullptr;
+
+std::string fetch_latest_tag() {
+    std::string body;
+    HINTERNET ses = WinHttpOpen(L"LumenGrid-update-check", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return "";
+    WinHttpSetTimeouts(ses, 4000, 4000, 4000, 4000);
+    HINTERNET con = WinHttpConnect(ses, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", L"/repos/saaantiqz/LumenGrid/releases/latest", nullptr, WINHTTP_NO_REFERER,
+                                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
+                        : nullptr;
+    if (req && WinHttpSendRequest(req, L"Accept: application/vnd.github+json\r\n", (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(req, nullptr)) {
+        DWORD status = 0, sz = sizeof status;
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+        if (status == 200) {
+            char buf[4096];
+            DWORD got = 0;
+            while (body.size() < 256 * 1024 && WinHttpReadData(req, buf, sizeof buf, &got) && got) body.append(buf, got);
+        }
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+    size_t p = body.find("\"tag_name\"");
+    if (p == std::string::npos) return "";
+    p = body.find('"', body.find(':', p) + 1);
+    size_t e = p == std::string::npos ? p : body.find('"', p + 1);
+    if (e == std::string::npos) return "";
+    std::string tag = body.substr(p + 1, e - p - 1);
+    if (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V')) tag.erase(0, 1);
+    for (char c : tag)
+        if (!std::isdigit((unsigned char)c) && c != '.') return "";
+    return tag;
+}
+// a < b, comparing dotted numbers ("1.1.10" > "1.1.9")
+bool version_less(const std::string& a, const std::string& b) {
+    int x[3] = {}, y[3] = {};
+    std::sscanf(a.c_str(), "%d.%d.%d", &x[0], &x[1], &x[2]);
+    std::sscanf(b.c_str(), "%d.%d.%d", &y[0], &y[1], &y[2]);
+    for (int i = 0; i < 3; ++i)
+        if (x[i] != y[i]) return x[i] < y[i];
+    return false;
+}
+void start_update_check(bool manual) {
+    if (g_upd_state == 1) return;
+    if (g_upd_thread.joinable()) g_upd_thread.join();
+    g_upd_manual = manual;
+    g_upd_state = 1;
+    g_upd_thread = std::thread([] {
+        std::string t = fetch_latest_tag();
+        { std::lock_guard<std::mutex> lk(g_upd_mx); g_upd_latest = t; }
+        g_upd_state = 2;
+    });
+}
+
+int update_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t) {
+    if (msg == xpMessage_CloseButtonPushed) { XPHideWidget(g_upd_win); return 1; }
+    if (msg != xpMsg_PushButtonPressed) return 0;
+    XPWidgetID w = (XPWidgetID)p1;
+    if (w == g_upd_open) ShellExecuteA(nullptr, "open", kDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);
+    if (w == g_upd_skip) { std::lock_guard<std::mutex> lk(g_upd_mx); g_skip_ver = g_upd_latest; save_prefs(); }
+    XPHideWidget(g_upd_win);
+    return 1;
+}
+void show_update_notice(const std::string& text, bool offer) {
+    if (!g_upd_win) {
+        int l, t, r, b;
+        XPLMGetScreenBoundsGlobal(&l, &t, &r, &b);
+        const int W = 470, H = 110, x0 = l + (r - l - W) / 2, y0 = t - 120;
+        g_upd_win = XPCreateWidget(x0, y0, x0 + W, y0 - H, 1, "LumenGrid update", 1, nullptr, xpWidgetClass_MainWindow);
+        XPSetWidgetProperty(g_upd_win, xpProperty_MainWindowHasCloseBoxes, 1);
+        XPAddWidgetCallback(g_upd_win, update_cb);
+        g_upd_text = XPCreateWidget(x0 + 14, y0 - 34, x0 + W - 14, y0 - 52, 1, "", 0, g_upd_win, xpWidgetClass_Caption);
+        auto bt = [&](int x, int w, const char* name) {
+            XPWidgetID id = XPCreateWidget(x, y0 - 70, x + w, y0 - 90, 1, name, 0, g_upd_win, xpWidgetClass_Button);
+            XPSetWidgetProperty(id, xpProperty_ButtonType, xpPushButton);
+            return id;
+        };
+        g_upd_open = bt(x0 + 14, 170, "Open download page");
+        g_upd_later = bt(x0 + 194, 120, "Later");
+        g_upd_skip = bt(x0 + 324, 132, "Skip this version");
+    }
+    XPSetWidgetDescriptor(g_upd_text, text.c_str());
+    if (offer) { XPShowWidget(g_upd_open); XPShowWidget(g_upd_skip); XPSetWidgetDescriptor(g_upd_later, "Later"); }
+    else { XPHideWidget(g_upd_open); XPHideWidget(g_upd_skip); XPSetWidgetDescriptor(g_upd_later, "OK"); }
+    XPShowWidget(g_upd_win);
+    XPBringRootWidgetToFront(g_upd_win);
+}
+// Every frame: picks up a finished check on the main thread (widgets and menus are main-thread only).
+void update_tick() {
+    if (g_upd_state != 2) return;
+    g_upd_state = 0;
+    std::string latest;
+    { std::lock_guard<std::mutex> lk(g_upd_mx); latest = g_upd_latest; }
+    if (latest.empty()) {
+        log("stream: update check: could not reach GitHub");
+        if (g_upd_manual) show_update_notice("Could not check for updates (no connection to GitHub).", false);
+        return;
+    }
+    const bool newer = version_less(kVersion, latest);
+    log("stream: update check: latest %s, this is %s%s", latest.c_str(), kVersion, newer ? " - update available" : "");
+    if (!newer) {
+        if (g_upd_manual) show_update_notice(std::string("You have the latest version (") + kVersion + ").", false);
+        return;
+    }
+    std::string item = "Update available: " + latest + " (open download page)";
+    if (g_mi_update >= 0) XPLMSetMenuItemName(g_menu, g_mi_update, item.c_str(), 0);
+    if (g_upd_manual || latest != g_skip_ver)
+        show_update_notice("LumenGrid " + latest + " is out (you have " + kVersion + "). Replace the LumenGrid folder to update.", true);
+}
+
 void menu_cb(void*, void* item) {
     switch ((intptr_t)item) {
         case M_ON: g_bench.running = false; set_on(true); break;
@@ -1784,6 +1934,13 @@ void menu_cb(void*, void* item) {
             break;
         case M_ABOUT: show_about(); break;
         case M_SETTINGS: show_settings(); break;
+        case M_UPDATE: {
+            bool known;
+            { std::lock_guard<std::mutex> lk(g_upd_mx); known = !g_upd_latest.empty() && version_less(kVersion, g_upd_latest); }
+            if (known) ShellExecuteA(nullptr, "open", kDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            else start_update_check(true);
+            break;
+        }
     }
 }
 
@@ -1891,6 +2048,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     XPLMRegisterCommandHandler(g_cmd_settings, cmd_cb, 1, nullptr);
     XPLMAppendMenuSeparator(g_menu);
     XPLMAppendMenuItem(g_menu, "Run benchmark (75 s, hands off)", (void*)M_BENCH, 0);
+    g_mi_update = XPLMAppendMenuItem(g_menu, "Check for updates", (void*)M_UPDATE, 0);
     XPLMAppendMenuSeparator(g_menu);
     {
         char about[96];
@@ -1901,6 +2059,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
 
     g_workers.emplace_back(worker_main, 0);
     g_workers.emplace_back(worker_main, 1);
+    if (g_update_check) start_update_check(false);
     log("stream: started - lamps stream in around the aircraft, nearest first");
 
     XPLMCreateFlightLoop_t fl{sizeof(XPLMCreateFlightLoop_t), xplm_FlightLoop_Phase_BeforeFlightModel, loop_cb, nullptr};
@@ -1921,6 +2080,8 @@ PLUGIN_API void XPluginStop() {
         g_jobs.clear();
     }
     g_cv.notify_all();
+    if (g_upd_thread.joinable()) g_upd_thread.join();  // at most a few seconds (request timeouts)
+    if (g_upd_win) { XPDestroyWidget(g_upd_win, 1); g_upd_win = nullptr; }
     for (auto& t : g_workers)
         if (t.joinable()) t.join();
     if (!g_csv.empty()) dump_csv();

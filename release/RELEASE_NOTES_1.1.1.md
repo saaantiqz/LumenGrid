@@ -14,6 +14,7 @@
 - Motorways and roads between towns: Auto (dark in Europe), Lit or Dark
 - Presets: built-in ones, save your own, and share them as files or by copy/paste
 - Changes apply on their own, no restart and no OFF/ON needed
+- Update check: tells you when a new version is out (asks GitHub once at start, sends nothing about you; can be turned off)
 
 **Fixed**
 - Europe: motorways and roads between towns are now dark by default, so you see lit towns and black countryside like in real life (thanks for the feedback!)

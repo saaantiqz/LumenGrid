@@ -77,7 +77,15 @@ Plugins > LumenGrid:
 - Settings and presets...  opens the settings window (below)
 - Run benchmark            measures what LumenGrid costs on your PC (75 s,
                            hands off); the result is written to Log.txt
+- Check for updates        asks GitHub for a newer version; when there is
+                           one, this item opens the download page
 - About LumenGrid          what the plugin does, and credits
+
+UPDATES
+When X-Plane starts, LumenGrid asks GitHub once whether a newer version is
+out, and shows a small notice if there is one (Open download page / Later /
+Skip this version). Nothing about you or your PC is sent. Turn it off in
+the settings window ("Check for a new version when X-Plane starts").
 
 SETTINGS WINDOW
 Changes apply on their own about a second after you stop moving a slider.
