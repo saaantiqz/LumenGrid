@@ -1,0 +1,75 @@
+# Builds the macOS (universal: Apple Silicon + Intel) and Linux plugins on GitHub's machines and runs the
+# host tests there. The Windows plugin is built locally (see README). Download the results from the run's
+# "Artifacts" section.
+name: build
+
+on:
+  push:
+    branches: [main, port]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  SDK_URL: https://developer.x-plane.com/wp-content/plugins/code-sample-generation/sdk_zip_files/XPSDK430.zip
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14        # arm64 runner; the build makes a universal binary
+            name: mac_x64
+          - os: ubuntu-22.04    # older glibc, so the plugin also runs on older distros
+            name: lin_x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: X-Plane SDK
+        run: |
+          curl -sSfL -o sdk.zip "$SDK_URL"
+          unzip -q sdk.zip -d sdk_unpacked
+          sdk="$(dirname "$(find "$(pwd)/sdk_unpacked" -type d -name CHeaders | head -1)")"
+          ls "$sdk"
+          echo "XPLANE_SDK=$sdk" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DXPLANE_SDK="$XPLANE_SDK"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Check the binary
+        run: |
+          f=build/plugins/LumenGrid/${{ matrix.name }}/LumenGrid.xpl
+          ls -l "$f"
+          if [ "$RUNNER_OS" = macOS ]; then
+            lipo -info "$f"
+            otool -L "$f"
+          else
+            file "$f"
+            ldd "$f" || true
+            objdump -T "$f" | grep -E 'GLIBC_2\.[0-9]+' -o | sort -uV | tail -1
+          fi
+          nm -g "$f" | grep -E 'XPlugin(Start|Stop|Enable|Disable|ReceiveMessage)'
+
+      # Ready to install: the artifact unzips to a LumenGrid folder for X-Plane 12/Resources/plugins.
+      - name: Package
+        run: |
+          d=package/LumenGrid
+          mkdir -p "$d/${{ matrix.name }}" "$d/presets"
+          cp build/plugins/LumenGrid/${{ matrix.name }}/LumenGrid.xpl "$d/${{ matrix.name }}/"
+          cp release/README.txt "$d/"
+          cp LICENSE "$d/LICENSE.txt"
+          echo "Put shared LumenGrid preset files (.txt) here, then press Rescan in the settings window." > "$d/presets/README.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LumenGrid-${{ matrix.name }}
+          path: package
+          if-no-files-found: error

@@ -70,6 +70,17 @@ and deletes them when you fly away.
 To uninstall, delete the LumenGrid folder.
 
 
+MAC AND LINUX
+-------------
+The same LumenGrid folder works on Windows, Mac (Apple Silicon and Intel)
+and Linux; X-Plane picks the right file itself.
+Mac, first start: macOS may block the plugin because it is not signed with
+a paid Apple certificate. If X-Plane says it could not load LumenGrid, open
+System Settings > Privacy & Security and press "Allow Anyway" for
+LumenGrid.xpl, then restart X-Plane. Or, once, in Terminal:
+  xattr -dr com.apple.quarantine "<X-Plane 12>/Resources/plugins/LumenGrid"
+
+
 IN THE SIM
 ----------
 Plugins > LumenGrid:

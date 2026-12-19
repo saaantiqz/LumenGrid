@@ -30,17 +30,12 @@
 
 #include "common/geo.h"
 #include "common/log.h"
+#include "common/platform.h"
 #include "common/xp_orient.h"
 #include "lamps/placer.h"
 #include "scenery/scenery.h"
 #include "spike/lamp_obj.h"
 
-#include <windows.h>
-#include <shellapi.h>
-#pragma comment(lib, "shell32.lib")
-#include <winhttp.h>
-#pragma comment(lib, "winhttp.lib")
-#include <intrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -113,12 +108,7 @@ std::atomic<float> g_cd_scale{1.0f};  // light size option, read by the workers 
 constexpr double kDuskStartDeg = 1.5, kDuskFullDeg = -3.0;  // sun elevation: first lamps on, all on
 
 // ---- small helpers ------------------------------------------------------------------------------
-double qpc_us() {
-    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return (double)t.QuadPart * 1e6 / (double)f.QuadPart;
-}
+double qpc_us() { return plat::now_us(); }
 inline uint64_t key2(int i, int j) { return ((uint64_t)(uint32_t)(i + (1 << 20)) << 32) | (uint32_t)(j + (1 << 20)); }
 // Horizontal metres between two lat/lon points (equirectangular at their mean latitude: fine below ~500 km).
 double ground_dist(double la1, double lo1, double la2, double lo2) {
@@ -393,8 +383,8 @@ void job_build(Job& j) {
     w.lamps.clear();
     w.lamps.shrink_to_fit();
     std::string dir = g_gen_dir + j.path;  // tile folder; its objects name lamp_alb.png next to them
-    CreateDirectoryA(dir.c_str(), nullptr);
-    spike::write_palette_textures(dir + "\\");
+    plat::make_dir(dir);
+    spike::write_palette_textures(dir + plat::kSep);
     w.build_ms = (qpc_us() - t0) / 1000.0;
     j.ok = true;
 }
@@ -431,19 +421,13 @@ void job_write(Job& j) {
 }
 
 void delete_dir(const std::string& dir) {
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileA((dir + "\\" + fd.cFileName).c_str());
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
-    }
-    RemoveDirectoryA(dir.c_str());
+    for (const auto& e : plat::list_dir(dir))
+        if (!e.is_dir) plat::delete_file(dir + plat::kSep + e.name);
+    plat::remove_dir(dir);
 }
 
 void worker_main(int id) {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    plat::lower_thread_priority();
     if (id == 0) {
         g_packs = scen::scenery_pack_order(g_xp_root);
         g_lib.load(g_packs, g_xp_root);
@@ -906,7 +890,7 @@ bool finish_tile_build(Tile& t, double budget_us) {
         c.h = cb.h;
         c.radius = cb.radius;
         c.src = cb.src;
-        c.path = t.dir + "\\" + cb.name;
+        c.path = t.dir + plat::kSep + cb.name;
         c.stamp = g_frame;
         cell_of[i] = ci;
         if (cb.parent >= 0) kids[cb.parent].push_back((int)i);
@@ -1066,12 +1050,10 @@ void probe_tiles() {
 }
 
 // ---- measurement --------------------------------------------------------------------------------
-std::atomic<double> g_tsc_hz{0};
-HANDLE g_main_thread = nullptr;
 struct Sample { float main_cpu_ms, frame_ms, gpu_ms, plugin_us; };
 std::vector<Sample> g_win;
 double g_last_frame_qpc = 0;
-ULONG64 g_last_cycles = 0;
+double g_last_cpu_us = -1;
 
 float pctl(std::vector<float> v, double q) {
     if (v.empty()) return 0;
@@ -1222,16 +1204,14 @@ void update_tick();
 float loop_cb(float, float, int, void*) {
     double t_start = qpc_us();
     ++g_frame;
-    ULONG64 cyc = 0;
-    QueryThreadCycleTime(g_main_thread, &cyc);
-    double hz = g_tsc_hz.load();
+    double cpu = plat::main_cpu_us();
     Sample s{};
-    if (g_last_frame_qpc > 0 && hz > 0) {
-        s.main_cpu_ms = (float)((cyc - g_last_cycles) / hz * 1000.0);
+    if (g_last_frame_qpc > 0 && cpu >= 0 && g_last_cpu_us >= 0) {
+        s.main_cpu_ms = (float)((cpu - g_last_cpu_us) / 1000.0);
         s.frame_ms = (float)((t_start - g_last_frame_qpc) / 1000.0);
         s.gpu_ms = XPLMGetDataf(dr_gpu) * 1000.0f;
     }
-    g_last_cycles = cyc;
+    g_last_cpu_us = cpu;
     g_last_frame_qpc = t_start;
 
     static bool announced = false;
@@ -1373,7 +1353,7 @@ bool settings_from_text(const std::string& text, Settings& out) {
 }
 
 std::string prefs_path() { return g_dir + "LumenGrid_prefs.txt"; }
-std::string presets_dir() { return g_dir + "presets\\"; }
+std::string presets_dir() { return g_dir + "presets" + plat::kSep; }
 bool read_file(const std::string& path, std::string& out) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
@@ -1452,17 +1432,13 @@ void scan_presets() {
     { Settings s = d; s.range_km = 100; s.opt.traffic = 0.5f; s.opt.houses = 0.5f; s.opt.extras = 0.5f; g_presets.push_back({"Performance", s}); }
     { Settings s = d; s.range_km = 50; s.opt.traffic = 0; s.opt.houses = 0; s.opt.extras = 0; g_presets.push_back({"Low-end PC", s}); }
     { Settings s = d; s.bright = 1.5f; s.opt.traffic = 1.5f; s.opt.houses = 1.5f; s.opt.extras = 1.5f; g_presets.push_back({"Bright busy city", s}); }
-    CreateDirectoryA(presets_dir().c_str(), nullptr);
+    plat::make_dir(presets_dir());
     std::vector<Preset> user;
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((presets_dir() + "*.txt").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            std::string fn = fd.cFileName, t;
-            Preset p{fn.substr(0, fn.size() - 4), Settings{}, true};
-            if (read_file(presets_dir() + fn, t) && settings_from_text(t, p.s)) user.push_back(p);
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+    for (const auto& e : plat::list_dir(presets_dir())) {
+        std::string fn = e.name, t;
+        if (e.is_dir || fn.size() < 5 || fn.compare(fn.size() - 4, 4, ".txt") != 0) continue;
+        Preset p{fn.substr(0, fn.size() - 4), Settings{}, true};
+        if (read_file(presets_dir() + fn, t) && settings_from_text(t, p.s)) user.push_back(p);
     }
     std::sort(user.begin(), user.end(), [](const Preset& a, const Preset& b) { return a.name < b.name; });
     for (auto& p : user) g_presets.push_back(p);
@@ -1471,33 +1447,8 @@ void scan_presets() {
         if (g_presets[i].name == keep) g_preset_i = (int)i;
 }
 
-bool clipboard_set(const std::string& text) {
-    if (!OpenClipboard(nullptr)) return false;
-    EmptyClipboard();
-    HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
-    bool ok = false;
-    if (m) {
-        std::memcpy(GlobalLock(m), text.c_str(), text.size() + 1);
-        GlobalUnlock(m);
-        ok = SetClipboardData(CF_TEXT, m) != nullptr;
-        if (!ok) GlobalFree(m);
-    }
-    CloseClipboard();
-    return ok;
-}
-bool clipboard_get(std::string& out) {
-    if (!OpenClipboard(nullptr)) return false;
-    bool ok = false;
-    if (HANDLE m = GetClipboardData(CF_TEXT)) {
-        if (const char* p = (const char*)GlobalLock(m)) {
-            out.assign(p, strnlen(p, 8192));
-            ok = true;
-            GlobalUnlock(m);
-        }
-    }
-    CloseClipboard();
-    return ok;
-}
+bool clipboard_set(const std::string& text) { return plat::clipboard_set(text); }
+bool clipboard_get(std::string& out) { return plat::clipboard_get(out); }
 
 // The window: X-Plane's standard widgets. Sliders work in whole steps (percent / km).
 XPWidgetID g_swin = nullptr, g_status = nullptr, g_preset_name = nullptr, g_save_name = nullptr;
@@ -1600,12 +1551,12 @@ int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
         Settings s = g_ui;
         s.range_km = g_set.range_km;
         s.fade = g_set.fade;
-        CreateDirectoryA(presets_dir().c_str(), nullptr);
+        plat::make_dir(presets_dir());
         if (write_file(presets_dir() + name + ".txt", settings_to_text(s, name))) {
             scan_presets();
             for (size_t i = 0; i < g_presets.size(); ++i)
                 if (g_presets[i].user && g_presets[i].name == name) g_preset_i = (int)i;
-            std::string m = "Saved as LumenGrid\\presets\\" + name + ".txt (share that file).";
+            std::string m = std::string("Saved as LumenGrid") + plat::kSep + "presets" + plat::kSep + name + ".txt (share that file).";
             set_status(m.c_str());
         } else set_status("Could not save the preset.");
     } else if (w == g_bt_copy) {
@@ -1619,8 +1570,8 @@ int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
         if (clipboard_get(t) && settings_from_text(t, s)) { apply_settings(s); sync_settings_ui(); set_status("Settings pasted and applied."); }
         else set_status("The clipboard holds no LumenGrid settings.");
     } else if (w == g_bt_folder) {
-        CreateDirectoryA(presets_dir().c_str(), nullptr);
-        ShellExecuteA(nullptr, "open", presets_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        plat::make_dir(presets_dir());
+        plat::open_external(presets_dir());
         set_status("Drop shared preset files in this folder, then press Rescan.");
     } else if (w == g_bt_rescan) {
         scan_presets();
@@ -1812,27 +1763,7 @@ int g_mi_update = -1;
 XPWidgetID g_upd_win = nullptr, g_upd_text = nullptr, g_upd_open = nullptr, g_upd_later = nullptr, g_upd_skip = nullptr;
 
 std::string fetch_latest_tag() {
-    std::string body;
-    HINTERNET ses = WinHttpOpen(L"LumenGrid-update-check", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!ses) return "";
-    WinHttpSetTimeouts(ses, 4000, 4000, 4000, 4000);
-    HINTERNET con = WinHttpConnect(ses, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", L"/repos/saaantiqz/LumenGrid/releases/latest", nullptr, WINHTTP_NO_REFERER,
-                                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
-                        : nullptr;
-    if (req && WinHttpSendRequest(req, L"Accept: application/vnd.github+json\r\n", (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-        WinHttpReceiveResponse(req, nullptr)) {
-        DWORD status = 0, sz = sizeof status;
-        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
-        if (status == 200) {
-            char buf[4096];
-            DWORD got = 0;
-            while (body.size() < 256 * 1024 && WinHttpReadData(req, buf, sizeof buf, &got) && got) body.append(buf, got);
-        }
-    }
-    if (req) WinHttpCloseHandle(req);
-    if (con) WinHttpCloseHandle(con);
-    WinHttpCloseHandle(ses);
+    std::string body = plat::https_get("api.github.com", "/repos/saaantiqz/LumenGrid/releases/latest", "LumenGrid-update-check");
     size_t p = body.find("\"tag_name\"");
     if (p == std::string::npos) return "";
     p = body.find('"', body.find(':', p) + 1);
@@ -1869,7 +1800,7 @@ int update_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t) {
     if (msg == xpMessage_CloseButtonPushed) { XPHideWidget(g_upd_win); return 1; }
     if (msg != xpMsg_PushButtonPressed) return 0;
     XPWidgetID w = (XPWidgetID)p1;
-    if (w == g_upd_open) ShellExecuteA(nullptr, "open", kDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);
+    if (w == g_upd_open) plat::open_external(kDownloadUrl);
     if (w == g_upd_skip) { std::lock_guard<std::mutex> lk(g_upd_mx); g_skip_ver = g_upd_latest; save_prefs(); }
     XPHideWidget(g_upd_win);
     return 1;
@@ -1937,7 +1868,7 @@ void menu_cb(void*, void* item) {
         case M_UPDATE: {
             bool known;
             { std::lock_guard<std::mutex> lk(g_upd_mx); known = !g_upd_latest.empty() && version_less(kVersion, g_upd_latest); }
-            if (known) ShellExecuteA(nullptr, "open", kDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            if (known) plat::open_external(kDownloadUrl);
             else start_update_check(true);
             break;
         }
@@ -1966,8 +1897,8 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     XPLMGetPluginInfo(XPLMGetMyID(), nullptr, path, nullptr, nullptr);
     g_dir = path;
     for (int i = 0; i < 2; ++i) g_dir = g_dir.substr(0, g_dir.find_last_of("\\/"));
-    g_dir += "\\";
-    g_gen_dir = g_dir + "generated\\";
+    g_dir += plat::kSep;
+    g_gen_dir = g_dir + "generated" + plat::kSep;
     {
         // Path X-Plane loads objects by: relative to its own folder, whatever this plugin's folder is called.
         std::string folder = g_dir.substr(0, g_dir.size() - 1);
@@ -2007,28 +1938,13 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     }
 
     // Our own scratch folder: start clean (files from earlier versions and sessions).
-    CreateDirectoryA(g_gen_dir.c_str(), nullptr);
-    {
-        WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA((g_gen_dir + "*").c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                std::string n = fd.cFileName;
-                if (n == "." || n == "..") continue;
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) delete_dir(g_gen_dir + n);
-                else if (n.size() > 4 && n.substr(n.size() - 4) == ".obj") DeleteFileA((g_gen_dir + n).c_str());
-            } while (FindNextFileA(h, &fd));
-            FindClose(h);
-        }
+    plat::make_dir(g_gen_dir);
+    for (const auto& e : plat::list_dir(g_gen_dir)) {
+        const std::string& n = e.name;
+        if (e.is_dir) delete_dir(g_gen_dir + n);
+        else if (n.size() > 4 && n.substr(n.size() - 4) == ".obj") plat::delete_file(g_gen_dir + n);
     }
-    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
-    std::thread([] {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        double q0 = qpc_us();
-        unsigned long long c0 = __rdtsc();
-        Sleep(200);
-        g_tsc_hz = (double)(__rdtsc() - c0) / ((qpc_us() - q0) / 1e6);
-    }).detach();
+    plat::main_cpu_init();
 
     g_probe = XPLMCreateProbe(xplm_ProbeY);
     g_cells.reserve(1 << 16);
@@ -2097,7 +2013,7 @@ PLUGIN_API void XPluginStop() {
     if (g_menu) XPLMDestroyMenu(g_menu);
     for (XPLMDataRef d : {dr_dusk_own, dr_night_own, dr_flicker_own})
         if (d) XPLMUnregisterDataAccessor(d);
-    if (g_main_thread) CloseHandle(g_main_thread);
+    plat::main_cpu_shutdown();
 }
 
 PLUGIN_API int XPluginEnable() { return 1; }

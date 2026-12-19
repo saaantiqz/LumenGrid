@@ -7,7 +7,7 @@
 #include "lamps/placer.h"
 #include "scenery/scenery.h"
 
-#include <windows.h>
+#include <chrono>
 
 #include <algorithm>
 #include <cmath>
@@ -18,10 +18,7 @@
 using namespace lg;
 
 static double now_ms() {
-    LARGE_INTEGER f, t;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&t);
-    return t.QuadPart * 1000.0 / f.QuadPart;
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 int main(int argc, char** argv) {

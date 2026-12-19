@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
+#include "common/platform.h"
+
+#include <cstdio>
+#include <cstring>
+#include <thread>
+
+#ifdef _WIN32
+// ================================================================================================== Windows
+#include <windows.h>
+#include <intrin.h>
+#include <shellapi.h>
+#include <winhttp.h>
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "winhttp.lib")
+
+#include <atomic>
+
+namespace plat {
+
+double now_us() {
+    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1e6 / (double)f.QuadPart;
+}
+
+void make_dir(const std::string& dir) { CreateDirectoryA(dir.c_str(), nullptr); }
+std::vector<DirEntry> list_dir(const std::string& dir) {
+    std::vector<DirEntry> out;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (std::strcmp(fd.cFileName, ".") && std::strcmp(fd.cFileName, ".."))
+            out.push_back({fd.cFileName, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0});
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return out;
+}
+void delete_file(const std::string& path) { DeleteFileA(path.c_str()); }
+void remove_dir(const std::string& dir) { RemoveDirectoryA(dir.c_str()); }
+
+void lower_thread_priority() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+
+// Main-thread CPU time from its cycle count; cycles per second measured once against the clock.
+namespace {
+HANDLE g_main = nullptr;
+std::atomic<double> g_tsc_hz{0};
+}  // namespace
+void main_cpu_init() {
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    std::thread([] {
+        lower_thread_priority();
+        double q0 = now_us();
+        unsigned long long c0 = __rdtsc();
+        Sleep(200);
+        g_tsc_hz = (double)(__rdtsc() - c0) / ((now_us() - q0) / 1e6);
+    }).detach();
+}
+double main_cpu_us() {
+    double hz = g_tsc_hz.load();
+    if (!g_main || hz <= 0) return -1;
+    ULONG64 cyc = 0;
+    QueryThreadCycleTime(g_main, &cyc);
+    return (double)cyc / hz * 1e6;
+}
+void main_cpu_shutdown() {
+    if (g_main) CloseHandle(g_main);
+    g_main = nullptr;
+}
+
+bool clipboard_set(const std::string& text) {
+    if (!OpenClipboard(nullptr)) return false;
+    EmptyClipboard();
+    HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
+    bool ok = false;
+    if (m) {
+        std::memcpy(GlobalLock(m), text.c_str(), text.size() + 1);
+        GlobalUnlock(m);
+        ok = SetClipboardData(CF_TEXT, m) != nullptr;
+        if (!ok) GlobalFree(m);
+    }
+    CloseClipboard();
+    return ok;
+}
+bool clipboard_get(std::string& out) {
+    if (!OpenClipboard(nullptr)) return false;
+    bool ok = false;
+    if (HANDLE m = GetClipboardData(CF_TEXT)) {
+        if (const char* p = (const char*)GlobalLock(m)) {
+            out.assign(p, strnlen(p, 8192));
+            ok = true;
+            GlobalUnlock(m);
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+void open_external(const std::string& what) { ShellExecuteA(nullptr, "open", what.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+
+std::string https_get(const char* host, const char* path, const char* user_agent) {
+    auto wide = [](const char* s) { return std::wstring(s, s + std::strlen(s)); };  // ASCII only
+    std::string body;
+    HINTERNET ses = WinHttpOpen(wide(user_agent).c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return "";
+    WinHttpSetTimeouts(ses, 4000, 4000, 4000, 4000);
+    HINTERNET con = WinHttpConnect(ses, wide(host).c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", wide(path).c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
+                        : nullptr;
+    if (req && WinHttpSendRequest(req, L"Accept: application/vnd.github+json\r\n", (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(req, nullptr)) {
+        DWORD status = 0, sz = sizeof status;
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+        if (status == 200) {
+            char buf[4096];
+            DWORD got = 0;
+            while (body.size() < 256 * 1024 && WinHttpReadData(req, buf, sizeof buf, &got) && got) body.append(buf, got);
+        }
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+    return body;
+}
+
+}  // namespace plat
+
+#else
+// ================================================================================================== macOS / Linux
+#include <dirent.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#include <sys/qos.h>
+#else
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
+
+extern char** environ;
+
+namespace plat {
+
+double now_us() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3;
+}
+
+void make_dir(const std::string& dir) {
+    std::string d = dir;
+    while (d.size() > 1 && d.back() == '/') d.pop_back();
+    mkdir(d.c_str(), 0755);
+}
+std::vector<DirEntry> list_dir(const std::string& dir) {
+    std::vector<DirEntry> out;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return out;
+    while (dirent* e = readdir(d)) {
+        if (!std::strcmp(e->d_name, ".") || !std::strcmp(e->d_name, "..")) continue;
+        bool is_dir = e->d_type == DT_DIR;
+        if (e->d_type == DT_UNKNOWN || e->d_type == DT_LNK) {
+            struct stat st;
+            is_dir = stat((dir + "/" + e->d_name).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+        }
+        out.push_back({e->d_name, is_dir});
+    }
+    closedir(d);
+    return out;
+}
+void delete_file(const std::string& path) { unlink(path.c_str()); }
+void remove_dir(const std::string& dir) { rmdir(dir.c_str()); }
+
+void lower_thread_priority() {
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#else
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 5);  // per thread on Linux
+#endif
+}
+
+void main_cpu_init() {}
+double main_cpu_us() {
+    timespec t;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return -1;
+    return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3;
+}
+void main_cpu_shutdown() {}
+
+namespace {
+// Runs a fixed command line (no user text in it) and returns what it printed; false if it failed.
+bool run_read(const char* cmd, std::string& out, size_t limit) {
+    FILE* p = popen(cmd, "r");
+    if (!p) return false;
+    char buf[4096];
+    size_t n;
+    out.clear();
+    while ((n = std::fread(buf, 1, sizeof buf, p)) > 0 && out.size() < limit) out.append(buf, n);
+    return pclose(p) == 0;
+}
+bool run_write(const char* cmd, const std::string& in) {
+    FILE* p = popen(cmd, "w");
+    if (!p) return false;
+    std::fwrite(in.data(), 1, in.size(), p);
+    return pclose(p) == 0;
+}
+}  // namespace
+
+#ifdef __APPLE__
+bool clipboard_set(const std::string& text) { return run_write("/usr/bin/pbcopy", text); }
+bool clipboard_get(std::string& out) { return run_read("/usr/bin/pbpaste", out, 8192); }
+#else
+// Wayland first, then the two common X11 tools; whichever is installed.
+bool clipboard_set(const std::string& text) {
+    if (getenv("WAYLAND_DISPLAY") && run_write("wl-copy 2>/dev/null", text)) return true;
+    return run_write("xclip -selection clipboard 2>/dev/null", text) || run_write("xsel -b -i 2>/dev/null", text);
+}
+bool clipboard_get(std::string& out) {
+    if (getenv("WAYLAND_DISPLAY") && run_read("wl-paste -n 2>/dev/null", out, 8192)) return true;
+    return run_read("xclip -selection clipboard -o 2>/dev/null", out, 8192) || run_read("xsel -b -o 2>/dev/null", out, 8192);
+}
+#endif
+
+void open_external(const std::string& what) {
+#ifdef __APPLE__
+    const char* tool = "/usr/bin/open";
+#else
+    const char* tool = "xdg-open";
+#endif
+    std::string arg = what;
+    char* argv[] = {(char*)tool, (char*)arg.c_str(), nullptr};
+    pid_t pid = 0;
+    if (posix_spawnp(&pid, tool, nullptr, nullptr, argv, environ) == 0)
+        std::thread([pid] { int st; waitpid(pid, &st, 0); }).detach();  // reap it, without waiting here
+}
+
+// The system's curl command (on every Mac; on nearly every Linux): no library to link or ship.
+std::string https_get(const char* host, const char* path, const char* user_agent) {
+#ifdef __APPLE__
+    const char* curl = "/usr/bin/curl";
+#else
+    const char* curl = "curl";
+#endif
+    char cmd[512];
+    std::snprintf(cmd, sizeof cmd, "%s -s -f -m 6 -A '%s' -H 'Accept: application/vnd.github+json' 'https://%s%s' 2>/dev/null", curl, user_agent,
+                  host, path);
+    std::string body;
+    return run_read(cmd, body, 256 * 1024) ? body : std::string();
+}
+
+}  // namespace plat
+#endif
