@@ -95,6 +95,10 @@ Plugins > LumenGrid:
                            it with your report. Nothing is sent by itself.
 - Run benchmark            measures what LumenGrid costs on your PC (75 s,
                            hands off); the result is written to Log.txt
+- Run benchmark suite      for testers: MOVES YOUR AIRCRAFT to 6 fixed
+                           scenes (LA, New York, Frankfurt, FL350) and
+                           measures each (~45 min, hands off; click again
+                           to stop). Results: LumenGrid\suite_results.csv
 - Check for updates        asks GitHub for a newer version; when there is
                            one, this item opens the download page
 - About LumenGrid          what the plugin does, and credits
@@ -117,6 +121,11 @@ Changes apply on their own about a second after you stop moving a slider.
                            off). When your FPS stays below it, LumenGrid
                            draws less far (down to 40 km) and grows back
                            when FPS recovers. Good for VR
+- Quality                  how many far lights that overlap on screen are
+                           merged into one. High (default): the same
+                           picture with fewer lights. Medium / Low: more
+                           merged, for slower PCs (far cities look a bit
+                           grainier). Ultra: no extra merging
 - Highway traffic, House lights, Car parks and junction masts: 0-200 %
 - Dimmer at high altitude  0-70 %: lights get a bit softer as you climb
                            (in steps at 2,000 / 4,500 / 7,000 m). Off = 0
@@ -160,7 +169,18 @@ It is also read at every start. Lines (missing lines keep the default):
   high_alt_dim 0.00    0 - 0.7    (dimmer at high altitude)
   late_night 1         0 = all lamps stay on all night
   fps_target 0         0 = FPS guard off, or 15 - 120
+  quality 2            0 Low, 1 Medium, 2 High, 3 Ultra
   off_near -           airports without LumenGrid lights, e.g. EGLL KJFK:8
+
+DAY AND NIGHT
+LumenGrid's lights are taken down in daylight (they would be hidden anyway)
+and come back before dusk, so they cost nothing by day.
+
+LAMP CACHE
+Placed lamps are saved in LumenGrid\cache (at most 1.5 GB; the oldest go
+first). Flying over an area again loads it much faster. It is rebuilt on
+its own when your scenery, apt.dat files or lamp settings change. You can
+delete the folder at any time.
 
 GIVE IT TIME TO LOAD
 When a flight starts, LumenGrid loads the lights within 40 km first (at

@@ -21,6 +21,8 @@ Thanks to everyone who sent logs, screenshots and reports.
 - **FPS guard**: pick a frame rate. If you stay below it, LumenGrid draws less far (down to 40 km) and grows back when FPS recovers. Off by default.
 - **Dimmer at high altitude**: lights get softer as you climb, so cities don't look like a glowing carpet from cruise. Off by default.
 - **Late-night switch-off** can now be turned off (on by default as before).
+- **Quality** setting (Low / Medium / High / Ultra): far lights that overlap on screen are merged into one, so X-Plane has fewer to draw. High (default) merges only lights that sit well inside one pixel; Medium and Low merge more for slower PCs; Ultra merges no more than 1.1.1.
+- **Lamp cache**: placed lamps are saved in `LumenGrid/cache` (up to 1.5 GB, oldest removed first). Flying over an area again loads it about 10x faster. It's rebuilt by itself when your scenery or settings change. The airport list is cached too (faster start).
 
 **Fixed**
 - **Settings window not opening** on some setups (seen on a networked visuals PC): the window now opens on the monitor you clicked from, is moved back on screen if it ever ends up off it, and every step is written to Log.txt. If it still can't show, a plain window opens instead. New: Plugins → LumenGrid → **Reload settings file** (and the command `lumengrid/reload_settings`) to use `LumenGrid_prefs.txt` directly; README.txt explains the lines.
@@ -33,7 +35,23 @@ Thanks to everyone who sent logs, screenshots and reports.
 - **Softer defaults**: brightness 80 %, traffic 70 %, house lights 70 %. Your saved settings are kept; pick the "Default" preset to get the new ones.
 - Settings file: written safely (no half-written file after a crash), broken values ignored.
 
-**Benchmark** (Los Angeles at night, 2,000 m, built-in benchmark): BENCH_PLACEHOLDER
+**Faster**
+- **Fewer lights for X-Plane to draw** at night with the same picture (Quality, above), most in dense cities seen from low: New York about half the lights.
+- **Nothing drawn in daylight**: the lights are taken down after dawn and put back before dusk (before, hidden lights still cost ~2.7 ms per frame by day).
+- **Less work per frame**: far areas are checked less often, and nothing scans every light any more.
+- **No blink** when a setting changes: the new lights appear before the old ones go.
+
+**Measured** (i5-10400F, RX 9060 XT, 1080p; time LumenGrid adds to each frame, 1.1.2 before → after these changes, Medium quality):
+
+| Scene | Before | After |
+|---|---|---|
+| New York, RWY 04 approach, night | +13.3 ms | +6.1 ms |
+| Frankfurt approach, night | +8.7 ms | +6.1 ms |
+| Los Angeles, 2,000 m, night | +11.4 ms | +10.5 ms |
+| FL350 over Germany, night | +5.7 ms | +4.8 ms |
+| Frankfurt approach, day | +2.7 ms | ~0 ms |
+
+High (default) gets about half of the night gain, with a picture that is the same as before.
 
 **Install:** replace the old `LumenGrid` folder in `X-Plane 12/Resources/plugins/` with the new one.
 
