@@ -85,7 +85,9 @@ namespace {
 // out as the brightest patches. Ratio side street : arterial : highway about 1 : 2.6 : 3.8.
 // House/window light is dim and warm; motorway high masts (25 m, several floodlights each) are the brightest.
 // Extras are sparse (to keep the light count low), so each point stands for more cars/windows/floodlights.
-constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 24000.0f, 3500.0f, 45000.0f};
+// 1.1.2: car parks 24,000 -> 14,000 cd and junction masts 45,000 -> 26,000 cd: one point stands for a whole
+// car park or mast, and at full value it read as a lone big dot hanging over the town.
+constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 14000.0f, 3500.0f, 26000.0f};
 constexpr const char* kVersion = "1.1.2";
 constexpr int kNumBands = 10;
 // near, far, merge cell (0 = every lamp). Bands 0-6 are mode G's; 7-9 extend it to the horizon.

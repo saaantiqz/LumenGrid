@@ -222,7 +222,9 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
 // Light classes are kept apart only in cells finer than this (bands out to ~16 km); beyond, the late-night
 // difference between classes is invisible, and merging them saves lights.
 constexpr float kClsMergeM = 100.0f;
-constexpr float kClusterCapM = 60.0f, kClusterCap = 1.6f;
+// Bands with cells under 150 m (out to ~25 km): merged lamps at most 1.3x the brightest of them (1.6x below
+// 60 m still showed beacons). Farther cells keep the full sum (the far glow).
+constexpr float kClusterCapM = 150.0f, kClusterCap = 1.3f;
 
 std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const std::vector<LodSpec>& specs) {
     std::vector<LodLevel> out;
