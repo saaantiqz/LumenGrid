@@ -3152,7 +3152,7 @@ void show_settings() {
                "Bright lights in big car parks (malls, stores) and the tall light poles at motorway junctions.");
         slider("Dimmer at high altitude", 0, 70, g_sl_altdim, g_v_altdim,
                "Makes lights softer as you climb (steps at 2,000, 4,500 and 7,000 m), so cities do not look like a glowing carpet from cruise. 0 = off.");
-        const char* three[3] = {"Auto (dark in Europe)", "Lit", "Dark"};
+        const char* three[3] = {"Auto (by region)", "Lit", "Dark"};
         auto info = [&](const char* tip) {  // (i) at the right end of the current row
             InfoTip it;
             it.icon = XPCreateCustomWidget(x0 + 512, y - 1, x0 + 528, y - 17, 1, "", 0, g_swin, info_icon_cb);
@@ -3172,9 +3172,9 @@ void show_settings() {
             y -= 26;
         };
         radios("Motorways between towns", g_rb_mw,
-               "Street lights along motorways outside towns.\nAuto: dark in Europe (most motorways there have no lights between towns), lit elsewhere.\nLit / Dark: the same everywhere. Lights in and near towns stay either way.");
+               "Street lights along motorways outside towns.\nAuto: dark in Europe, the USA and Canada (motorways there have no lights between towns, only at junctions), lit elsewhere.\nLit / Dark: the same everywhere. Lights in and near towns stay either way.");
         radios("Roads between towns", g_rb_cr,
-               "Street lights on country roads between towns.\nAuto: dark where that is the custom (most of Europe), lit elsewhere.\nLit / Dark: the same everywhere. Villages keep their lights either way.");
+               "Street lights on country roads between towns.\nAuto: dark where that is the custom (Europe, the USA, Canada), lit elsewhere.\nLit / Dark: the same everywhere. Villages keep their lights either way.");
         g_cb_fade = button(x0 + 14, y, 18, "", xpRadioButton, xpButtonBehaviorCheckBox);
         caption(x0 + 36, y, 380, "Fade near the ground (below 1,500 ft, runway lights stand out)");
         info("Below 1,500 ft, LumenGrid's lights get thinner, so runway and approach lights stand out on final. Off: the city stays full all the way down.");
@@ -3258,7 +3258,7 @@ const char* const kAboutLines[] = {
     "- Lamps and house light in built-up areas, the countryside stays dark",
     "- Traffic and house light thin out late at night",
     "- Plugins > LumenGrid > Settings: brightness, distance, traffic, houses,",
-    "  roads between towns (Auto: dark in Europe), presets, import / export",
+    "  roads between towns (Auto: dark in Europe, USA, Canada), presets, import / export",
     "- Tells you when a new version is out (Settings: on/off)",
     "- Lamp colour (orange to white), dimmer at altitude, FPS guard, VR preset",
     "- No lights near airports you list; Make bug report (one file to send)",
