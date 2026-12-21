@@ -341,6 +341,20 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // --- 1.1.2 packed lights (16 bytes): positions, colour, intensity and counts survive the round trip
+    {
+        std::vector<lg::spike::LodLight> ls = {{-12000.5f, 812.25f, 9000.0f, 1, 0.463f, 0.176f, 7500, 1, 3, 1},
+                                               {35.2f, -40.0f, -11999, 0.62f, 0.07f, 1, 2.5e6f, 0, 1, 900}};
+        auto p = lg::spike::pack_lights(ls);
+        auto u = lg::spike::unpack_lights(p);
+        CHECK(sizeof(lg::spike::PackedLight) == 16 && u.size() == 2);
+        bool ok = true;
+        for (size_t i = 0; i < 2; ++i)
+            ok = ok && std::fabs(u[i].x - ls[i].x) < 0.3f && std::fabs(u[i].z - ls[i].z) < 0.3f && std::fabs(u[i].y - ls[i].y) < 0.13f &&
+                 std::fabs(u[i].g - ls[i].g) < 0.003f && std::fabs(u[i].cd / ls[i].cd - 1) < 0.001f && u[i].n == ls[i].n && u[i].cls == ls[i].cls &&
+                 u[i].far_only == ls[i].far_only;
+        CHECK(ok);
+    }
     // --- 1.1.2 late-night state in the file: no hidden copies, no night animation
     {
         std::vector<lg::spike::LodLight> led;  // LED lamps (blue >= 0.3) under 13,000 cd

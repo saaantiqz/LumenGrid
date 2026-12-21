@@ -141,7 +141,7 @@ struct CellBuild {
     int level, parent;  // level = tree depth (0 = tile); parent: index into TileWork::cells, -1 for the tile
     double lat, lon, h, radius, size_m;
     std::string name;
-    std::shared_ptr<const Lights> src;
+    std::shared_ptr<const spike::PackedLights> src;
 };
 
 // Everything a tile needs while it is being built; handed between worker and main thread, one at a time.
@@ -180,7 +180,7 @@ struct Cell {
     double lat = 0, lon = 0, h = 0, radius = 0, size_m = 0;
     float premerge = 0;
     std::string path;  // without "_<band>.obj"
-    std::shared_ptr<const Lights> src;
+    std::shared_ptr<const spike::PackedLights> src;
     uint8_t fstate[kNumBands] = {};  // 0 none, 1 queued, 2 written, 3 failed
     uint32_t lights[kNumBands] = {};
     bool flick[kNumBands] = {};
@@ -314,7 +314,7 @@ struct Job {
     uint32_t gen = 0;  // tile gen (READ/BUILD) or cell gen (WRITE)
     std::shared_ptr<TileWork> work;
     int cell = -1, band = -1;
-    std::shared_ptr<const Lights> src;
+    std::shared_ptr<const spike::PackedLights> src;
     float cell_m = 0, lod_near = 0;
     float disp_m = 0;   // WRITE: merge cell size of the lights as written (the band's, or the piece's pre-merge)
     double clat = 0, clon = 0;  // WRITE: the piece's origin (districts for late night)
@@ -538,7 +538,7 @@ void read_xp_lights() {
 constexpr float kXpDefaultBright = 0.8f;
 float xp_weight(int depth) { return depth >= kTreeDepth ? 1.0f : depth == kTreeDepth - 1 ? 0.5f : depth == kTreeDepth - 2 ? 0.2f : 0.0f; }
 
-std::shared_ptr<const Lights> cell_lights(const TileWork& w, const std::vector<uint32_t>& idx, const std::vector<float>& ground, double lat, double lon,
+std::shared_ptr<const spike::PackedLights> cell_lights(const TileWork& w, const std::vector<uint32_t>& idx, const std::vector<float>& ground, double lat, double lon,
                                           double h, float cell_m, int depth) {
     Vec3 e, n, u;
     geo::enu_axes(lat, lon, e, n, u);
@@ -565,7 +565,7 @@ std::shared_ptr<const Lights> cell_lights(const TileWork& w, const std::vector<u
         }
     }
     auto lv = spike::build_lod_levels(src, {{0, 0, cell_m}});
-    return std::make_shared<const Lights>(std::move(lv[0].lights));
+    return std::make_shared<const spike::PackedLights>(spike::pack_lights(lv[0].lights));
 }
 
 void job_build(Job& j) {
@@ -636,7 +636,7 @@ void job_build(Job& j) {
 }
 
 void job_write(Job& j) {
-    const Lights& in = *j.src;
+    const Lights in = spike::unpack_lights(*j.src);
     Lights merged;
     const Lights* use = &in;
     if (j.cell_m > 0) {
@@ -865,7 +865,7 @@ void free_cell(int ci) {
     Cell& c = g_cells[ci];
     for (auto& o : c.obj)
         if (o) { xp_unload(o); o = nullptr; ++g_unloads; }
-    if (c.src) { g_src_bytes -= c.src->size() * sizeof(spike::LodLight); g_trash.push_back(std::move(c.src)); }
+    if (c.src) { g_src_bytes -= c.src->size() * sizeof(spike::PackedLight); g_trash.push_back(std::move(c.src)); }
     c = Cell{};
     c.gen = g_cells[ci].gen + 1;
     g_free_cells.push_back(ci);
@@ -1539,7 +1539,7 @@ bool finish_tile_build(Tile& t, double budget_us) {
         c.h = cb.h;
         c.radius = cb.radius;
         c.src = cb.src;
-        if (c.src) g_src_bytes += c.src->size() * sizeof(spike::LodLight);
+        if (c.src) g_src_bytes += c.src->size() * sizeof(spike::PackedLight);
         c.path = t.dir + plat::kSep + cb.name;
         c.stamp = g_frame;
         cell_of[i] = ci;

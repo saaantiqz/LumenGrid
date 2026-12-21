@@ -235,6 +235,37 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
 // Light classes are kept apart only in cells finer than this (bands out to ~16 km); beyond, the late-night
 // difference between classes is invisible, and merging them saves lights.
 constexpr float kClsMergeM = 100.0f;
+static_assert(sizeof(PackedLight) == 16, "packed light is 16 bytes");
+PackedLights pack_lights(const std::vector<LodLight>& in) {
+    PackedLights p;
+    float ext = 0;
+    for (const LodLight& l : in) ext = std::max({ext, std::fabs(l.x), std::fabs(l.z)});
+    p.scale = std::max(0.002f, ext / 32000.0f);
+    p.v.reserve(in.size());
+    auto q16 = [](float v) { return (int16_t)std::clamp((long)std::lround(v), -32767L, 32767L); };
+    auto c8 = [](float v) { return (uint8_t)std::clamp((long)std::lround(v * 255.0f), 0L, 255L); };
+    for (const LodLight& l : in) {
+        PackedLight q{};
+        q.x = q16(l.x / p.scale);
+        q.y = q16(l.y * 4.0f);
+        q.z = q16(l.z / p.scale);
+        q.r = c8(l.r); q.g = c8(l.g); q.b = c8(l.b);
+        q.flags = (uint8_t)((l.far_only ? 1 : 0) | ((l.cls & 3) << 1));
+        q.cd = (uint16_t)std::clamp((long)std::lround(std::log2(std::max(1.0f, l.cd)) * 2048.0f), 0L, 65535L);
+        q.n = l.n;
+        p.v.push_back(q);
+    }
+    return p;
+}
+std::vector<LodLight> unpack_lights(const PackedLights& p) {
+    std::vector<LodLight> out;
+    out.reserve(p.v.size());
+    for (const PackedLight& q : p.v)
+        out.push_back({q.x * p.scale, q.y * 0.25f, q.z * p.scale, q.r / 255.0f, q.g / 255.0f, q.b / 255.0f, std::exp2(q.cd / 2048.0f), (uint8_t)(q.flags & 1),
+                       (uint8_t)((q.flags >> 1) & 3), q.n});
+    return out;
+}
+
 static float smooth01(float a, float b, float x) {
     const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
     return t * t * (3 - 2 * t);

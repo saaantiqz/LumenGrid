@@ -52,6 +52,17 @@ bool write_b1_lights_obj(const std::string& path, const std::vector<ObjLamp>& la
 // effects can treat them differently (traffic thins out, houses go dark, lamps follow the council policy).
 struct LodLight { float x, y, z, r, g, b, cd; uint8_t far_only = 0, cls = 0; uint16_t n = 1; };  // n: lamps merged into it
 struct LodLevel { float near_m, far_m; std::vector<LodLight> lights; };
+// A piece's lights as kept in RAM (1.1.2: 16 bytes a light instead of 32, so the lamp data in RAM halves):
+// positions in steps of `scale` metres (y in quarter metres), colour in 8 bits a channel, intensity on a log
+// scale (0.03 % steps), unpacked only while a light file is written.
+struct PackedLight { int16_t x, y, z; uint8_t r, g, b, flags; uint16_t cd, n, spare; };
+struct PackedLights {
+    float scale = 1;
+    std::vector<PackedLight> v;
+    size_t size() const { return v.size(); }
+};
+PackedLights pack_lights(const std::vector<LodLight>& in);
+std::vector<LodLight> unpack_lights(const PackedLights& p);
 // named_light: nullptr = photometric LIGHT_PARAM spot_params_bb_pm per light; otherwise LIGHT_NAMED <name> x y z
 // (fixed colour/intensity from X-Plane's lights.txt, used to compare per-light cost).
 bool write_lod_lights_obj(const std::string& path, const std::vector<LodLevel>& levels, const char* named_light = nullptr);
