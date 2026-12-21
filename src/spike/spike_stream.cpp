@@ -314,6 +314,7 @@ struct Job {
     int cell = -1, band = -1;
     std::shared_ptr<const Lights> src;
     float cell_m = 0, lod_near = 0;
+    float disp_m = 0;   // WRITE: merge cell size of the lights as written (the band's, or the piece's pre-merge)
     lamps::NightPolicy night{};
     std::string path;
     uint16_t wgen = 0;  // WRITE: light-file generation
@@ -356,7 +357,7 @@ std::string hex64(uint64_t v) { char b[20]; std::snprintf(b, sizeof b, "%016llx"
 std::string tile_cache_key(const TileWork& w, bool probe) {
     if (!g_airports_ready || g_scen_fp.empty() || g_apt_fp.empty()) return "";  // the flag first: it publishes the strings
     char b[256];
-    std::snprintf(b, sizeof b, "LumenGrid %s lamps 1|X-Plane %d|tile %+03d%+04d|probe %d|motorway %d country %d traffic %.3f houses %.3f extras %.3f|",
+    std::snprintf(b, sizeof b, "LumenGrid %s lamps 2|X-Plane %d|tile %+03d%+04d|probe %d|motorway %d country %d traffic %.3f houses %.3f extras %.3f|",
                   kVersion, g_xp_ver, w.lat, w.lon, probe ? 1 : 0, w.opt.motorway, w.opt.country, w.opt.traffic, w.opt.houses, w.opt.extras);
     std::string k = b;
     for (const auto& z : w.zones) { std::snprintf(b, sizeof b, "off %.5f %.5f %.0f|", z.lat, z.lon, z.r_m); k += b; }
@@ -430,11 +431,12 @@ void job_read(Job& j) {
                 if (c != g_head_cache.end()) h = c->second;
                 else {
                     h = g_head_cache[file] = lamps::read_lamp_head(file);
-                    if (h.ok) log("stream: lamp model %s: light %.2f m up, %.2f m out on the arm", vpath.c_str(), h.y, -h.z);
+                    if (h.ok) log("stream: lamp model %s: light %.2f m up, %.2f m out on the arm (%s)", vpath.c_str(), h.y, -h.z, h.light ? lamps::kXpLightNames[h.light] : "own light");
                     else log("stream: lamp model %s: no light found, using a typical height", vpath.c_str());
                 }
             }
             if (!h.ok) return;
+            if (h.light && sum.nlights < 8) sum.lights[sum.nlights++] = h.light;
             sum.x += h.x; sum.y += h.y; sum.z += h.z;
             ++n;
         };
@@ -506,18 +508,55 @@ float lamp_ground(const TileWork& w, const lamps::RoadLamp& l) {
 }
 
 // Lights of `idx` lamps in the frame of a cell anchored at (lat, lon, h), merged at `cell_m`.
+// X-Plane's own street lights as its lights.txt defines them (read once at start; never written).
+struct XpLight { float rgb[3] = {1, 1, 1}; float cd = 0; };
+XpLight g_xpl[lamps::kNumXpLights];
+void read_xp_lights() {
+    FILE* f = std::fopen((g_xp_root + "Resources/bitmaps/world/lites/lights.txt").c_str(), "rb");
+    if (!f) { log("stream: X-Plane's lights.txt not readable: lamps keep LumenGrid's own intensities up close"); return; }
+    char line[1024];
+    int found = 0;
+    while (std::fgets(line, sizeof line, f)) {
+        char kw[32], name[96];
+        float r, g, b, a, cd;
+        if (std::sscanf(line, " %31s %95s %f %f %f %f %fcd", kw, name, &r, &g, &b, &a, &cd) != 7 || std::strcmp(kw, "BILLBOARD_HW")) continue;
+        const int id = lamps::xp_light_id(name);
+        if (!id || g_xpl[id].cd > 0 || cd <= 0) continue;
+        const float m = std::max({r, g, b, 1e-3f});
+        g_xpl[id] = {{r / m, g / m, b / m}, cd};
+        ++found;
+    }
+    std::fclose(f);
+    log("stream: X-Plane street lights read from lights.txt: %d of %d (e.g. %s %.0f cd)", found, lamps::kNumXpLights - 1, lamps::kXpLightNames[1], g_xpl[1].cd);
+}
+// Up close our lamps take over from X-Plane's own (750 m): there they copy the light of the X-Plane lamp at the
+// same spot (intensity at the default brightness 80 %, and colour), handing over to LumenGrid's regional
+// mix and intensities by ~7 km. Weight by tree level: the finest pieces (shown within ~3.5 km) copy it fully.
+constexpr float kXpDefaultBright = 0.8f;
+float xp_weight(int depth) { return depth >= kTreeDepth ? 1.0f : depth == kTreeDepth - 1 ? 0.5f : depth == kTreeDepth - 2 ? 0.2f : 0.0f; }
+
 std::shared_ptr<const Lights> cell_lights(const TileWork& w, const std::vector<uint32_t>& idx, const std::vector<float>& ground, double lat, double lon,
-                                          double h, float cell_m) {
+                                          double h, float cell_m, int depth) {
     Vec3 e, n, u;
     geo::enu_axes(lat, lon, e, n, u);
     Vec3 O = geo::to_ecef(lat, lon, h);
     std::vector<spike::SrcLamp> src;
     src.reserve(idx.size());
+    const float xw = xp_weight(depth);
     for (uint32_t i : idx) {
         const auto& l = w.lamps[i];
         Vec3 d = geo::to_ecef(l.lat, l.lon, ground[i] + l.head_m) - O;
         src.push_back({(float)d.dot(e), (float)d.dot(u), (float)-d.dot(n), l.color, l.level, kKindCd[l.kind % lamps::kNumKinds] * spike::kLevel[l.level & 3], l.far_only,
                        (uint8_t)(l.kind == lamps::kKindHeadlights || l.kind == lamps::kKindTaillights ? 1 : l.kind == lamps::kKindHouse ? 2 : 0)});
+        const int xi = lamps::lamp_xp_light(l.level);
+        if (xw > 0 && xi > 0 && xi < lamps::kNumXpLights && g_xpl[xi].cd > 0 && l.kind <= 2) {
+            spike::SrcLamp& s = src.back();
+            const float* own = spike::lamp_color(l.color);
+            for (int k = 0; k < 3; ++k) s.rgb[k] = own[k] + (g_xpl[xi].rgb[k] - own[k]) * xw;
+            const float m = std::max({s.rgb[0], s.rgb[1], s.rgb[2]});
+            for (float& c : s.rgb) c /= m;
+            s.cd += (g_xpl[xi].cd / kXpDefaultBright - s.cd) * xw;
+        }
     }
     auto lv = spike::build_lod_levels(src, {{0, 0, cell_m}});
     return std::make_shared<const Lights>(std::move(lv[0].lights));
@@ -575,7 +614,7 @@ void job_build(Job& j) {
             cb.size_m = std::max(deg * 110574.0, deg * kx);
             std::snprintf(name, sizeof name, "q%d_%d_%d", d, ix, iy);
             cb.name = name;
-            cb.src = cell_lights(w, a.idx, ground, cb.lat, cb.lon, cb.h, premerge_for(d, cb.size_m));
+            cb.src = cell_lights(w, a.idx, ground, cb.lat, cb.lon, cb.h, premerge_for(d, cb.size_m), d);
             pos[d][key] = (int)w.cells.size();
             w.cells.push_back(std::move(cb));
         }
@@ -620,6 +659,7 @@ void job_write(Job& j) {
     fx.night_dim = j.night.dim;
     fx.cd_scale = g_cd_scale.load();
     fx.merge_alpha = g_merge_boost.load();
+    fx.cell_m = j.disp_m;
     fx.flicker = j.band == 0;  // single lamps only: a merged far light is many lamps
     // Aiming tested 2026-12-11: X-Plane's directional falloff is far stronger than its notes suggest; from 2,000 m
     // most of the city is seen at a shallow angle and the far lamps faded. Off: lamps shine evenly again.
@@ -994,6 +1034,7 @@ void ensure(int ci, int b) {
         int k = 1, sec = 0;
         if (cell > 0) radial_for(c, cell, c.wk[b], c.ws[b], k, sec);
         j.cell_m = (k > 1 || cell > c.premerge * 1.001f) ? cell : 0.0f;  // else: the pre-merged lights as they are
+        j.disp_m = std::max(cell, c.premerge);
         c.wk[b] = (uint8_t)k;
         c.ws[b] = (uint8_t)sec;
         j.rk = (uint8_t)k;
@@ -3637,6 +3678,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     char sys[512];
     XPLMGetSystemPath(sys);
     g_xp_root = sys;
+    read_xp_lights();
 
     dr_zulu = XPLMFindDataRef("sim/time/zulu_time_sec");
     dr_gpu = XPLMFindDataRef("sim/time/gpu_time_per_frame_sec_approx");

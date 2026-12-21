@@ -42,9 +42,24 @@ NightPolicy night_policy(double lat, double lon);
 
 // Where a lamp model's light sits, in the model's own frame (x right, y up, -z forward), as X-Plane's
 // street lamp OBJs give it: e.g. the cantilever lamps at 7.56 m up, 2.64 m out on the arm.
-struct LampHead { float x = 0, y = 0, z = 0; bool ok = false; };
+// light: which of X-Plane's named street lights it uses (kXpLightNames, 0 = another or none); for a lamp rule
+// (its model and alternatives) `lights` lists those of each variant, one picked per lamp.
+struct LampHead {
+    float x = 0, y = 0, z = 0;
+    bool ok = false;
+    uint8_t light = 0;
+    uint8_t lights[8] = {};
+    uint8_t nlights = 0;
+};
 // Reads the first LIGHT_NAMED / LIGHT_PARAM / LIGHT_CUSTOM position from an OBJ file.
 LampHead read_lamp_head(const std::string& obj_path);
+// X-Plane's own street-lamp lights (names from lights.txt as its road lamp models use them). A placed lamp
+// keeps the id of the light its X-Plane model shows (RoadLamp::level bits 2-6), so ours can take over where
+// X-Plane's lamp fades (750 m) with the same intensity and colour. Fixed order: ids are stored in the cache.
+constexpr int kNumXpLights = 29;
+extern const char* const kXpLightNames[kNumXpLights];
+int xp_light_id(const char* name);
+inline int lamp_xp_light(uint8_t level) { return level >> 2; }
 // Light position of the head relative to the pole base, in metres: east, north, up. The model faces along the
 // road turned clockwise by `angle_deg`, as X-Plane's OBJECT_GRADED/DRAPED place it.
 void head_offset(const LampHead& h, double dir_e, double dir_n, float angle_deg, double& de, double& dn);

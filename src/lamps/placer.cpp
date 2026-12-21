@@ -149,6 +149,18 @@ float freq_noise(double x, double y, const float prd[4], const float amp[4]) {
     return (k + f) / 256.0f;
 }
 
+const char* const kXpLightNames[kNumXpLights] = {
+    "", "LPS_street_light", "LPS_street_light2", "LPS_street_light3", "amb_street_light", "amb_street_light2", "amb_street_light3",
+    "amb_street_light4", "lantern_street_light", "white_street_light", "MH_street_light1", "MH_street_light2", "Hwy10Deg1_var1",
+    "Hwy10Deg1_var2", "Hwy10Deg1_var3", "Hwy20Deg1_var1", "Hwy20Deg1_var2", "Hwy20Deg1_var3", "Rmp10Deg1_var1", "Rmp10Deg1_var2",
+    "Rmp20Deg1_var1", "Rmp20Deg1_var2", "Rmp20Deg1_var3", "HwyLPSHighMast", "Hg_area_lt_sml_sp", "area_lt_sml_bb", "area_lt_med_bb",
+    "area_lt_lrg_bb", "RoadBridgeDeck_var1"};
+int xp_light_id(const char* name) {
+    for (int i = 1; i < kNumXpLights; ++i)
+        if (!std::strcmp(name, kXpLightNames[i])) return i;
+    return 0;
+}
+
 LampHead read_lamp_head(const std::string& obj_path) {
     LampHead h;
     FILE* f = std::fopen(obj_path.c_str(), "rb");
@@ -159,7 +171,8 @@ LampHead read_lamp_head(const std::string& obj_path) {
         float x, y, z;
         if (std::sscanf(line, " %31s %127s %f %f %f", kw, name, &x, &y, &z) == 5 &&
             (!std::strcmp(kw, "LIGHT_NAMED") || !std::strcmp(kw, "LIGHT_PARAM") || !std::strcmp(kw, "LIGHT_CUSTOM"))) {
-            h = {x, y, z, true};
+            h.x = x; h.y = y; h.z = z; h.ok = true;
+            if (!std::strcmp(kw, "LIGHT_NAMED")) h.light = (uint8_t)xp_light_id(name);
             break;
         }
     }
@@ -306,6 +319,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                         }
                         if (unit(hash32(h ^ 0x5DEECE66u)) < kDeadShare) { h = hash32(h + 1); s += r.dist_min + (r.dist_max - r.dist_min) * unit(h); continue; }
                         L.level = (uint8_t)(hash32(h ^ (uint32_t)std::lround(s * 4)) & 3);
+                        if (head.nlights) L.level |= (uint8_t)(head.lights[hash32(h ^ 0x11A7u) % head.nlights] << 2);  // X-Plane picks a variant per lamp
                         out.push_back(L);
                         ++st.lamps;
                     }

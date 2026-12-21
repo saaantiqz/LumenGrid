@@ -86,8 +86,16 @@ struct LightFx {
     // Merged lights written brighter by n^merge_alpha (1.1.2): X-Plane draws one light of 4x the intensity
     // dimmer than 4 lights, so a merged level looked darker than the one nearer it (a line across cities).
     float merge_alpha = 0.0f;
+    float cell_m = 0;  // merge cell size the lights were made with (0 = single lamps): see merged_cd
 };
-inline float merged_cd(const LodLight& l, float alpha) { return l.n > 1 && alpha > 0 ? l.cd * std::pow((float)l.n, alpha) : l.cd; }
+// Intensity a merged light (n lamps, summed intensity l.cd) is drawn with, in cells of cell_m metres:
+//  - a few lamps merged close up must not look like one big lamp hanging in the air: at most K times their
+//    average, K = 1.3 up to 88 m cells (out to ~25 km), then growing a little faster than the cell area, so the
+//    light per area climbs smoothly with distance (1.1.2 had full sums from 200 m cells: a step at 25 km);
+//  - far merged lights get the boost n^alpha (X-Plane draws one bright light smaller than the many it
+//    replaces), phased in from 88 m to 500 m cells and halved again towards the 1.5 km cells at the horizon,
+//    so the horizon is a softer glow instead of big white dots.
+float merged_cd(const LodLight& l, float alpha, float cell_m);
 struct FxCounts { size_t lights = 0, night_off = 0, dimmed = 0, flicker = 0; };
 bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& levels, const LightFx& fx, FxCounts* counts = nullptr);
 
@@ -95,7 +103,8 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
 // their intensity-weighted centroid, with the summed intensity and weighted colour (light is conserved).
 // cell_m <= 0 keeps every lamp.
 struct LodSpec { float near_m, far_m, cell_m; };
-struct SrcLamp { float x, y, z; uint8_t color, level; float cd; uint8_t far_only = 0, cls = 0; };
+// rgb: a colour of its own (linear, max channel 1) instead of the palette's, when rgb[0] >= 0.
+struct SrcLamp { float x, y, z; uint8_t color, level; float cd; uint8_t far_only = 0, cls = 0; float rgb[3] = {-1, 0, 0}; };
 std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const std::vector<LodSpec>& specs);
 // The same merge applied to already-merged lights (merging is associative: per-channel intensities add,
 // positions are intensity-weighted). cell_m <= 0 returns the input.

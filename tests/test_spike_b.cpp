@@ -299,14 +299,30 @@ int main(int argc, char** argv) {
         CHECK(sq.size() == 3 && sq[0].n == 16 && k4[0].n == 40);
         auto twice = lg::spike::merge_lights(sq, 200);
         CHECK(twice.size() == 2 && twice[0].n + twice[1].n == 40);
-        CHECK(lg::spike::merged_cd(row[0], 0.25f) == 1000.0f);  // a single lamp: as it is
-        CHECK(std::fabs(lg::spike::merged_cd(k4[0], 0.25f) - k4[0].cd * std::pow((float)k4[0].n, 0.25f)) < 1 && k4[0].cd == 1000.0f * k4[0].n);
-        // near cells: three lamps a few metres apart become one lamp at most 1.6x the brightest, not 3x
+        CHECK(lg::spike::merged_cd(row[0], 0.25f, 160) == 1000.0f);  // a single lamp: as it is
+        CHECK(k4[0].cd == 1000.0f * k4[0].n);                        // merging conserves light
+        // far cells (500 m+): the full sum, boosted by n^alpha; no boost without alpha
+        CHECK(std::fabs(lg::spike::merged_cd(k4[0], 0.25f, 600) - k4[0].cd * std::pow((float)k4[0].n, 0.25f)) < 1);
+        CHECK(lg::spike::merged_cd(k4[0], 0.0f, 600) == k4[0].cd);
+        // near cells: three lamps a few metres apart are drawn as one lamp of 1.3x their average, not 3x
         std::vector<LodLight> tri = {{1, 0, 1, 1, 1, 1, 1000}, {6, 0, 2, 1, 1, 1, 1000}, {3, 0, 6, 1, 1, 1, 800}};
         auto t1 = lg::spike::merge_lights(tri, 14);
-        CHECK(t1.size() == 1 && std::fabs(t1[0].cd - 1300.0f) < 1 && t1[0].n == 1 && lg::spike::merged_cd(t1[0], 0.25f) == t1[0].cd);
-        CHECK(lg::spike::merge_lights(tri, 200)[0].cd == 2800.0f);  // far cells: light is conserved
-        CHECK(lg::spike::merged_cd(k4[0], 0.0f) == k4[0].cd);
+        CHECK(t1.size() == 1 && std::fabs(t1[0].cd - 2800.0f) < 1 && t1[0].n == 3);
+        CHECK(std::fabs(lg::spike::merged_cd(t1[0], 0.25f, 14) - 2800.0f * 1.3f / 3) < 1);
+        // no step with distance: the same lamps never get dimmer in a coarser cell, and over a city (lamps per
+        // cell growing with its area) the light per area climbs at most 2.5x from one band to the next
+        for (float rho : {5e-4f, 2e-4f}) {
+            float prev = 0, prev_fixed = 0;
+            for (float c : {88.0f, 200.0f, 320.0f, 700.0f, 1500.0f}) {
+                const float n = std::max(1.0f, rho * c * c);
+                LodLight m{0, 0, 0, 1, 1, 1, 1000 * n, 0, 0, (uint16_t)n}, f{0, 0, 0, 1, 1, 1, 20000, 0, 0, 20};
+                const float area = lg::spike::merged_cd(m, 0.25f, c) / (c * c), fixed = lg::spike::merged_cd(f, 0.25f, c);
+                CHECK(prev == 0 || (area <= prev * 2.5f && area >= prev * 0.6f));
+                CHECK(fixed >= prev_fixed * 0.999f || c > 700);
+                prev = area;
+                prev_fixed = fixed;
+            }
+        }
     }
     // --- 1.1.2 late-night state in the file: no hidden copies, no night animation
     {
