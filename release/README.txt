@@ -35,11 +35,19 @@ city from the air, not a small lit patch in the dark.
   motorway junctions.
 - Built-up areas (suburbs, villages) get lamps even on roads X-Plane leaves
   unlit, plus far house and window light. The countryside stays dark.
-- In Europe, motorways and roads between towns stay dark (as they really
-  are), so you see lit towns and black countryside. Changeable in Settings.
+- In Europe, the USA and Canada, motorways and roads between towns stay dark
+  (as they really are; junctions keep their masts), so you see lit towns and
+  black countryside. Changeable in Settings.
+- Historic old towns (Paris, Rome, Prague, Boston...) have warm heritage
+  lanterns; Japan's streets have its dim, close security lights; lit main
+  road junctions get corner lamps.
+- Up close (750 m) LumenGrid's lamps take over from X-Plane's own with the
+  same size and colour, then blend into the regional look by ~7 km.
 - Lamps switch on gradually at dusk.
-- Late at night (00:30-05:00 local), where it is the real practice, some small
-  streets go dark (France, UK, Germany...) and some LEDs dim (UK, Scandinavia...).
+- Late at night (00:30-05:00 local), where it is the real practice, whole
+  districts switch off or go every-other-lamp (France, UK, Germany; big cities
+  stay lit), some LEDs dim (UK, Scandinavia...), and Belgian (Wallonia) and
+  Dutch motorway lights go off.
 - Late at night most traffic and about half of the house light go dark.
 - A few failing lamps flicker on and off, and a few are burned out.
 - No lights on open water or on airport ground (runways, aprons): LumenGrid
@@ -93,12 +101,6 @@ Plugins > LumenGrid:
                            folder (versions, settings, LumenGrid's lines from
                            Log.txt) and opens the folder. Read it, then send
                            it with your report. Nothing is sent by itself.
-- Run benchmark            measures what LumenGrid costs on your PC (75 s,
-                           hands off); the result is written to Log.txt
-- Run benchmark suite      for testers: MOVES YOUR AIRCRAFT to 6 fixed
-                           scenes (LA, New York, Frankfurt, FL350) and
-                           measures each (~45 min, hands off; click again
-                           to stop). Results: LumenGrid\suite_results.csv
 - Check for updates        asks GitHub for a newer version; when there is
                            one, this item opens the download page
 - About LumenGrid          what the plugin does, and credits
@@ -134,7 +136,8 @@ Changes apply on their own about a second after you stop moving a slider.
 - Highway traffic, House lights, Car parks and junction masts: 0-200 %
 - Dimmer at high altitude  0-70 %: lights get a bit softer as you climb
                            (in steps at 2,000 / 4,500 / 7,000 m). Off = 0
-- Motorways / Roads between towns: Auto (dark in Europe), Lit or Dark
+- Motorways / Roads between towns: Auto (dark in Europe, USA, Canada), Lit
+                           or Dark
 - Fade near the ground     thins LumenGrid's lights below 1,500 ft so
                            runway lights stand out on final
 - Late night               00:30-05:00 local: some streets go dark or dim
@@ -209,6 +212,11 @@ Commands you can bind to a key or joystick button (Settings > Keyboard):
 - lumengrid/next_preset       load the next preset (name shows on screen,
 - lumengrid/previous_preset   also in VR)
 - lumengrid/bug_report        make the bug report file
+- lumengrid/benchmark         for testers: measures what LumenGrid costs on
+                              your PC (75 s, hands off; result in Log.txt)
+- lumengrid/benchmark_suite   for testers: MOVES YOUR AIRCRAFT to fixed scenes
+                              and measures each (~50 min, hands off; run it
+                              again to stop). Results: suite_results.csv
 
 
 PERFORMANCE

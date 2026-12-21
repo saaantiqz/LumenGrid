@@ -3,3 +3,9 @@ build/
 
 release/*.zip
 old_install/
+
+# test outputs written to the working folder
+/t_*.obj
+/lamp_alb.png
+/lamp_lit.png
+/carpet_lit.png

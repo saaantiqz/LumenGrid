@@ -11,7 +11,21 @@
 
 Thanks to everyone who sent logs, screenshots and reports.
 
+**More realistic lights everywhere** (sources for every value: `docs/05-real-world-sources.md` on GitHub)
+- **Real lamp mixes per country**: how much is still orange sodium and how much is LED now comes from published counts (USA, UK, Italy, Spain, Brazil, Japan, Australia, Gulf and more). New areas of their own: Montreal (all warm 3000 K LED), Buenos Aires, Singapore, Moscow, South Korea, Japan. A new warm 2700 K LED colour (France's warm conversions, LA County).
+- **Old towns have heritage lanterns**: in about 40 historic centres (Paris, Rome, Prague, Amsterdam, Boston's Beacon Hill, New Orleans' French Quarter...) a third of the side-street lamps are low, warm and softer.
+- **Japan's streets** get its typical security lights: closer together, dimmer, cool white.
+- **Corner lamps at junctions** where lit main roads meet.
+- **USA and Canada: roads between towns are dark by default**, like in Europe (US highways are lit by need: interchanges yes, open country no). Junction masts stay. Turn it back on in Settings → "Motorways/country roads between towns".
+- **Late night by town, not by lamp**: in France, the UK and Germany whole districts switch off or go every-other-lamp after 00:30, like councils really do it. Big cities stay lit. Belgian (Wallonia) and Dutch motorway lights go off at night.
+- **Car parks along main roads**: half as many in Europe and Japan as in the Americas (US cities give off about 3x the light per person).
+- **Smooth brightness with distance**: no more brighter ring at 25 km. The horizon is a softer glow instead of big white dots.
+- **Invisible hand-off at 750 m**: up close our lamps copy the size and colour of X-Plane's own lamp at the same spot (read from X-Plane's lights.txt, never changed), then blend into the regional look by ~7 km.
+- **No big dots in the air**: three or four lamps close together no longer turn into one big blob.
+- Junction high masts are 40 m tall (real ones are 38-53 m).
+
 **New**
+- **(i) info icons** next to every slider, checkbox and option: hover or click for a plain explanation.
 - **Lamp colour** slider: from old orange sodium to white LED. The middle keeps the real mix for each region.
 - **VR preset**: softer, smaller dots, 120 km, less traffic and houses. Also two new presets: all orange sodium, all white LED.
 - **Loading progress** in the settings window: how many areas are ready, how many lights are shown, and how far lights are drawn right now.
@@ -34,6 +48,8 @@ Thanks to everyone who sent logs, screenshots and reports.
 - **No street lights on airport ground**: runways, aprons and the airport area from apt.dat (your custom airports first) stay free of LumenGrid lights.
 - **Softer defaults**: brightness 80 %, traffic 70 %, house lights 70 %. Your saved settings are kept; pick the "Default" preset to get the new ones.
 - Settings file: written safely (no half-written file after a crash), broken values ignored.
+- **Short freezes (up to 1.7 s) while flying** when new areas came in: LumenGrid now times every call it makes to X-Plane's object system, stops for the frame when X-Plane is busy, and a reloaded area takes over in small steps instead of all at once.
+- The benchmark is no longer in the menu (it moved your aircraft). Testers can still run it with the commands `lumengrid/benchmark` and `lumengrid/benchmark_suite`. It no longer empties your lamp cache.
 
 **Faster**
 - **Fewer lights for X-Plane to draw** at Medium and Low quality (above), most in dense cities seen from low: New York about half the lights.
@@ -42,6 +58,7 @@ Thanks to everyone who sent logs, screenshots and reports.
 - **Nothing drawn in daylight**: the lights are taken down after dawn and put back before dusk (before, hidden lights still cost ~2.7 ms per frame by day).
 - **Less work per frame**: far areas are checked less often, and nothing scans every light any more.
 - **No blink** when a setting changes: the new lights appear before the old ones go.
+- **Half the RAM for lamp data**: each light is stored in 16 bytes instead of 32.
 
 **Measured** (i5-10400F, RX 9060 XT, 1080p; time LumenGrid adds to each frame, 1.1.2 before → after these changes, Medium quality):
 
@@ -55,6 +72,6 @@ Thanks to everyone who sent logs, screenshots and reports.
 
 High (default) keeps the 1.1.1 picture; its gain is the daytime one and the lighter per-frame work.
 
-**Install:** replace the old `LumenGrid` folder in `X-Plane 12/Resources/plugins/` with the new one.
+**Install:** replace the old `LumenGrid` folder in `X-Plane 12/Resources/plugins/` with the new one. Keep your `LumenGrid_prefs.txt` and presets if you like. The lamp cache rebuilds itself once (the placement changed), so the first flight over each area loads at the old speed.
 
 Built and optimized by Claude (Anthropic), tested by saantiqz.
