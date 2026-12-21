@@ -127,10 +127,12 @@ std::string off_near_text(const std::vector<OffNear>& v);  // normalised: "EGLL 
 struct QualitySpec { float px, hscale; int kmax; };
 inline QualitySpec quality_spec(int q) {
     switch (std::clamp(q, 0, 3)) {
+        // Merging along the view follows the camera, so lights shift a little when it turns or zooms: only for
+        // slower PCs. High (default) and Ultra never do it (1.1.2 testing: blinking and moving lights).
         case 0: return {2.5f, 1.4f, 16};  // Low
         case 1: return {1.0f, 1.0f, 8};   // Medium: lights that overlap within a pixel
-        case 2: return {0.6f, 1.0f, 4};   // High (default): only well inside a pixel (1 px looked grainier far out)
-        default: return {0.0f, 1.0f, 1};  // Ultra
+        case 2: return {0.0f, 1.0f, 1};   // High (default): as 1.1.1
+        default: return {0.0f, 0.8f, 1};  // Ultra: smaller merge cells, more lights
     }
 }
 const char* quality_name(int q);

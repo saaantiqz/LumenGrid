@@ -121,11 +121,11 @@ Changes apply on their own about a second after you stop moving a slider.
                            off). When your FPS stays below it, LumenGrid
                            draws less far (down to 40 km) and grows back
                            when FPS recovers. Good for VR
-- Quality                  how many far lights that overlap on screen are
-                           merged into one. High (default): the same
-                           picture with fewer lights. Medium / Low: more
-                           merged, for slower PCs (far cities look a bit
-                           grainier). Ultra: no extra merging
+- Quality                  High (default): as 1.1.1. Medium / Low: far
+                           lights that overlap on screen are merged into
+                           one, for slower PCs (far cities look a bit
+                           grainier and shift a little when you turn or
+                           zoom). Ultra: more lights, for strong PCs
 - Highway traffic, House lights, Car parks and junction masts: 0-200 %
 - Dimmer at high altitude  0-70 %: lights get a bit softer as you climb
                            (in steps at 2,000 / 4,500 / 7,000 m). Off = 0

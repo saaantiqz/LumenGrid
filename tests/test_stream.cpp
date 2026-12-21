@@ -154,7 +154,8 @@ int main() {
     }
     // --- 1.1.2 quality: merge strips along the view
     {
-        CHECK(quality_spec(3).px == 0 && quality_spec(2).px > 0 && quality_spec(0).px > quality_spec(1).px && quality_spec(1).px > quality_spec(2).px);
+        CHECK(quality_spec(3).px == 0 && quality_spec(2).px == 0 && quality_spec(0).px > quality_spec(1).px && quality_spec(1).px > 0);
+        CHECK(quality_spec(2).hscale == 1 && quality_spec(3).hscale < 1 && quality_spec(0).hscale > 1);
         CHECK(quality_spec(9).px == quality_spec(3).px && quality_spec(-1).px == quality_spec(0).px);
         const double db = 1.5 * 60 * 0.017453292519943295 / 1920;  // 1.5 px at 60 deg over 1920 px (Medium-ish)
         CHECK(radial_ratio(db, 80000, 2000, 320) > 6 && radial_ratio(db, 80000, 2000, 320) < 7);  // LA far field: ~6.5 cells (curvature: +500 m)

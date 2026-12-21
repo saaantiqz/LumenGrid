@@ -950,6 +950,18 @@ int show_band(const Cell& c) {
     return -1;
 }
 
+// What a cell may show. Something already shown keeps any loaded band until the right one is in (no holes);
+// a cell that shows nothing yet waits for a band of about the right detail, so an area never appears first as
+// a coarse grid of big dots (1.1.2 testing) but fades in at its own detail.
+int first_band(const Cell& c) {
+    if (c.cur >= 0) return show_band(c);
+    if (c.want < 0) return -1;
+    if (c.obj[c.want]) return c.want;
+    if (c.want + 1 < kNumBands && c.obj[c.want + 1]) return c.want + 1;
+    if (c.want > 0 && c.obj[c.want - 1]) return c.want - 1;
+    return -1;
+}
+
 // The view moved on (direction or steepness): the band in use is written again with new strips; the old file
 // stays on screen until the new one is loaded, then they swap in one frame (loaded_cb).
 void radial_check(int ci) {
@@ -969,9 +981,9 @@ void radial_check(int ci) {
 void visit(int ci, double cx, double cy, double cz) {
     Cell& c = g_cells[ci];
     cell_near(c, cx, cy, cz);
-    if (c.near_m > g_vis_radius) {  // beyond the visible radius: prepare the farthest band, but draw nothing yet
+    if (c.near_m > g_vis_radius) {  // beyond the visible radius: prepare the band it will enter with, draw nothing yet
         c.want = -1;
-        ensure(ci, kNumBands - 1);
+        ensure(ci, want_band(c));
         return;
     }
     c.want = want_band(c);
@@ -1019,20 +1031,24 @@ bool wants_sub(const Node& n, const Cell& c) {
 // force: the parent just handed over to this node this frame, so it must show what it can now.
 void walk(Node& n, double cx, double cy, double cz, bool force = false) {
     Cell& c = g_cells[n.cell];
-    if (n.kids.empty()) { c.tgt = gate_band(c, show_band(c), force); return; }
+    if (n.kids.empty()) { c.tgt = gate_band(c, first_band(c), force); return; }
     const double split = kSplitK * c.size_m;
     const bool want_sub = wants_sub(n, c);
     if (c.near_m < split * 1.3 || n.sub || want_sub)
         for (Node& k : n.kids) visit(k.cell, cx, cy, cz);  // prefetch the next level
     bool switched = false;
-    if (want_sub != n.sub) {
+    if (want_sub && !n.sub && c.cur < 0 && !n.kids_live) {
+        // Too coarse for its distance and showing nothing: hand straight over to the pieces (nothing to hand over,
+        // so no forced switches); its own pre-merged lights would only show as a grid of big dots.
+        n.sub = true;
+    } else if (want_sub != n.sub) {
         bool ready = true;
         if (want_sub) {
             for (Node& k : n.kids) {
                 const Cell& kc = g_cells[k.cell];
-                if (show_band(kc) < 0 && kc.near_m <= g_vis_radius) { ready = false; break; }  // past the edge: shows nothing anyway
+                if (first_band(kc) < 0 && kc.near_m <= g_vis_radius) { ready = false; break; }  // past the edge: shows nothing anyway
             }
-        } else ready = show_band(c) >= 0;
+        } else ready = first_band(c) >= 0;
         if (ready && !g_sync_load && g_switch_budget <= 0) ++g_switch_denied;
         if (ready && (g_sync_load || g_switch_budget > 0)) {
             n.sub = want_sub;
@@ -1045,7 +1061,7 @@ void walk(Node& n, double cx, double cy, double cz, bool force = false) {
         c.tgt = -1;
         for (Node& k : n.kids) walk(k, cx, cy, cz, force || switched);
     } else {
-        c.tgt = (switched || force) ? show_band(c) : gate_band(c, show_band(c), false);
+        c.tgt = (switched || force) ? first_band(c) : gate_band(c, first_band(c), false);
         for (Node& k : n.kids) deactivate(k);
     }
 }
@@ -1059,7 +1075,7 @@ bool cut_ready(const Node& n) {
         return true;
     }
     if (c.near_m > g_vis_radius) return true;
-    if (show_band(c) < 0) return false;
+    if (first_band(c) < 0) return false;
     return n.kids.empty() || !wants_sub(n, c);
 }
 
@@ -2425,7 +2441,7 @@ void scan_presets() {
     { Settings s = d; s.range_km = 50; s.opt.traffic = 0; s.opt.houses = 0; s.opt.extras = 0; s.quality = 0; g_presets.push_back({"Low-end PC", s}); }
     { Settings s = d; s.bright = 1.5f; s.opt.traffic = 1.5f; s.opt.houses = 1.5f; s.opt.extras = 1.5f; g_presets.push_back({"Bright busy city", s}); }
     // VR: headsets show lights larger and brighter, and need the frame rate most.
-    { Settings s = d; s.bright = 0.6f; s.range_km = 120; s.opt.traffic = 0.5f; s.opt.houses = 0.5f; s.opt.extras = 0.6f; s.alt_dim = 0.3f; s.quality = 1;
+    { Settings s = d; s.bright = 0.6f; s.range_km = 120; s.opt.traffic = 0.5f; s.opt.houses = 0.5f; s.opt.extras = 0.6f; s.alt_dim = 0.3f; s.quality = 2;
       g_presets.push_back({"VR (softer, lighter on the PC)", s}); }
     { Settings s = d; s.color = -1.0f; g_presets.push_back({"Classic orange sodium everywhere", s}); }
     { Settings s = d; s.color = 1.0f; g_presets.push_back({"Modern white LED everywhere", s}); }
