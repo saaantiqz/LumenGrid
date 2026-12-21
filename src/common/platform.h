@@ -32,6 +32,8 @@ void lower_thread_priority();  // for background workers
 // CPU time used by the main (sim) thread. init and main_cpu_us are called on that thread.
 void main_cpu_init();
 double main_cpu_us();  // < 0 while not ready
+// Memory of the whole X-Plane process, MB: resident (working set) and private (committed). 0 if unknown.
+void process_mem_mb(double& resident, double& priv);
 void main_cpu_shutdown();
 
 bool clipboard_set(const std::string& text);

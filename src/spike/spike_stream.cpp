@@ -15,6 +15,7 @@
 //   - tiles well past the horizon are unloaded and their files deleted.
 // Built and optimized by Claude. All code original.
 
+#include <XPLMCamera.h>
 #include <XPLMDataAccess.h>
 #include <XPLMDisplay.h>
 #include <XPLMGraphics.h>
@@ -84,6 +85,7 @@ namespace {
 // House/window light is dim and warm; motorway high masts (25 m, several floodlights each) are the brightest.
 // Extras are sparse (to keep the light count low), so each point stands for more cars/windows/floodlights.
 constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 24000.0f, 3500.0f, 45000.0f};
+constexpr const char* kVersion = "1.1.2";
 constexpr int kNumBands = 10;
 // near, far, merge cell (0 = every lamp). Bands 0-6 are mode G's; 7-9 extend it to the horizon.
 const spike::LodSpec kBands[kNumBands] = {{0, 2500, 0},        {2500, 4000, 20},      {4000, 6500, 32},     {6500, 10000, 50},
@@ -225,6 +227,9 @@ struct Job {
     bool ok = false;
     uint32_t count = 0, flick = 0;
 };
+// Loading profile (benchmark suite): worker time per job kind.
+std::atomic<int64_t> g_prof_us[5]{};
+std::atomic<int> g_prof_n[5]{};
 std::mutex g_mx;
 std::condition_variable g_cv;
 std::vector<Job> g_jobs;       // pending
@@ -510,6 +515,7 @@ void worker_main(int id) {
             g_jobs.erase(g_jobs.begin() + best);
             ++g_jobs_running;
         }
+        const double tj = qpc_us();
         switch (j.type) {
             case J_READ: job_read(j); break;
             case J_BUILD: job_build(j); break;
@@ -517,6 +523,8 @@ void worker_main(int id) {
             case J_DELETE_DIR: delete_dir(j.path); j.ok = true; break;
             case J_FREE: j.trash.reset(); break;
         }
+        g_prof_us[j.type] += (int64_t)(qpc_us() - tj);
+        ++g_prof_n[j.type];
         if (j.type == J_FREE) { std::lock_guard<std::mutex> lk(g_mx); --g_jobs_running; continue; }
         std::lock_guard<std::mutex> lk(g_mx);
         --g_jobs_running;
@@ -542,9 +550,14 @@ uint32_t g_ver_all = 1, g_ver_flick = 1;  // bumped on a change; see pace_fx()
 float fx_get(void* ref) { return g_fx[(intptr_t)ref]; }
 XPLMDataRef dr_night_own = nullptr, dr_flicker_own = nullptr, dr_local_time = nullptr, dr_run_time = nullptr;
 // Per-step plugin time for the status line (sum and max over the window, microseconds).
-enum { S_TILES, S_DONE, S_PROBE, S_WALK, S_LOAD, S_UNLOAD, kSteps };
+enum { S_TILES, S_DONE, S_PROBE, S_WALK, S_LOAD, S_UNLOAD, S_FX, S_REAP, S_COMFORT, S_UI, kSteps };
+const char* const kStepNames[kSteps] = {"tiles", "results", "probes", "walk", "loads", "unloads", "effects", "reap", "fpsguard", "window"};
+double g_step_acc[kSteps] = {};  // benchmark suite: sums over a measuring round (never reset by the status line)
+// Loading profile (benchmark suite): object loads on the main thread.
+double g_prof_objload_us = 0;  // request to callback, summed
+size_t g_prof_objloads = 0;
 double g_step_sum[kSteps] = {}, g_step_max[kSteps] = {};
-inline void step_time(int k, double us) { g_step_sum[k] += us; g_step_max[k] = std::max(g_step_max[k], us); }
+inline void step_time(int k, double us) { g_step_sum[k] += us; g_step_max[k] = std::max(g_step_max[k], us); g_step_acc[k] += us; }
 XPLMMenuID g_menu = nullptr;
 int g_mi_on = 0, g_mi_off = 0;
 bool g_on = true;
@@ -567,7 +580,7 @@ int g_pose_budget = 0;  // pose precomputes left this frame  // preload while X-
 size_t g_loads_done = 0, g_unloads = 0, g_writes_done = 0, g_swaps = 0, g_tiles_built = 0, g_unload_cursor = 0;
 double g_probe_ms = 0;
 
-struct LoadRef { int cell; uint32_t gen; int band; uint16_t wg; };
+struct LoadRef { int cell; uint32_t gen; int band; uint16_t wg; double t_req; };
 // Light-file generation: bumped when the brightness changes, so every band is written again under a new name
 // (X-Plane keeps loaded objects by path) and swapped in place while the old one stays on screen.
 uint16_t g_wgen = 0;
@@ -612,6 +625,8 @@ int alloc_cell() {
 void loaded_cb(XPLMObjectRef obj, void* ref) {
     LoadRef* r = (LoadRef*)ref;
     --g_loads_pending;
+    g_prof_objload_us += qpc_us() - r->t_req;
+    ++g_prof_objloads;
     bool mine = r->cell >= 0 && r->cell < (int)g_cells.size() && g_cells[r->cell].alive && g_cells[r->cell].gen == r->gen;
     if (!obj) ++g_loads_failed;
     else if (!mine) XPLMUnloadObject(obj);
@@ -766,9 +781,11 @@ void deactivate(Node& n) {
 constexpr int kSwitchesPerFrame = 48;
 constexpr double kWalkBudgetUs = 4000.0;
 int g_switch_budget = 0;
+int g_switch_denied = 0;  // switches put off this frame (budget): the picture is not settled yet
 int gate_band(Cell& c, int sb, bool force) {
     if (sb == c.cur || sb < 0 || force || g_sync_load || c.must_show) return sb;
     if (g_switch_budget > 0) { --g_switch_budget; return sb; }
+    ++g_switch_denied;
     return c.cur >= 0 && c.obj[c.cur] ? c.cur : -1;
 }
 // Whether a node wants its children shown instead of itself (with hysteresis on the side it is on).
@@ -797,6 +814,7 @@ void walk(Node& n, double cx, double cy, double cz, bool force = false) {
                 if (show_band(kc) < 0 && kc.near_m <= g_vis_radius) { ready = false; break; }  // past the edge: shows nothing anyway
             }
         } else ready = show_band(c) >= 0;
+        if (ready && !g_sync_load && g_switch_budget <= 0) ++g_switch_denied;
         if (ready && (g_sync_load || g_switch_budget > 0)) {
             n.sub = want_sub;
             switched = true;
@@ -869,6 +887,7 @@ void select_lamps() {
     g_load_reqs.clear();
     g_pose_budget = 150;
     g_switch_budget = g_sync_load ? (1 << 30) : kSwitchesPerFrame;
+    g_switch_denied = 0;
     int swaps_left = g_sync_load ? (1 << 30) : 1;  // tile replacements taking over: one per frame
     for (auto& [k, t] : g_tiles) {
         if (!g_sync_load && qpc_us() - t_sel0 > kWalkBudgetUs) g_switch_budget = 0;  // over time: all keep what they show
@@ -894,8 +913,8 @@ void select_lamps() {
         std::string p = g_rel_gen + c.path + suffix;
         for (auto& ch : p)
             if (ch == '\\') ch = '/';
-        if (g_sync_load) loaded_cb(XPLMLoadObject(p.c_str()), new LoadRef{r.cell, c.gen, r.band, c.wg[r.band]});
-        else XPLMLoadObjectAsync(p.c_str(), loaded_cb, new LoadRef{r.cell, c.gen, r.band, c.wg[r.band]});
+        if (g_sync_load) loaded_cb(XPLMLoadObject(p.c_str()), new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us()});
+        else XPLMLoadObjectAsync(p.c_str(), loaded_cb, new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us()});
     }
     double t_load = qpc_us();
     step_time(S_LOAD, t_load - t_walk);
@@ -1430,6 +1449,300 @@ void bench_frame(const Sample& s, double now) {
     dump_csv();
 }
 
+// ---- benchmark suite (menu): fixed scenes, hands off, for before/after comparisons -------------------------
+// Each scene: the aircraft is placed and paused, the camera is held at a fixed spot and angle, the time is set
+// (local), then LumenGrid waits until every light is loaded and measures 3 rounds of OFF then ON, 10 s each.
+// Results go to Log.txt ("SUITE" lines) and LumenGrid/suite_results.csv; one X-Plane screenshot ON and one OFF.
+struct Scene { const char* name; double lat, lon, alt, hdg, pitch, local_h, speed; };
+const Scene kScenes[] = {
+    {"LA_2000m_night", 33.960, -118.510, 2000, 90, -6, 23.0, 90},       // 15 km west of Inglewood, looking east
+    {"KLGA_approach_night", 40.700, -73.935, 600, 31, -4, 23.0, 80},    // RWY 04 final over Brooklyn, Manhattan left
+    {"EDDF_approach_night", 50.082, 8.766, 900, 249, -3, 23.0, 80},     // 25L/25R final, 15 km out
+    {"FL350_Germany_night", 51.300, 9.500, 10668, 200, -4, 23.0, 230},  // over Kassel, looking towards Frankfurt
+    {"EDDF_approach_day", 50.082, 8.766, 900, 249, -3, 13.0, 80},       // the same view at 13:00 (lights hidden)
+};
+constexpr int kNumScenes = (int)(sizeof kScenes / sizeof kScenes[0]);
+enum { SU_PLACE, SU_ARRIVE, SU_LOAD, SU_ROUND, SU_SHOT };
+struct Suite {
+    bool running = false, cam = false;
+    int scene = 0, phase = SU_PLACE, round = 0, next_after_shot = 0;
+    double t0 = 0, t_place = 0, t_arrive = 0, t_meas = 0, t_check = 0, t_stable = 0;
+    size_t held_last = 0;
+    std::vector<Sample> acc;
+    double steps0[kSteps] = {}, steps_on[kSteps] = {};
+    int steps_rounds = 0;
+    std::vector<float> p50[2], p95[2], worst[2], gpu[2], plug[2];
+    size_t held = 0, view = 0, view_vis = 0;
+    int64_t prof0[5] = {};
+    int profn0[5] = {};
+    double obj_us0 = 0;
+    size_t obj_n0 = 0;
+    double load_s = 0, xp_s = 0;
+    bool loaded = true;
+    std::string load_txt;
+};
+Suite g_suite;
+std::vector<std::string> g_suite_csv;
+double g_scenery_msg_t = 0;  // when X-Plane last said it finished loading scenery (preload starts there)
+double g_await_idle_t = 0;   // > 0: log once when everything is loaded after this scenery load
+XPLMDataRef dr_paused = nullptr, dr_fov = nullptr, dr_win_w = nullptr, dr_win_h = nullptr, dr_vis = nullptr, dr_zulu_w = nullptr;
+XPLMCommandRef g_cmd_pause = nullptr, g_cmd_unpause = nullptr, g_cmd_shot = nullptr, g_cmd_chase = nullptr;
+
+// Nothing left to read, build, write, load, switch or fade.
+bool stream_idle() {
+    if (g_loads_pending > 0 || !g_load_reqs.empty() || !g_fading.empty() || !g_dying.empty() || g_switch_denied > 0) return false;
+    for (auto& [k, t] : g_tiles)
+        if (t.repl || (t.state != T_READY && t.state != T_EMPTY)) return false;
+    std::lock_guard<std::mutex> lk(g_mx);
+    for (auto& j : g_jobs)
+        if (j.type != J_FREE && j.type != J_DELETE_DIR) return false;
+    return true;
+}
+
+// Lights in instances inside the camera's view (a sphere test per piece), and of those, within the visibility.
+void count_view(size_t& in_view, size_t& in_vis) {
+    in_view = in_vis = 0;
+    XPLMCameraPosition_t cp;
+    XPLMReadCameraPosition(&cp);
+    const double hfov = (dr_fov ? XPLMGetDataf(dr_fov) : 60.0) * geo::kDeg / std::max(0.1f, cp.zoom);
+    const int W = dr_win_w ? XPLMGetDatai(dr_win_w) : 0, H = dr_win_h ? XPLMGetDatai(dr_win_h) : 0;
+    const double th = std::tan(hfov / 2), tv = th * (W > 0 ? (double)H / W : 0.5625);
+    const double hd = cp.heading * geo::kDeg, pt = cp.pitch * geo::kDeg;
+    const Vec3 f{std::sin(hd) * std::cos(pt), std::sin(pt), -std::cos(hd) * std::cos(pt)};
+    const Vec3 r{std::cos(hd), 0, std::sin(hd)};
+    const Vec3 u{-std::sin(hd) * std::sin(pt), std::cos(pt), std::cos(hd) * std::sin(pt)};
+    const double vis = dr_vis ? XPLMGetDataf(dr_vis) : 1e9;
+    for (auto& c : g_cells) {
+        if (!c.alive || !c.inst || c.cur < 0) continue;
+        if (!c.pos_ok) { XPLMWorldToLocal(c.lat, c.lon, c.h, &c.lx, &c.ly, &c.lz); c.pos_ok = true; }
+        const Vec3 d{c.lx - cp.x, c.ly - cp.y, c.lz - cp.z};
+        const double zc = d.dot(f), m = c.radius * 1.5;
+        if (zc < -c.radius || std::fabs(d.dot(r)) > zc * th + m || std::fabs(d.dot(u)) > zc * tv + m) continue;
+        in_view += c.lights[c.cur];
+        if (d.len() - c.radius < vis) in_vis += c.lights[c.cur];
+    }
+}
+
+int suite_cam(XPLMCameraPosition_t* p, int losing, void*) {
+    if (losing || !p) { g_suite.cam = false; return 0; }
+    const Scene& sc = kScenes[std::min(g_suite.scene, kNumScenes - 1)];
+    const double h = sc.hdg * geo::kDeg;  // camera 150 m ahead of the aircraft, so the aircraft is never in view
+    const double la = sc.lat + 150.0 * std::cos(h) / 110574.0, lo = sc.lon + 150.0 * std::sin(h) / (111320.0 * std::cos(sc.lat * geo::kDeg));
+    double x, y, z;
+    XPLMWorldToLocal(la, lo, sc.alt + 5.0, &x, &y, &z);
+    p->x = (float)x; p->y = (float)y; p->z = (float)z;
+    p->pitch = (float)sc.pitch; p->heading = (float)sc.hdg; p->roll = 0; p->zoom = 1;
+    return 1;
+}
+
+void suite_finish(const char* why) {
+    if (g_suite.cam) XPLMDontControlCamera();
+    g_suite.cam = false;
+    g_suite.running = false;
+    set_on(true);
+    std::string path = g_dir + "suite_results.csv";
+    if (FILE* f = std::fopen(path.c_str(), "a")) {
+        for (auto& r : g_suite_csv) { std::fputs(r.c_str(), f); std::fputc('\n', f); }
+        std::fclose(f);
+    }
+    g_suite_csv.clear();
+    log("stream: SUITE finished (%s); results added to %s. The sim stays paused.", why, path.c_str());
+}
+
+void suite_start() {
+    g_bench.running = false;
+    g_suite = Suite{};
+    g_suite.running = true;
+    if (g_cmd_chase) XPLMCommandOnce(g_cmd_chase);  // an outside view first (XPLMCamera.h)
+    XPLMControlCamera(xplm_ControlCameraForever, suite_cam, nullptr);
+    g_suite.cam = true;
+    char when[32];
+    std::time_t tt = std::time(nullptr);
+    std::strftime(when, sizeof when, "%Y-%m-%d %H:%M", std::localtime(&tt));
+    std::string set = settings_to_text(g_set, "suite", true);
+    for (auto& ch : set)
+        if (ch == '\n') ch = ';';
+    log("stream: SUITE started %s, LumenGrid %s, %d scenes, hands off. View %.0f deg, %dx%d. Settings: %s", when, kVersion, kNumScenes,
+        dr_fov ? XPLMGetDataf(dr_fov) : 0.0f, dr_win_w ? XPLMGetDatai(dr_win_w) : 0, dr_win_h ? XPLMGetDatai(dr_win_h) : 0, set.c_str());
+    char hdr[160];
+    std::snprintf(hdr, sizeof hdr, "# %s LumenGrid %s", when, kVersion);
+    g_suite_csv.push_back(hdr);
+    g_suite_csv.push_back("scene,cpu_off_p50,cpu_on_p50,delta_p50,delta_p95,worst_on,gpu_off,gpu_on,plugin_us_on,lights_held,lights_in_view,lights_in_view_vis,"
+                          "visibility_m,ram_private_mb,ram_resident_mb,lamp_data_mb,cells,lights_load_s,xplane_load_s,fully_loaded,load_profile,plugin_steps_us");
+}
+
+void suite_scene_done() {
+    Suite& u = g_suite;
+    const Scene& sc = kScenes[u.scene];
+    auto med = [](const std::vector<float>& v) { return v.empty() ? 0.0f : pctl(v, 0.5); };
+    double res = 0, prv = 0;
+    plat::process_mem_mb(res, prv);
+    size_t src_bytes = 0, cells = 0;
+    for (auto& c : g_cells)
+        if (c.alive) { ++cells; if (c.src) src_bytes += c.src->size() * sizeof(spike::LodLight); }
+    std::string steps;
+    for (int k = 0; k < kSteps; ++k) {
+        char t[48];
+        std::snprintf(t, sizeof t, "%s%s=%.0f", k ? " " : "", kStepNames[k], u.steps_on[k]);
+        steps += t;
+    }
+    char row[1200];
+    std::snprintf(row, sizeof row, "%s,%.2f,%.2f,%+.2f,%+.2f,%.2f,%.2f,%.2f,%.0f,%zu,%zu,%zu,%.0f,%.0f,%.0f,%.0f,%zu,%.1f,%.1f,%s,%s,%s", sc.name,
+                  med(u.p50[0]), med(u.p50[1]), med(u.p50[1]) - med(u.p50[0]), med(u.p95[1]) - med(u.p95[0]), med(u.worst[1]), med(u.gpu[0]), med(u.gpu[1]),
+                  med(u.plug[1]), u.held, u.view, u.view_vis, dr_vis ? XPLMGetDataf(dr_vis) : 0.0f, prv, res, src_bytes / 1048576.0, cells, u.load_s,
+                  u.xp_s, u.loaded ? "yes" : "no", u.load_txt.c_str(), steps.c_str());
+    g_suite_csv.push_back(row);
+    log("stream: SUITE,%s", row);
+    if (++u.scene >= kNumScenes) { suite_finish("all scenes done"); return; }
+    u.phase = SU_PLACE;
+    for (int m = 0; m < 2; ++m) { u.p50[m].clear(); u.p95[m].clear(); u.worst[m].clear(); u.gpu[m].clear(); u.plug[m].clear(); }
+    std::fill(std::begin(u.steps_on), std::end(u.steps_on), 0.0);
+    u.steps_rounds = 0;
+}
+
+void suite_shot(int next) {
+    if (g_cmd_shot) XPLMCommandOnce(g_cmd_shot);
+    log("stream: SUITE screenshot: %s, lamps %s", kScenes[g_suite.scene].name, g_on ? "ON" : "OFF");
+    g_suite.phase = SU_SHOT;
+    g_suite.next_after_shot = next;
+    g_suite.t0 = qpc_us();
+}
+
+void suite_next_round() {
+    Suite& u = g_suite;
+    if (++u.round >= 6) { suite_scene_done(); return; }
+    set_on(u.round % 2 == 1);
+    u.phase = SU_ROUND;
+    u.t0 = qpc_us();
+    u.t_meas = 0;
+    u.t_stable = 0;
+}
+
+void suite_end_round() {
+    Suite& u = g_suite;
+    const bool on = u.round % 2 == 1;
+    std::vector<float> cpu, pl;
+    double gpu = 0;
+    for (auto& x : u.acc) { cpu.push_back(x.main_cpu_ms); pl.push_back(x.plugin_us); gpu += x.gpu_ms; }
+    u.p50[on].push_back(pctl(cpu, 0.5));
+    u.p95[on].push_back(pctl(cpu, 0.95));
+    u.worst[on].push_back(cpu.empty() ? 0.0f : *std::max_element(cpu.begin(), cpu.end()));
+    u.gpu[on].push_back(u.acc.empty() ? 0.0f : (float)(gpu / u.acc.size()));
+    u.plug[on].push_back(pctl(pl, 0.5));
+    if (on) {
+        const double n = (double)std::max<size_t>(1, u.acc.size());
+        for (int k = 0; k < kSteps; ++k) u.steps_on[k] += (g_step_acc[k] - u.steps0[k]) / n;
+        ++u.steps_rounds;
+        if (u.round == 5) {
+            for (double& v : u.steps_on) v /= u.steps_rounds;
+            u.held = held_lights();
+            count_view(u.view, u.view_vis);
+        }
+    }
+    log("stream: SUITE round %d %s: %s", u.round / 2 + 1, kScenes[u.scene].name, summarize(on ? "ON" : "OFF", u.acc).c_str());
+    u.acc.clear();
+    if (u.round == 0 || u.round == 5) suite_shot(u.round);
+    else suite_next_round();
+}
+
+void suite_frame(const Sample& s, double now) {
+    if (!g_suite.running) return;
+    Suite& u = g_suite;
+    const Scene& sc = kScenes[u.scene];
+    if (u.phase != SU_PLACE && dr_paused && !XPLMGetDatai(dr_paused) && g_cmd_pause) XPLMCommandOnce(g_cmd_pause);
+    switch (u.phase) {
+        case SU_PLACE:
+            set_on(true);
+            u.round = 0;
+            u.t_place = now;
+            u.phase = SU_ARRIVE;
+            log("stream: SUITE scene %d/%d %s: placing the aircraft at %.3f %.3f, %.0f m", u.scene + 1, kNumScenes, sc.name, sc.lat, sc.lon, sc.alt);
+            if (g_cmd_unpause) XPLMCommandOnce(g_cmd_unpause);
+            XPLMPlaceUserAtLocation(sc.lat, sc.lon, (float)sc.alt, (float)sc.hdg, (float)sc.speed);
+            break;
+        case SU_ARRIVE: {
+            double la, lo, al;
+            XPLMLocalToWorld(XPLMGetDatad(dr_px), XPLMGetDatad(dr_py), XPLMGetDatad(dr_pz), &la, &lo, &al);
+            if (ground_dist(la, lo, sc.lat, sc.lon) < 3000.0 && std::fabs(al - sc.alt) < 600.0) {
+                // Local time at the scene (X-Plane's local time follows the longitude).
+                if (dr_zulu_w && dr_local_time) {
+                    double off = XPLMGetDataf(dr_local_time) - XPLMGetDataf(dr_zulu_w);
+                    XPLMSetDataf(dr_zulu_w, (float)std::fmod(sc.local_h * 3600.0 - off + 3 * 86400.0, 86400.0));
+                }
+                const double t_scn = g_scenery_msg_t > u.t_place ? g_scenery_msg_t : now;
+                u.xp_s = (t_scn - u.t_place) / 1e6;
+                u.t_arrive = t_scn;
+                for (int k = 0; k < 5; ++k) { u.prof0[k] = g_prof_us[k]; u.profn0[k] = g_prof_n[k]; }
+                u.obj_us0 = g_prof_objload_us;
+                u.obj_n0 = g_prof_objloads;
+                u.phase = SU_LOAD;
+                u.t_check = u.t_stable = now;
+                u.held_last = held_lights();
+            } else if (now - u.t_place > 900e6) {
+                log("stream: SUITE %s: the aircraft did not arrive; scene skipped", sc.name);
+                if (++u.scene >= kNumScenes) suite_finish("last scene skipped");
+                else u.phase = SU_PLACE;
+            }
+            break;
+        }
+        case SU_LOAD: {
+            if (g_scenery_msg_t > u.t_arrive) {  // X-Plane's scenery load came after the aircraft moved: count from there
+                u.xp_s = (g_scenery_msg_t - u.t_place) / 1e6;
+                u.t_arrive = u.t_stable = g_scenery_msg_t;
+            }
+            if (now - u.t_check < 500e3) break;
+            u.t_check = now;
+            const size_t h = held_lights();
+            bool fx_left = false;  // dusk/night values still being handed to instances (after the time jump)
+            for (auto& c : g_cells)
+                if (c.alive && c.inst && c.ver_all != g_ver_all) { fx_left = true; break; }
+            if (h != u.held_last || fx_left || !stream_idle()) { u.held_last = h; u.t_stable = now; }
+            const bool done = now - u.t_stable > 2e6 && now - u.t_arrive > 5e6;
+            const bool timeout = now - u.t_arrive > 900e6;
+            if (!done && !timeout) break;
+            u.loaded = done;
+            u.load_s = (u.t_stable - u.t_arrive) / 1e6;
+            char t[300];
+            std::snprintf(t, sizeof t, "read %.1fs/%d build %.1fs/%d write %.1fs/%d objects %zu avg %.0fms",
+                          (g_prof_us[J_READ] - u.prof0[J_READ]) / 1e6, g_prof_n[J_READ] - u.profn0[J_READ], (g_prof_us[J_BUILD] - u.prof0[J_BUILD]) / 1e6,
+                          g_prof_n[J_BUILD] - u.profn0[J_BUILD], (g_prof_us[J_WRITE] - u.prof0[J_WRITE]) / 1e6, g_prof_n[J_WRITE] - u.profn0[J_WRITE],
+                          g_prof_objloads - u.obj_n0, g_prof_objloads > u.obj_n0 ? (g_prof_objload_us - u.obj_us0) / 1000.0 / (g_prof_objloads - u.obj_n0) : 0.0);
+            u.load_txt = t;
+            log("stream: SUITE %s: %s in %.1f s after X-Plane's scenery load (%.1f s): %s", sc.name, done ? "all lights loaded" : "NOT fully loaded", u.load_s,
+                u.xp_s, t);
+            u.round = -1;
+            suite_next_round();
+            break;
+        }
+        case SU_ROUND: {
+            const bool on = u.round % 2 == 1;
+            if (u.t_meas == 0) {  // settle: OFF 3 s; ON until every light is back and steady (at most 15 s)
+                bool ready = now - u.t0 > 3e6;
+                if (on && ready && now - u.t_check > 500e3) {
+                    u.t_check = now;
+                    const size_t h = held_lights();
+                    if (h != u.held_last || g_switch_denied > 0 || !g_fading.empty()) { u.held_last = h; u.t_stable = now; }
+                    ready = (u.t_stable > 0 && now - u.t_stable > 1.5e6) || now - u.t0 > 15e6;
+                    if (u.t_stable == 0) u.t_stable = now;
+                } else if (on) ready = false;
+                if (!ready) break;
+                u.t_meas = now;
+                u.acc.clear();
+                std::copy(std::begin(g_step_acc), std::end(g_step_acc), u.steps0);
+                break;
+            }
+            if (s.frame_ms > 0) u.acc.push_back(s);
+            if (now - u.t_meas >= 10e6) suite_end_round();
+            break;
+        }
+        case SU_SHOT:
+            if (now - u.t0 < 2e6) break;
+            if (u.next_after_shot == 5) suite_scene_done();
+            else suite_next_round();
+            break;
+    }
+}
+
 // Sends the current effect values to instances (only those holding a flickering lamp when `flicker_only`).
 // A change of dusk/night (all instances) or flicker (instances holding a failing lamp) is only recorded here;
 // pace_fx() hands it to the instances a few at a time. Telling ~1,000 instances in one frame cost 7-14 ms
@@ -1536,7 +1849,7 @@ void update_comfort(float frame_ms, double now) {
         if (g_guard.update(0, 0, 0, 0)) { log("stream: FPS guard off: full distance again"); g_last_tile_update = 0; }
         return;
     }
-    if (g_sync_load || g_bench.running || dt <= 0 || dt > 3 || ms.size() < 5) return;  // loading, benchmark, or a stall
+    if (g_sync_load || g_bench.running || g_suite.running || dt <= 0 || dt > 3 || ms.size() < 5) return;  // loading, benchmark, or a stall
     std::nth_element(ms.begin(), ms.begin() + ms.size() / 2, ms.end());
     g_guard_fps = 1000.0 / std::max(0.1f, ms[ms.size() / 2]);
     if (g_guard.update(g_set.fps_target, g_guard_fps, dt, g_vis_radius / 1000.0)) {
@@ -1612,19 +1925,39 @@ float loop_cb(float, float, int, void*) {
         double b = qpc_us(); step_time(S_TILES, b - a);
         process_done();
         setup_tiles();
+        a = qpc_us(); step_time(S_DONE, a - b);
         update_dusk();
         update_night_and_flicker();
         pace_fx();
         tick_fades();
-        a = qpc_us(); step_time(S_DONE, a - b);
+        b = qpc_us(); step_time(S_FX, b - a);
+        a = b;
         probe_tiles();
         b = qpc_us(); step_time(S_PROBE, b - a);
         select_lamps();
+        a = qpc_us();
         reap_cells();
+        b = qpc_us(); step_time(S_REAP, b - a);
         update_comfort(s.frame_ms, t_start);
+        step_time(S_COMFORT, qpc_us() - b);
     }
+    double tu = qpc_us();
     settings_tick();
     update_tick();
+    step_time(S_UI, qpc_us() - tu);
+    suite_frame(s, t_start);
+    // Load time after a flight start or a move: once, when everything is in.
+    static double idle_check = 0;
+    if (g_await_idle_t > 0 && t_start - idle_check > 1e6) {
+        idle_check = t_start;
+        if (g_scenery_ready && stream_idle()) {
+            double res = 0, prv = 0;
+            plat::process_mem_mb(res, prv);
+            log("stream: all lights loaded %.1f s after X-Plane finished loading the scenery (%zu lights held, X-Plane process %.0f MB)",
+                (t_start - g_await_idle_t) / 1e6, held_lights(), prv);
+            g_await_idle_t = 0;
+        }
+    }
 
     s.plugin_us = (float)(qpc_us() - t_start);
     if (g_bench.running) bench_frame(s, t_start);
@@ -1652,10 +1985,13 @@ float loop_cb(float, float, int, void*) {
             summarize(g_on ? "ON" : "OFF", g_win).c_str(), g_radius / 1000, g_cam_alt, ready, empty, busy, src_bytes / 1048576.0, held, bydepth.c_str(), queued,
             g_writes_done, g_loads_done, g_unloads, g_swaps);
         double n = (double)g_win.size();
-        log("stream: plugin time per frame avg/max us: tiles %.0f/%.0f, results %.0f/%.0f, probes %.0f/%.0f, walk %.0f/%.0f, loads %.0f/%.0f, unloads %.0f/%.0f | "
-            "origin resets %zu, cells %zu",
-            g_step_sum[0] / n, g_step_max[0], g_step_sum[1] / n, g_step_max[1], g_step_sum[2] / n, g_step_max[2], g_step_sum[3] / n, g_step_max[3],
-            g_step_sum[4] / n, g_step_max[4], g_step_sum[5] / n, g_step_max[5], g_origin_resets, g_cells.size() - g_free_cells.size());
+        std::string steps;
+        for (int k = 0; k < kSteps; ++k) {
+            char t[64];
+            std::snprintf(t, sizeof t, "%s%s %.0f/%.0f", k ? ", " : "", kStepNames[k], g_step_sum[k] / n, g_step_max[k]);
+            steps += t;
+        }
+        log("stream: plugin time per frame avg/max us: %s | origin resets %zu, cells %zu", steps.c_str(), g_origin_resets, g_cells.size() - g_free_cells.size());
         for (int k = 0; k < kSteps; ++k) g_step_sum[k] = g_step_max[k] = 0;
         g_origin_resets = 0;
         g_win.clear();
@@ -1670,7 +2006,7 @@ float loop_cb(float, float, int, void*) {
 bool g_update_check = true;  // look on GitHub for a newer version at start (Settings window; not part of presets)
 std::string g_skip_ver;      // "Skip this version" in the update notice
 
-enum { M_ON = 1, M_OFF, M_BENCH, M_ABOUT, M_SETTINGS, M_UPDATE, M_RELOAD, M_REPORT };
+enum { M_ON = 1, M_OFF, M_BENCH, M_ABOUT, M_SETTINGS, M_UPDATE, M_RELOAD, M_REPORT, M_SUITE };
 XPLMCommandRef g_cmd_toggle = nullptr, g_cmd_fade = nullptr, g_cmd_settings = nullptr, g_cmd_reload = nullptr;
 XPLMCommandRef g_cmd_bright_up = nullptr, g_cmd_bright_down = nullptr, g_cmd_next_preset = nullptr, g_cmd_prev_preset = nullptr, g_cmd_report = nullptr;
 
@@ -2191,7 +2527,6 @@ void show_settings() {
     if (!XPIsWidgetVisible(g_swin)) settings_fallback();
 }
 
-constexpr const char* kVersion = "1.1.2";
 
 // ---- About window: plain text in an X-Plane floating window ---------------------------------------
 XPLMWindowID g_about = nullptr;
@@ -2587,14 +2922,18 @@ void update_tick() {
 
 void menu_cb(void*, void* item) {
     switch ((intptr_t)item) {
-        case M_ON: g_bench.running = false; set_on(true); break;
-        case M_OFF: g_bench.running = false; set_on(false); break;
+        case M_ON: g_bench.running = false; if (g_suite.running) suite_finish("lamps switched by hand"); set_on(true); break;
+        case M_OFF: g_bench.running = false; if (g_suite.running) suite_finish("lamps switched by hand"); set_on(false); break;
         case M_BENCH:
             g_bench = Bench{};
             g_bench.running = true;
             g_bench.t0 = qpc_us();
             set_on(kBenchOn[0]);
             log("stream: benchmark started: 3 rounds of OFF, ON - 12 s each. Hands off for 75 seconds.");
+            break;
+        case M_SUITE:
+            if (g_suite.running) suite_finish("stopped from the menu");
+            else suite_start();
             break;
         case M_ABOUT: show_about(); break;
         case M_SETTINGS: log("stream: menu: Settings and presets clicked"); show_settings(); break;
@@ -2652,6 +2991,16 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
 
     dr_zulu = XPLMFindDataRef("sim/time/zulu_time_sec");
     dr_gpu = XPLMFindDataRef("sim/time/gpu_time_per_frame_sec_approx");
+    dr_paused = XPLMFindDataRef("sim/time/paused");
+    dr_fov = XPLMFindDataRef("sim/graphics/view/field_of_view_deg");
+    dr_win_w = XPLMFindDataRef("sim/graphics/view/window_width");
+    dr_win_h = XPLMFindDataRef("sim/graphics/view/window_height");
+    dr_vis = XPLMFindDataRef("sim/graphics/view/visibility_effective_m");
+    dr_zulu_w = XPLMFindDataRef("sim/time/zulu_time_sec");
+    g_cmd_pause = XPLMFindCommand("sim/operation/pause_on");
+    g_cmd_unpause = XPLMFindCommand("sim/operation/pause_off");
+    g_cmd_shot = XPLMFindCommand("sim/operation/screenshot");
+    g_cmd_chase = XPLMFindCommand("sim/view/chase");
     dr_vx = XPLMFindDataRef("sim/graphics/view/view_x");
     dr_px = XPLMFindDataRef("sim/flightmodel/position/local_x");
     dr_py = XPLMFindDataRef("sim/flightmodel/position/local_y");
@@ -2724,6 +3073,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     }
     XPLMAppendMenuSeparator(g_menu);
     XPLMAppendMenuItem(g_menu, "Run benchmark (75 s, hands off)", (void*)M_BENCH, 0);
+    XPLMAppendMenuItem(g_menu, "Run benchmark suite (5 scenes, ~25 min, hands off; again to stop)", (void*)M_SUITE, 0);
     g_mi_update = XPLMAppendMenuItem(g_menu, "Check for updates", (void*)M_UPDATE, 0);
     XPLMAppendMenuSeparator(g_menu);
     {
@@ -2746,6 +3096,8 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
 }
 
 PLUGIN_API void XPluginStop() {
+    if (g_suite.cam) XPLMDontControlCamera();
+    g_suite = Suite{};
     if (g_about) { XPLMDestroyWindow(g_about); g_about = nullptr; }
     if (g_sfb) { XPLMDestroyWindow(g_sfb); g_sfb = nullptr; }
     if (g_toast) { XPLMDestroyWindow(g_toast); g_toast = nullptr; }
@@ -2842,6 +3194,8 @@ void preload() {
 
 PLUGIN_API void XPluginReceiveMessage(XPLMPluginID, int msg, void*) {
     if (msg != XPLM_MSG_SCENERY_LOADED) return;
+    g_scenery_msg_t = qpc_us();
+    g_await_idle_t = g_scenery_msg_t;
     // Preload where the aircraft is. If X-Plane has not placed it yet (still at 0,0), do it on the first frame.
     double la, lo, al;
     XPLMLocalToWorld(XPLMGetDatad(dr_px), XPLMGetDatad(dr_py), XPLMGetDatad(dr_pz), &la, &lo, &al);

@@ -9,6 +9,7 @@
 #ifdef _WIN32
 // ================================================================================================== Windows
 #include <windows.h>
+#include <psapi.h>
 #include <intrin.h>
 #include <shellapi.h>
 #include <winhttp.h>
@@ -72,6 +73,15 @@ double main_cpu_us() {
 void main_cpu_shutdown() {
     if (g_main) CloseHandle(g_main);
     g_main = nullptr;
+}
+void process_mem_mb(double& resident, double& priv) {
+    PROCESS_MEMORY_COUNTERS_EX pm{};
+    pm.cb = sizeof pm;
+    resident = priv = 0;
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm)) {
+        resident = pm.WorkingSetSize / 1048576.0;
+        priv = pm.PrivateUsage / 1048576.0;
+    }
 }
 
 bool clipboard_set(const std::string& text) {
@@ -141,6 +151,7 @@ std::string https_get(const char* host, const char* path, const char* user_agent
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <mach/mach.h>
 #include <pthread.h>
 #include <sys/qos.h>
 #else
@@ -198,6 +209,24 @@ double main_cpu_us() {
     return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3;
 }
 void main_cpu_shutdown() {}
+void process_mem_mb(double& resident, double& priv) {
+    resident = priv = 0;
+#ifdef __APPLE__
+    mach_task_basic_info info;
+    mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &n) == KERN_SUCCESS) resident = priv = info.resident_size / 1048576.0;
+#else
+    if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+        long size = 0, res = 0;
+        if (std::fscanf(f, "%ld %ld", &size, &res) == 2) {
+            const double pg = (double)sysconf(_SC_PAGESIZE) / 1048576.0;
+            resident = res * pg;
+            priv = size * pg;
+        }
+        std::fclose(f);
+    }
+#endif
+}
 
 namespace {
 // Runs a fixed command line (no user text in it) and returns what it printed; false if it failed.
