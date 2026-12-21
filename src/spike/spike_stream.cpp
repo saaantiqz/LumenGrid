@@ -2203,6 +2203,7 @@ void update_comfort(float frame_ms, double now) {
 void preload();
 namespace {
 void settings_tick();
+void info_tips_tick();
 void update_tick();
 float loop_cb(float, float, int, void*) {
     double t_start = qpc_us();
@@ -2282,6 +2283,7 @@ float loop_cb(float, float, int, void*) {
     }
     double tu = qpc_us();
     settings_tick();
+    info_tips_tick();
     update_tick();
     step_time(S_UI, qpc_us() - tu);
     // Load time after a flight start or a move: once, when everything is in.
@@ -2768,11 +2770,120 @@ void place_widget_window(XPWidgetID w, const char* what) {
     }
 }
 
+
+// ---- (i) info icons next to the sliders: hover or click shows a short explanation, moving away hides it ----
+// Minimal OpenGL 1.1 for the round icon, declared here so no GL headers are needed on any platform.
+#if defined(_WIN32)
+#define LG_GLAPI __stdcall
+#else
+#define LG_GLAPI
+#endif
+extern "C" {
+void LG_GLAPI glBegin(unsigned int mode);
+void LG_GLAPI glEnd();
+void LG_GLAPI glVertex2f(float x, float y);
+void LG_GLAPI glColor4f(float r, float g, float b, float a);
+}
+struct InfoTip { XPWidgetID icon = nullptr; const char* text = ""; };
+std::vector<InfoTip> g_tips;
+int g_tip_shown = -1;
+XPWidgetID g_tip_box = nullptr;
+std::vector<std::string> g_tip_lines;
+
+std::vector<std::string> wrap_text(const char* text, float width) {
+    std::vector<std::string> lines;
+    std::string line, word;
+    auto w_of = [](const std::string& t) { return XPLMMeasureString(xplmFont_Proportional, t.c_str(), (int)t.size()); };
+    auto flush_word = [&]() {
+        if (word.empty()) return;
+        std::string cand = line.empty() ? word : line + " " + word;
+        if (!line.empty() && w_of(cand) > width) { lines.push_back(line); line = word; }
+        else line = cand;
+        word.clear();
+    };
+    for (const char* c = text;; ++c) {
+        if (*c == ' ' || *c == '\n' || *c == 0) {
+            flush_word();
+            if (*c == '\n') { lines.push_back(line); line.clear(); }
+            if (*c == 0) break;
+        } else word += *c;
+    }
+    if (!line.empty()) lines.push_back(line);
+    return lines;
+}
+int info_icon_cb(XPWidgetMessage msg, XPWidgetID id, intptr_t, intptr_t) {
+    if (msg == xpMsg_MouseDown) {  // click: show it now (it hides when the mouse leaves)
+        for (size_t i = 0; i < g_tips.size(); ++i)
+            if (g_tips[i].icon == id) g_tip_shown = (int)i;
+        return 1;
+    }
+    if (msg != xpMsg_Draw) return 0;
+    int l, t, r, b;
+    XPGetWidgetGeometry(id, &l, &t, &r, &b);
+    bool hot = g_tip_shown >= 0 && g_tips[g_tip_shown].icon == id;
+    const float cx = (l + r) * 0.5f, cy = (t + b) * 0.5f, rad = std::min(r - l, t - b) * 0.5f;
+    XPLMSetGraphicsState(0, 0, 0, 0, 1, 0, 0);
+    if (hot) glColor4f(0.30f, 0.60f, 0.95f, 1.0f); else glColor4f(0.42f, 0.47f, 0.53f, 1.0f);
+    glBegin(6);  // GL_TRIANGLE_FAN
+    glVertex2f(cx, cy);
+    for (int k = 0; k <= 32; ++k) glVertex2f(cx + rad * std::cos(k * 0.19634954f), cy + rad * std::sin(k * 0.19634954f));
+    glEnd();
+    float white[3] = {1, 1, 1};
+    char i_txt[] = "i";
+    XPLMDrawString(white, (int)(cx - XPLMMeasureString(xplmFont_Proportional, "i", 1) * 0.5f + 0.5f), (int)(cy - 4), i_txt, nullptr, xplmFont_Proportional);
+    return 1;
+}
+int info_box_cb(XPWidgetMessage msg, XPWidgetID id, intptr_t, intptr_t) {
+    if (msg != xpMsg_Draw) return 0;
+    int l, t, r, b;
+    XPGetWidgetGeometry(id, &l, &t, &r, &b);
+    XPLMDrawTranslucentDarkBox(l, t, r, b);
+    XPLMDrawTranslucentDarkBox(l, t, r, b);  // twice: easier to read over the sliders
+    float col[3] = {0.95f, 0.95f, 0.92f};
+    int fh = 0;
+    XPLMGetFontDimensions(xplmFont_Proportional, nullptr, &fh, nullptr);
+    int y = t - 8 - fh;
+    for (auto& ln : g_tip_lines) {
+        XPLMDrawString(col, l + 10, y, const_cast<char*>(ln.c_str()), nullptr, xplmFont_Proportional);
+        y -= fh + 4;
+    }
+    return 1;
+}
+// Per frame while the window is open: the tip under the mouse, or none.
+void info_tips_tick() {
+    if (!g_swin || !g_tip_box) return;
+    int want = -1;
+    if (XPIsWidgetVisible(g_swin)) {
+        int mx, my;
+        XPLMGetMouseLocationGlobal(&mx, &my);
+        for (size_t i = 0; i < g_tips.size(); ++i) {
+            int l, t, r, b;
+            XPGetWidgetGeometry(g_tips[i].icon, &l, &t, &r, &b);
+            if (mx >= l - 2 && mx <= r + 2 && my <= t + 2 && my >= b - 2) want = (int)i;
+        }
+    }
+    if (want == g_tip_shown && (want < 0) == !XPIsWidgetVisible(g_tip_box)) return;
+    g_tip_shown = want;
+    if (want < 0) { XPHideWidget(g_tip_box); return; }
+    int wl, wt, wr, wb, il, it, ir, ib;
+    XPGetWidgetGeometry(g_swin, &wl, &wt, &wr, &wb);
+    XPGetWidgetGeometry(g_tips[want].icon, &il, &it, &ir, &ib);
+    const int bl = wl + 12, br = wr - 12;
+    g_tip_lines = wrap_text(g_tips[want].text, (float)(br - bl - 20));
+    int fh = 0;
+    XPLMGetFontDimensions(xplmFont_Proportional, nullptr, &fh, nullptr);
+    const int h = (int)g_tip_lines.size() * (fh + 4) + 14;
+    int top = ib - 4;                                   // under the slider's row
+    if (top - h < wb + 8) top = it + h + 4;             // no room below: above it
+    XPSetWidgetGeometry(g_tip_box, bl, top, br, top - h);
+    XPShowWidget(g_tip_box);
+}
+
 void settings_fallback();
 void show_settings() {
     log("stream: settings: opening (window %s)", g_swin ? "exists" : "new");
     if (!g_swin) {
-        const int W = 520, H = 762;
+        const int W = 540, H = 762;
         int x0, y0;
         fit_window(target_screen("settings"), W, H, x0, y0);
         g_swin = XPCreateWidget(x0, y0, x0 + W, y0 - H, 1, "LumenGrid settings", 1, nullptr, xpWidgetClass_MainWindow);
@@ -2786,7 +2897,8 @@ void show_settings() {
         XPAddWidgetCallback(g_swin, settings_cb);
         int y = y0 - 34;
         auto caption = [&](int x, int yy, int w, const char* text) { return XPCreateWidget(x, yy, x + w, yy - 18, 1, text, 0, g_swin, xpWidgetClass_Caption); };
-        auto slider = [&](const char* label, int lo, int hi, XPWidgetID& sl, XPWidgetID& val) {
+        g_tips.clear();
+        auto slider = [&](const char* label, int lo, int hi, XPWidgetID& sl, XPWidgetID& val, const char* tip) {
             caption(x0 + 14, y, 190, label);
             sl = XPCreateWidget(x0 + 205, y, x0 + 425, y - 18, 1, "", 0, g_swin, xpWidgetClass_ScrollBar);
             XPSetWidgetProperty(sl, xpProperty_ScrollBarType, xpScrollBarTypeSlider);
@@ -2794,6 +2906,10 @@ void show_settings() {
             XPSetWidgetProperty(sl, xpProperty_ScrollBarMax, hi);
             XPSetWidgetProperty(sl, xpProperty_ScrollBarPageAmount, 10);
             val = caption(x0 + 435, y, 75, "");
+            InfoTip it;
+            it.icon = XPCreateCustomWidget(x0 + 512, y - 1, x0 + 528, y - 17, 1, "", 0, g_swin, info_icon_cb);
+            it.text = tip;
+            g_tips.push_back(it);
             y -= 28;
         };
         auto button = [&](int x, int yy, int w, const char* text, int type = xpPushButton, int behavior = xpButtonBehaviorPushButton) {
@@ -2802,16 +2918,26 @@ void show_settings() {
             XPSetWidgetProperty(bt, xpProperty_ButtonBehavior, behavior);
             return bt;
         };
-        slider("Brightness / dot size", 25, 200, g_sl_bright, g_v_bright);
-        slider("Quality (far lights merged)", 0, 3, g_sl_quality, g_v_quality);
-        slider("Far lights brightness match", 0, 60, g_sl_boost, g_v_boost);
-        slider("Lamp colour (orange - white)", 0, 200, g_sl_color, g_v_color);
-        slider("Distance (right = horizon)", kRangeMinKm, kRangeHorizon, g_sl_range, g_v_range);
-        slider("FPS guard (left = off)", 10, 120, g_sl_fps, g_v_fps);
-        slider("Highway traffic", 0, 200, g_sl_traffic, g_v_traffic);
-        slider("House lights", 0, 200, g_sl_houses, g_v_houses);
-        slider("Car parks and junction masts", 0, 200, g_sl_extras, g_v_extras);
-        slider("Dimmer at high altitude", 0, 70, g_sl_altdim, g_v_altdim);
+        slider("Brightness / dot size", 25, 200, g_sl_bright, g_v_bright,
+               "How bright the lights are. In X-Plane, brighter lights are also bigger dots. Lower it for smaller, sharper dots; raise it for a stronger city glow.");
+        slider("Quality (far lights merged)", 0, 3, g_sl_quality, g_v_quality,
+               "How many far-away lights are combined into one.\nHigh (recommended): looks like 1.1.1.\nMedium / Low: fewer lights, more FPS, for slower PCs. Far cities look a bit grainier and can shift slightly when you turn the camera.\nUltra: more lights than normal, for strong PCs.");
+        slider("Far lights brightness match", 0, 60, g_sl_boost, g_v_boost,
+               "Far away, several lights are combined into one dot, which can look a bit darker than up close. This makes those dots brighter to match.\nMove it right if you see a line where the city suddenly gets darker further away; left if far away looks too bright. 0 = off.");
+        slider("Lamp colour (orange - white)", 0, 200, g_sl_color, g_v_color,
+               "Middle: the real mix of old orange sodium and white LED lamps for each country.\nLeft: more orange, like cities 15 years ago.\nRight: more white LED, like modern cities.");
+        slider("Distance (right = horizon)", kRangeMinKm, kRangeHorizon, g_sl_range, g_v_range,
+               "How far away LumenGrid draws lights. All the way right goes to the horizon (up to 300 km). Lower it if your FPS drops when flying high.");
+        slider("FPS guard (left = off)", 10, 120, g_sl_fps, g_v_fps,
+               "Pick the lowest FPS you are OK with. If you drop below it, LumenGrid draws less far (down to 40 km) until your FPS recovers. Good for VR.");
+        slider("Highway traffic", 0, 200, g_sl_traffic, g_v_traffic,
+               "Car headlights and taillights on big roads far away. Close up, X-Plane draws its own cars.");
+        slider("House lights", 0, 200, g_sl_houses, g_v_houses,
+               "Light from homes and windows in towns. Adds a warm glow between the streets.");
+        slider("Car parks and junction masts", 0, 200, g_sl_extras, g_v_extras,
+               "Bright lights in big car parks (malls, stores) and the tall light poles at motorway junctions.");
+        slider("Dimmer at high altitude", 0, 70, g_sl_altdim, g_v_altdim,
+               "Makes lights softer as you climb (steps at 2,000, 4,500 and 7,000 m), so cities do not look like a glowing carpet from cruise. 0 = off.");
         const char* three[3] = {"Auto (dark in Europe)", "Lit", "Dark"};
         auto radios = [&](const char* label, XPWidgetID* rb) {
             caption(x0 + 14, y, 190, label);
@@ -2869,6 +2995,9 @@ void show_settings() {
         caption(x0 + 265, y, 240, "writes a file to send with a bug");
         y -= 32;
         g_status = caption(x0 + 14, y, W - 28, "Changes apply on their own. Presets: load, save, copy or paste.");
+        // Created last, so it is drawn over everything else in the window.
+        g_tip_box = XPCreateCustomWidget(x0 + 12, y0 - 40, x0 + W - 12, y0 - 80, 0, "", 0, g_swin, info_box_cb);
+        g_tip_shown = -1;
         scan_presets();
     }
     else place_widget_window(g_swin, "settings");
