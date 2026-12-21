@@ -26,7 +26,7 @@ using namespace lg;
 
 namespace {
 constexpr double kDeg = 3.14159265358979323846 / 180.0, kR = 6371000.0;
-constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 24000.0f, 3500.0f, 45000.0f};
+constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 14000.0f, 3500.0f, 26000.0f, 4500.0f, 3400.0f};
 struct Band { double near_m, far_m, cell_m; };
 const Band kBands[10] = {{0, 2500, 0},         {2500, 4000, 20},       {4000, 6500, 32},      {6500, 10000, 50},  {10000, 16000, 80},
                          {16000, 25000, 125},  {25000, 40000, 200},    {40000, 120000, 320},  {120000, 250000, 700}, {250000, 600000, 1500}};

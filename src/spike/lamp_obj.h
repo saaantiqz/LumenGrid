@@ -75,7 +75,7 @@ struct LightFx {
     const char* night_dataref = nullptr;
     const char* flicker_dataref = nullptr;
     float night_off = 0, night_dim = 0, dim_factor = 0.5f;
-    float cls_night_off[3] = {0, 0, 0};  // share of traffic / house lights gone late at night (everywhere)
+    float cls_night_off[4] = {0, 0, 0, 0};  // share of traffic / house lights gone late at night (everywhere)
     bool flicker = false;
     bool aim = true;
     float cd_scale = 1.0f;  // user "Light size": X-Plane sizes a billboard by its intensity, so smaller = dimmer
@@ -87,7 +87,14 @@ struct LightFx {
     // dimmer than 4 lights, so a merged level looked darker than the one nearer it (a line across cities).
     float merge_alpha = 0.0f;
     float cell_m = 0;  // merge cell size the lights were made with (0 = single lamps): see merged_cd
+    // Late night by district (1.1.2): the piece's origin (degrees) places each light in a ~3 km district;
+    // night_off is the share of districts going dark, night_half the share of lamps that go in such a district,
+    // hwy_off the share of motorway lamps (class 3) switched off.
+    double lat0 = 0, lon0 = 0;
+    float night_half = 1.0f, hwy_off = 0.0f;
 };
+// Light classes (LodLight::cls): 0 street lamp, 1 traffic, 2 house light, 3 motorway lamp.
+constexpr uint8_t kClsStreet = 0, kClsTraffic = 1, kClsHouse = 2, kClsMotorway = 3;
 // Intensity a merged light (n lamps, summed intensity l.cd) is drawn with, in cells of cell_m metres:
 //  - a few lamps merged close up must not look like one big lamp hanging in the air: at most K times their
 //    average, K = 1.3 up to 88 m cells (out to ~25 km), then growing a little faster than the cell area, so the

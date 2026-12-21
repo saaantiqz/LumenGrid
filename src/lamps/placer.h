@@ -22,7 +22,11 @@ struct RoadLamp {
 };
 // Light kinds beyond scen::LampKind (street lamps 0-2): far traffic and roadside commercial lighting.
 // Also: house and window light in built-up areas, and high-mast lighting at motorway junctions.
-constexpr uint8_t kKindHeadlights = 3, kKindTaillights = 4, kKindLot = 5, kKindHouse = 6, kKindMast = 7, kNumKinds = 8;
+// Heritage lanterns (historic centres) and Japanese security lights (residential streets on utility poles).
+constexpr uint8_t kKindHeadlights = 3, kKindTaillights = 4, kKindLot = 5, kKindHouse = 6, kKindMast = 7, kKindLantern = 8, kKindSecurity = 9, kNumKinds = 10;
+// Lamp colours as RoadLamp::color: 0 HPS, 1 LED 3000 K, 2 LED 4000 K, 3 cool LED, 4 headlights, 5 tail lights,
+// 6 house light, 7 LED 2700 K.
+constexpr uint8_t kColor2700 = 7;
 
 struct PlaceStats { size_t chains = 0, chains_with_rules = 0, candidates = 0, lamps = 0; double road_km = 0; };
 
@@ -32,13 +36,20 @@ float freq_noise(double x_m, double y_m, const float prd[4], const float amp[4])
 
 // Share of each lamp technology in a region (2026 estimate from published conversion programmes:
 // docs/01-research-spike.md section 3). Residential: HPS, LED 3000 K, cool LED 5000-5700 K, rest LED 4000 K. Highways: HPS, rest LED 4000 K.
-struct RegionMix { float res_hps, res_3000, res_cool, hwy_hps; const char* name; };  // rest of LED: 4000 K
+// res_2700: share of warm 2700 K LED (France's 2018 order, LA County), taken from the LED part like the others.
+// lots: amount of roadside car-park and forecourt lighting (US-style strips: 1; Europe and Japan: about half,
+// Falchi et al. 2019: US cities emit ~3x the light per person). Values and sources: docs/05-real-world-sources.md.
+struct RegionMix { float res_hps, res_3000, res_cool, hwy_hps; const char* name; float res_2700 = 0, lots = 1; };  // rest of LED: 4000 K
 RegionMix region_mix(double lat, double lon);
-// Late-night practice (about 00:30-05:00 local): share of small-street lamps switched off (part-night lighting,
-// common in French communes and parts of Germany and the UK) and share of LED lamps dimmed (UK councils,
-// northern Europe). Rough 2026 estimates.
-struct NightPolicy { float off, dim; };
+// Late-night practice (about 00:30-05:00 local), by commune-sized district (~3 km), as councils decide it:
+//  off: share of districts whose small-street lamps go dark (France, UK counties), half: share of the lamps in
+//  such a district that go (0.5: every other lamp, German "Halbnachtschaltung"), dim: share of LED lamps
+//  dimmed, hwy_off: share of motorway lamps switched off (Wallonia, Netherlands). Big cities keep their
+//  streets lit (off = 0). docs/05 section 7.
+struct NightPolicy { float off, dim, half = 1, hwy_off = 0; };
 NightPolicy night_policy(double lat, double lon);
+// Historic centres where a share of the side-street lamps are heritage lanterns (warm 2700 K, lower, dimmer).
+bool heritage_centre(double lat, double lon);
 
 // Where a lamp model's light sits, in the model's own frame (x right, y up, -z forward), as X-Plane's
 // street lamp OBJs give it: e.g. the cantilever lamps at 7.56 m up, 2.64 m out on the arm.

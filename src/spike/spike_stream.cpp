@@ -87,7 +87,9 @@ namespace {
 // Extras are sparse (to keep the light count low), so each point stands for more cars/windows/floodlights.
 // 1.1.2: car parks 24,000 -> 14,000 cd and junction masts 45,000 -> 26,000 cd: one point stands for a whole
 // car park or mast, and at full value it read as a lone big dot hanging over the town.
-constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 14000.0f, 3500.0f, 26000.0f};
+// Kinds: residential, primary, highway, headlights, taillights, car park, house, junction mast, heritage lantern
+// (0.6x a side-street lamp: lower and smaller), Japanese security light (~0.45x: 1,000-2,000 lm units).
+constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 14000.0f, 3500.0f, 26000.0f, 4500.0f, 3400.0f};
 constexpr const char* kVersion = "1.1.2";
 constexpr int kNumBands = 10;
 // near, far, merge cell (0 = every lamp). Bands 0-6 are mode G's; 7-9 extend it to the horizon.
@@ -315,6 +317,7 @@ struct Job {
     std::shared_ptr<const Lights> src;
     float cell_m = 0, lod_near = 0;
     float disp_m = 0;   // WRITE: merge cell size of the lights as written (the band's, or the piece's pre-merge)
+    double clat = 0, clon = 0;  // WRITE: the piece's origin (districts for late night)
     lamps::NightPolicy night{};
     std::string path;
     uint16_t wgen = 0;  // WRITE: light-file generation
@@ -547,9 +550,12 @@ std::shared_ptr<const Lights> cell_lights(const TileWork& w, const std::vector<u
         const auto& l = w.lamps[i];
         Vec3 d = geo::to_ecef(l.lat, l.lon, ground[i] + l.head_m) - O;
         src.push_back({(float)d.dot(e), (float)d.dot(u), (float)-d.dot(n), l.color, l.level, kKindCd[l.kind % lamps::kNumKinds] * spike::kLevel[l.level & 3], l.far_only,
-                       (uint8_t)(l.kind == lamps::kKindHeadlights || l.kind == lamps::kKindTaillights ? 1 : l.kind == lamps::kKindHouse ? 2 : 0)});
+                       (uint8_t)(l.kind == lamps::kKindHeadlights || l.kind == lamps::kKindTaillights ? spike::kClsTraffic
+                                 : l.kind == lamps::kKindHouse                                         ? spike::kClsHouse
+                                 : l.kind == scen::LAMP_HIGHWAY                                        ? spike::kClsMotorway
+                                                                                                       : spike::kClsStreet)});
         const int xi = lamps::lamp_xp_light(l.level);
-        if (xw > 0 && xi > 0 && xi < lamps::kNumXpLights && g_xpl[xi].cd > 0 && l.kind <= 2) {
+        if (xw > 0 && xi > 0 && xi < lamps::kNumXpLights && g_xpl[xi].cd > 0 && (l.kind <= 2 || l.kind == lamps::kKindLantern)) {
             spike::SrcLamp& s = src.back();
             const float* own = spike::lamp_color(l.color);
             for (int k = 0; k < 3; ++k) s.rgb[k] = own[k] + (g_xpl[xi].rgb[k] - own[k]) * xw;
@@ -644,7 +650,7 @@ void job_write(Job& j) {
     // Lamp colour option: street lamps only (traffic and windows keep their colours).
     if (const float cs = g_color.load(); cs != 0)
         for (auto& l : merged)
-            if (l.cls == 0) { float c[3] = {l.r, l.g, l.b}; spike::shift_color(c, cs); l.r = c[0]; l.g = c[1]; l.b = c[2]; }
+            if (l.cls == spike::kClsStreet || l.cls == spike::kClsMotorway) { float c[3] = {l.r, l.g, l.b}; spike::shift_color(c, cs); l.r = c[0]; l.g = c[1]; l.b = c[2]; }
     std::vector<spike::LodLevel> one = {{j.lod_near, 1000000, *use}};
     spike::LightFx fx;
     fx.dusk_dataref = kDuskDataref;
@@ -657,6 +663,10 @@ void job_write(Job& j) {
     fx.cls_night_off[1] = 0.65f;
     fx.cls_night_off[2] = 0.5f;
     fx.night_dim = j.night.dim;
+    fx.night_half = j.night.half;
+    fx.hwy_off = j.night.hwy_off;
+    fx.lat0 = j.clat;
+    fx.lon0 = j.clon;
     fx.cd_scale = g_cd_scale.load();
     fx.merge_alpha = g_merge_boost.load();
     fx.cell_m = j.disp_m;
@@ -1044,6 +1054,8 @@ void ensure(int ci, int b) {
         // (centre distance 750 m + the block's radius); otherwise its near side doubled X-Plane's lamps.
         j.lod_near = b <= 1 ? kXpLampLodM + (float)c.radius : 0.0f;
         j.night = lamps::night_policy(c.lat, c.lon);
+        j.clat = c.lat;
+        j.clon = c.lon;
         j.wgen = c.wg[b] = (uint16_t)(c.wg[b] + 1);  // every rewrite gets a new name (X-Plane keeps objects by path)
         char suffix[24];
         band_suffix(suffix, sizeof suffix, b, j.wgen);

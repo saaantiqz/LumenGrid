@@ -26,8 +26,9 @@ static const float kColorCool[3] = {1.000f, 0.930f, 0.880f};  // LED ~5700 K, sa
 static const float kColorHead[3] = {1.000f, 0.900f, 0.760f};
 static const float kColorTail[3] = {1.000f, 0.070f, 0.035f};
 static const float kColorHouse[3] = {1.000f, 0.620f, 0.300f};  // windows and porch lights, ~2700 K
+static const float kColor2700[3] = {1.000f, 0.640f, 0.350f};   // LED 2700 K: lanterns, France's warm conversions
 const float* lamp_color(int c) {
-    return c == 3 ? kColorCool : c == 4 ? kColorHead : c == 5 ? kColorTail : c == 6 ? kColorHouse : kColorLin[c % kColors];
+    return c == 3 ? kColorCool : c == 4 ? kColorHead : c == 5 ? kColorTail : c == 6 ? kColorHouse : c == 7 ? kColor2700 : kColorLin[c % kColors];
 }
 
 std::vector<Band> default_bands() {
@@ -145,6 +146,15 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
     if (!f) return false;
     FxCounts cnt;
     auto unit = [](uint32_t h) { return (h >> 8) * (1.0f / 16777216.0f); };
+    // Which ~3 km district (0.027 deg) a light is in, from the piece's origin: the same in every piece and level.
+    const double kx = 111320.0 * std::cos(fx.lat0 * 0.017453292519943295);
+    auto district_dark = [&](const LodLight& l) {
+        const double lat = fx.lat0 - l.z / 110540.0, lon = fx.lon0 + l.x / kx;
+        const int32_t di = (int32_t)std::floor(lat / 0.027), dj = (int32_t)std::floor(lon * std::cos(std::floor(lat) * 0.017453292519943295) / 0.027);
+        uint32_t h = (uint32_t)di * 0x9E3779B1u ^ ((uint32_t)dj + 0x7F4A7C15u) * 0x85EBCA77u;
+        h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
+        return unit(h) < fx.night_off;
+    };
     struct Item { LodLight l; float cd; };
     // Block key: dusk group, night mode (0 always, 1 off at night, 2 shown by day/evening only, 3 shown at
     // night only), flicker phase bucket (-1 none).
@@ -163,7 +173,7 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
             LodLight c = l;
             c.g = std::min(1.0f, l.g * drift);
             c.b = std::min(1.0f, l.b * drift);
-            const bool tail = l.cls != 0 || l.g < 0.2f;  // traffic and house light are not lamps: no flicker, no dimming
+            const bool tail = l.cls == kClsTraffic || l.cls == kClsHouse || l.g < 0.2f;  // traffic and house light are not lamps: no flicker, no dimming
             const bool sodium = l.b < 0.3f && !tail, led = !sodium && !tail;
             int flick = -1;
             if (!tail && fx.flicker && fx.flicker_dataref && unit(pos_hash(l, 0xF11Cu)) < (sodium ? 1.0f / 300 : 1.0f / 1000)) {
@@ -172,8 +182,11 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
             }
             int mode = 0;
             if (fx.night_dataref || fx.night_state >= 0) {
-                if (l.cls && unit(pos_hash(l, 0x7A0Fu)) < fx.cls_night_off[l.cls % 3]) mode = 1;
-                else if (!tail && l.cd / std::max<uint16_t>(1, l.n) < 13000.0f && unit(pos_hash(l, 0x0FF5u)) < fx.night_off) mode = 1;  // small-street lamps (average)
+                if ((l.cls == kClsTraffic || l.cls == kClsHouse) && unit(pos_hash(l, 0x7A0Fu)) < fx.cls_night_off[l.cls]) mode = 1;
+                else if (!tail && l.cls == kClsMotorway && fx.hwy_off > 0 && unit(pos_hash(l, 0x4A0Fu)) < fx.hwy_off) mode = 1;
+                else if (!tail && l.cls == kClsStreet && fx.night_off > 0 && l.cd / std::max<uint16_t>(1, l.n) < 13000.0f && district_dark(l) &&
+                         (fx.night_half >= 1 || unit(pos_hash(l, 0x0FF5u)) < fx.night_half))
+                    mode = 1;  // small-street lamps (by their average) in a district that switches off
                 else if (led && unit(pos_hash(l, 0xD1A1u)) < fx.night_dim) mode = 2;
             }
             if (fx.night_state >= 0) {  // one state in the file: no hidden copies, no night animation

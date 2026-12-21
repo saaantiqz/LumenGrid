@@ -167,7 +167,9 @@ int main(int argc, char** argv) {
     tn.defs.push_back(std::make_shared<scen::NetDef>(net));
     std::vector<lamps::RoadLamp> out;
     lamps::PlaceStats st;
-    lamps::place_lamps(tn, [](double, double) { return true; }, out, st);
+    lamps::PlaceOptions lit_opt;  // a lone road in the USA is dark between towns by default (1.1.2): ask for it lit
+    lit_opt.country = lit_opt.motorway = 1;
+    lamps::place_lamps(tn, [](double, double) { return true; }, out, st, nullptr, lit_opt);
     CHECK(st.chains_with_rules == 1);
     CHECK(std::fabs(st.road_km - 1.0) < 0.02);
     CHECK(out.size() >= 24 && out.size() <= 25);  // floor((1000-15-12)/40)+1 = 25
@@ -199,7 +201,7 @@ int main(int argc, char** argv) {
     // --- light options: the same lone 1 km road moved to Europe is a road between towns -> dark by default,
     // lit when asked; a European motorway keeps its traffic but loses its lamps; traffic can be switched off.
     {
-        CHECK(lamps::rural_roads_dark(48.1, 11.6) && !lamps::rural_roads_dark(34.0, -118.2) && !lamps::rural_roads_dark(35.7, 139.7));
+        CHECK(lamps::rural_roads_dark(48.1, 11.6) && lamps::rural_roads_dark(34.0, -118.2) && !lamps::rural_roads_dark(35.7, 139.7));
         scen::TileNetworks te = tn;
         for (auto& q : te.dsf.pts) { q.lat += 15.0; q.lon += 130.0; }  // ~48 N, 11 E (Bavaria)
         auto count = [](const std::vector<lamps::RoadLamp>& v, bool street) {
@@ -417,8 +419,12 @@ int main(int argc, char** argv) {
     {
         auto la = lamps::region_mix(34.05, -118.25), moscow = lamps::region_mix(55.75, 37.6), london = lamps::region_mix(51.5, -0.12);
         auto rome = lamps::region_mix(41.9, 12.5), berlin = lamps::region_mix(52.5, 13.4), tokyo = lamps::region_mix(35.7, 139.7);
-        CHECK(la.res_hps < 0.1f && moscow.res_hps > 0.6f);
-        CHECK(std::string(rome.name) == "Italy" && std::string(berlin.name).find("Germany") == 0 && std::string(tokyo.name) == "Japan/Korea");
+        CHECK(la.res_hps < 0.1f && moscow.res_hps < 0.5f && lamps::region_mix(55.0, 82.9).res_hps > 0.6f);  // Moscow's LED programme, Novosibirsk
+        CHECK(std::string(rome.name) == "Italy" && std::string(berlin.name).find("Germany") == 0 && std::string(tokyo.name) == "Japan");
+        CHECK(la.res_2700 > 0 && lamps::region_mix(48.85, 2.35).res_2700 > 0 && lamps::region_mix(1.3, 103.8).res_hps < 0.05f);
+        CHECK(lamps::heritage_centre(48.857, 2.35) && !lamps::heritage_centre(48.80, 2.10));
+        CHECK(lamps::night_policy(48.86, 2.35).off == 0 && lamps::night_policy(47.0, 2.0).off > 0.3f);  // Paris stays lit, rural France not
+        CHECK(lamps::night_policy(50.47, 4.87).hwy_off > 0 && lamps::night_policy(50.94, 6.96).off < 0.3f);  // Wallonia motorways; Cologne is not French
         CHECK(std::string(london.name).rfind("London", 0) == 0);
         CHECK(std::string(lamps::region_mix(40.4, -3.7).name) == "Iberia" && std::string(lamps::region_mix(48.85, 2.35).name) == "France");
         CHECK(std::string(lamps::region_mix(30.05, 31.25).name) == "Egypt" && lamps::region_mix(-23.55, -46.63).res_hps < 0.2f);

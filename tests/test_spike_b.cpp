@@ -212,11 +212,13 @@ int main(int argc, char** argv) {
     // --- night effects: balanced animation blocks, shares as asked, dimmed copies at the dim factor
     {
         std::vector<lg::spike::LodLight> ls;
-        for (int i = 0; i < 6000; ++i) {
+        for (int i = 0; i < 6000; ++i) {  // spread over ~37 x 40 km: about 150 districts
             bool sodium = i % 2;
-            ls.push_back({(float)(i % 80) * 23.0f, 8.0f, (float)(i / 80) * 27.0f, 1.0f, sodium ? 0.463f : 0.82f, sodium ? 0.176f : 0.64f, 9400.0f});  // side-street brightness (kKindCd[0])
+            ls.push_back({(float)(i % 80) * 460.0f, 8.0f, (float)(i / 80) * 540.0f, 1.0f, sodium ? 0.463f : 0.82f, sodium ? 0.176f : 0.64f, 9400.0f});  // side-street brightness (kKindCd[0])
         }
         lg::spike::LightFx fx;
+        fx.lat0 = 48.0;
+        fx.lon0 = 2.0;
         fx.dusk_dataref = "d";
         fx.night_dataref = "n";
         fx.flicker_dataref = "f";
@@ -234,8 +236,23 @@ int main(int argc, char** argv) {
         }
         CHECK(lg::spike::write_lights_fx(tmp + "t_fx.obj", {{0, 1000000, ls}}, fx, &fc));
         CHECK(fc.lights == ls.size());
-        CHECK(fc.night_off > 1500 && fc.night_off < 2100);                // ~30 % of all
-        CHECK(fc.dimmed > 1000 && fc.dimmed < 1450);                      // ~50 % of the LED lights not switched off
+        CHECK(fc.night_off > 1000 && fc.night_off < 2600);                // ~30 % of the districts
+        CHECK(fc.dimmed > 900 && fc.dimmed < 1700);                       // ~50 % of the LED lights not switched off
+        {   // whole districts: two lamps 40 m apart (same district) share their state, far more often than chance
+            std::vector<lg::spike::LodLight> pairs;
+            for (int i = 0; i < 400; ++i) {
+                const float x = 1000.0f + (i % 20) * 3000.0f, z = 1000.0f + (i / 20) * 3000.0f;
+                pairs.push_back({x, 8, z, 1, 0.82f, 0.64f, 9400});
+                pairs.push_back({x + 40, 8, z, 1, 0.82f, 0.64f, 9400});
+            }
+            lg::spike::LightFx f2 = fx;
+            f2.night_dim = 0;
+            f2.flicker = false;
+            f2.night_state = 1;
+            lg::spike::FxCounts c2;
+            CHECK(lg::spike::write_lights_fx(tmp + "t_dist.obj", {{0, 1000000, pairs}}, f2, &c2));
+            CHECK(c2.night_off > 100 && c2.night_off < 700);
+        }
         CHECK(fc.flicker >= 5 && fc.flicker <= 25);                       // ~3000/300 + 3000/1000
         FILE* f = std::fopen((tmp + "t_fx.obj").c_str(), "rb");
         std::string txt;

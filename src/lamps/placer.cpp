@@ -18,40 +18,59 @@ namespace lg::lamps {
 RegionMix region_mix(double lat, double lon) {
     struct Box { double s, n, w, e; RegionMix m; };
     // First match wins: specific areas before the larger ones that contain them.
+    // 1.1.2: LED shares from published counts (docs/05 section 4); boxes without a source keep 1.1.1's values.
     static const Box kBoxes[] = {
-        {33.0, 35.0, -119.5, -116.5, {0.05f, 0.10f, 0.05f, 0.40f, "Los Angeles (98% LED)"}},
+        // LA: 98 % LED (city), County streets 2700 K.
+        {33.0, 35.0, -119.5, -116.5, {0.05f, 0.05f, 0.05f, 0.40f, "Los Angeles (98% LED)", 0.20f}},
         // NYC's LED programme covered highway lighting too: aerial photos of Queens/Manhattan show white expressways.
         {40.4, 41.0, -74.3, -73.6, {0.08f, 0.04f, 0.05f, 0.25f, "New York City (LED 4000 K programme)"}},
         {41.6, 42.1, -88.0, -87.5, {0.10f, 0.05f, 0.05f, 0.50f, "Chicago (LED programme)"}},
-        {24.0, 72.0, -170.0, -52.0, {0.30f, 0.15f, 0.20f, 0.40f, "USA/Canada"}},
+        // Montreal: all 132,000 lamps replaced, 3000 K.
+        {45.35, 45.75, -74.05, -73.45, {0.02f, 0.95f, 0.00f, 0.30f, "Montreal (all LED, 3000 K)"}},
+        // US street lighting 48.6 % LED in 2018, > 92 % forecast for 2025 (DOE): ~80 % on side streets by 2026.
+        {24.0, 72.0, -170.0, -52.0, {0.20f, 0.15f, 0.20f, 0.40f, "USA/Canada"}},
         // Aerial photos (2026 survey, ~16 cities): Mexico City and Sao Paulo read mostly white after their LED programmes.
         {19.0, 19.8, -99.5, -98.8, {0.15f, 0.10f, 0.45f, 0.35f, "Mexico City (LED programme)"}},
         {5.0, 24.0, -118.0, -60.0, {0.55f, 0.10f, 0.15f, 0.65f, "Mexico/Central America/Caribbean"}},
         {-24.2, -23.2, -47.2, -46.2, {0.15f, 0.10f, 0.45f, 0.35f, "Sao Paulo (LED programme)"}},
-        {-56.0, 13.0, -82.0, -34.0, {0.50f, 0.15f, 0.20f, 0.60f, "South America"}},
-        {51.28, 51.70, -0.52, 0.34, {0.05f, 0.40f, 0.05f, 0.12f, "London (boroughs nearly all LED)"}},
-        {49.8, 61.0, -11.0, 2.0, {0.15f, 0.40f, 0.05f, 0.20f, "UK/Ireland"}},
-        {36.0, 45.8, 6.6, 19.0, {0.20f, 0.20f, 0.10f, 0.40f, "Italy"}},
-        {45.5, 55.5, 2.5, 17.0, {0.50f, 0.30f, 0.05f, 0.55f, "Germany/Benelux/Alps"}},
-        // Madrid and Paris photos read golden/orange: Iberia keeps a lot of sodium, French LED is mostly warm 3000 K.
-        {36.0, 43.0, -10.0, 3.4, {0.60f, 0.25f, 0.00f, 0.65f, "Iberia"}},
-        {36.0, 51.5, -10.0, 8.0, {0.50f, 0.40f, 0.00f, 0.55f, "France"}},
-        {55.0, 71.5, 4.0, 32.0, {0.25f, 0.35f, 0.05f, 0.40f, "Scandinavia/Baltic"}},
-        // Dubai photos: cool-white districts but orange highway and arterial ribbons.
-        {22.5, 26.5, 51.0, 56.5, {0.25f, 0.05f, 0.40f, 0.55f, "UAE/Qatar (large LED programmes)"}},
-        // Cairo photos: mostly white with orange arterials, far less sodium than the rest of Africa.
-        {22.0, 31.7, 25.0, 35.0, {0.35f, 0.05f, 0.35f, 0.55f, "Egypt"}},
-        {12.0, 42.0, 34.0, 63.0, {0.40f, 0.05f, 0.30f, 0.55f, "Middle East"}},
+        // Buenos Aires: 100 % LED since 2019.
+        {-34.75, -34.50, -58.55, -58.33, {0.02f, 0.05f, 0.30f, 0.10f, "Buenos Aires (all LED)"}},
+        // Brazil: 9.06 M of ~24 M points LED (EPE 2026, ~40-45 %).
+        {-56.0, 13.0, -82.0, -34.0, {0.55f, 0.05f, 0.25f, 0.65f, "South America"}},
+        {51.28, 51.70, -0.52, 0.34, {0.05f, 0.40f, 0.05f, 0.12f, "London (boroughs nearly all LED)", 0, 0.5f}},
+        // UK: 55 % LED in 2020 (UKRLG), many counties 100 % since; National Highways 26 %.
+        {49.8, 61.0, -11.0, 2.0, {0.20f, 0.35f, 0.05f, 0.55f, "UK/Ireland", 0, 0.5f}},
+        // Italy: 65 % of ~10 M points LED (ASSIL / Politecnico di Milano).
+        {36.0, 45.8, 6.6, 19.0, {0.30f, 0.25f, 0.05f, 0.45f, "Italy", 0, 0.5f}},
+        // Wallonia and the Netherlands sit in this box too (rijkswegen 32-45 % LED).
+        {45.5, 55.5, 2.5, 17.0, {0.50f, 0.30f, 0.05f, 0.55f, "Germany/Benelux/Alps", 0, 0.5f}},
+        // Spain: ~6 of 8.8 M points not modernised (MITECO 2024): ~35 % LED.
+        {36.0, 43.0, -10.0, 3.4, {0.65f, 0.15f, 0.00f, 0.70f, "Iberia", 0, 0.5f}},
+        // France: no LED count found; colour capped at 3000 K (2700 K in protected areas) since the 2018 order.
+        {36.0, 51.5, -10.0, 8.0, {0.50f, 0.30f, 0.00f, 0.55f, "France", 0.15f, 0.5f}},
+        {55.0, 71.5, 4.0, 32.0, {0.25f, 0.35f, 0.05f, 0.40f, "Scandinavia/Baltic", 0, 0.5f}},
+        // Moscow: over 61 % LED (2026).
+        {55.45, 56.05, 37.25, 38.0, {0.40f, 0.05f, 0.20f, 0.45f, "Moscow (LED programme)"}},
+        // Dubai: project-level swaps only (tunnels, a few main roads): cool-white districts, orange highway ribbons.
+        {22.5, 26.5, 51.0, 56.5, {0.45f, 0.05f, 0.30f, 0.60f, "UAE/Qatar"}},
+        // Cairo: 2.7 M LED installed (2021), residents ask for the "yellow" light back: cold white.
+        {22.0, 31.7, 25.0, 35.0, {0.35f, 0.05f, 0.40f, 0.55f, "Egypt"}},
+        // Saudi Arabia: all to be replaced, Riyadh 74,000 of 290,000+ under contract.
+        {12.0, 42.0, 34.0, 63.0, {0.55f, 0.05f, 0.25f, 0.65f, "Middle East"}},
         {5.0, 37.0, 63.0, 98.0, {0.25f, 0.05f, 0.55f, 0.50f, "South Asia (national LED programme)"}},
-        // Japan: cool-white neighbourhoods but expressways still read as orange sodium ribbons from the air (Tokyo photos).
-        {30.0, 46.0, 124.5, 146.0, {0.10f, 0.25f, 0.35f, 0.60f, "Japan/Korea"}},
+        // Singapore: over 99 % of ~110,000 lamps LED (2023).
+        {1.15, 1.48, 103.6, 104.1, {0.01f, 0.05f, 0.25f, 0.01f, "Singapore (all LED)"}},
+        // South Korea: Seoul districts ~90 % LED.
+        {33.0, 38.7, 124.5, 129.6, {0.15f, 0.05f, 0.35f, 0.40f, "South Korea"}},
+        // Japan: road lights 41-44 % LED (MLIT FY2022), expressways 36 %; side streets are security lights (cool LED).
+        {30.0, 46.0, 128.5, 146.0, {0.10f, 0.05f, 0.55f, 0.60f, "Japan", 0, 0.5f}},
         // Shanghai photos: strongly golden road network with white districts.
         {18.0, 54.0, 98.0, 135.0, {0.45f, 0.05f, 0.35f, 0.70f, "China"}},
-        {35.0, 72.0, 17.0, 180.0, {0.70f, 0.05f, 0.10f, 0.80f, "Eastern Europe/Russia/Central Asia"}},
+        {35.0, 72.0, 17.0, 180.0, {0.70f, 0.05f, 0.10f, 0.80f, "Eastern Europe/Russia/Central Asia", 0, 0.7f}},
         {-11.0, 23.0, 92.0, 141.0, {0.45f, 0.05f, 0.30f, 0.60f, "South-East Asia"}},
-        // Sydney photos: orange motorways through mixed suburbs.
-        {-48.0, -10.0, 112.0, 179.0, {0.30f, 0.25f, 0.05f, 0.65f, "Australia/New Zealand"}},
-        {-35.0, 37.5, -18.0, 52.0, {0.70f, 0.05f, 0.10f, 0.80f, "Africa"}},
+        // Australia: SA Power Networks ~40 % LED, Ausgrid 190,000 converted, LED now standard.
+        {-48.0, -10.0, 112.0, 179.0, {0.30f, 0.25f, 0.05f, 0.55f, "Australia/New Zealand"}},
+        {-35.0, 37.5, -18.0, 52.0, {0.70f, 0.05f, 0.10f, 0.80f, "Africa", 0, 0.7f}},
     };
     for (const Box& b : kBoxes)
         if (lat >= b.s && lat < b.n && lon >= b.w && lon < b.e) return b.m;
@@ -59,21 +78,75 @@ RegionMix region_mix(double lat, double lon) {
 }
 
 bool rural_roads_dark(double lat, double lon) {
-    // Europe, Iceland to the Urals' western edge, Gibraltar to the North Cape (Turkey's European side included).
-    return lat >= 35.0 && lat <= 71.5 && lon >= -25.0 && lon <= 40.0;
+    // Europe, Iceland to the Urals' western edge, Gibraltar to the North Cape (Turkey's European side included):
+    // rural roads generally unlit except motorways near junctions (CEDR).
+    if (lat >= 35.0 && lat <= 71.5 && lon >= -25.0 && lon <= 40.0) return true;
+    // USA/Canada (1.1.2): road lighting by warrant (FHWA): rural interstates and country roads unlit, interchanges
+    // lit. Junction masts are kept; towns keep their lit roads.
+    return lat >= 24.0 && lat < 72.0 && lon >= -170.0 && lon < -52.0;
 }
+
+namespace {
+struct City { double lat, lon, r_km; };
+bool in_city(const City* list, size_t n, double lat, double lon) {
+    for (size_t i = 0; i < n; ++i) {
+        const double dn = (lat - list[i].lat) * 111.2, de = (lon - list[i].lon) * 111.2 * std::cos(lat * 0.0174533);
+        if (dn * dn + de * de < list[i].r_km * list[i].r_km) return true;
+    }
+    return false;
+}
+// Big cities keep their streets lit all night (Paris, Lyon, London, Leipzig, Dresden do not switch off).
+const City kLitCities[] = {
+    {51.507, -0.128, 22}, {52.486, -1.890, 12}, {53.480, -2.242, 12}, {53.800, -1.549, 9}, {55.864, -4.252, 10}, {53.408, -2.991, 9},
+    {55.953, -3.188, 7}, {51.455, -2.588, 8}, {53.381, -1.470, 8}, {54.978, -1.618, 8}, {51.481, -3.179, 7}, {54.597, -5.930, 7},
+    {53.350, -6.260, 10}, {48.857, 2.352, 18}, {45.764, 4.836, 10}, {43.296, 5.370, 10}, {43.605, 1.444, 8}, {43.710, 7.262, 7},
+    {47.218, -1.554, 7}, {48.573, 7.752, 6}, {43.611, 3.877, 6}, {44.838, -0.579, 7}, {50.629, 3.057, 8}, {48.117, -1.678, 6},
+    {52.520, 13.405, 18}, {53.551, 9.994, 14}, {48.135, 11.582, 12}, {50.938, 6.960, 10}, {50.111, 8.682, 9}, {48.776, 9.183, 8},
+    {51.228, 6.773, 8}, {51.340, 12.375, 8}, {51.514, 7.466, 8}, {51.456, 7.012, 8}, {53.079, 8.802, 7}, {51.050, 13.738, 8},
+    {52.375, 9.732, 8}, {49.452, 11.077, 7}, {52.370, 4.895, 9}, {51.924, 4.478, 8}, {52.070, 4.300, 7}, {50.850, 4.352, 9},
+    {51.219, 4.402, 7}, {48.208, 16.373, 11}, {47.377, 8.540, 6},
+};
+// Historic centres with heritage lanterns (Paris: 12,000 "style" candelabra of 65,000).
+const City kHeritage[] = {
+    {48.857, 2.347, 4.5}, {51.507, -0.125, 3.0}, {41.898, 12.476, 2.5}, {50.087, 14.421, 2.0}, {48.208, 16.372, 2.0}, {52.372, 4.893, 2.0},
+    {50.846, 4.352, 1.5}, {51.209, 3.225, 1.2}, {45.437, 12.333, 2.0}, {43.771, 11.256, 1.5}, {41.383, 2.177, 1.5}, {38.711, -9.137, 1.5},
+    {50.061, 19.937, 1.2}, {47.497, 19.045, 2.0}, {55.950, -3.190, 1.5}, {48.137, 11.575, 1.5}, {37.389, -5.990, 1.5}, {40.415, -3.707, 1.5},
+    {55.678, 12.574, 1.5}, {59.325, 18.071, 1.0}, {59.437, 24.745, 0.8}, {56.949, 24.106, 0.8}, {42.641, 18.110, 0.6}, {47.800, 13.045, 0.8},
+    {48.582, 7.750, 1.0}, {45.762, 4.828, 1.2}, {44.841, -0.574, 1.2}, {49.410, 8.705, 0.8}, {51.381, -2.359, 0.8}, {53.959, -1.081, 0.8},
+    {42.358, -71.067, 0.8}, {39.949, -75.146, 0.8}, {46.812, -71.207, 0.8}, {29.958, -90.065, 0.8}, {32.777, -79.931, 0.8},
+    {32.078, -81.091, 0.8}, {45.507, -73.554, 0.7}, {41.006, 28.976, 1.0}, {19.433, -99.133, 1.2}, {50.938, 6.958, 1.0},
+};
+}  // namespace
+
+bool heritage_centre(double lat, double lon) { return in_city(kHeritage, sizeof kHeritage / sizeof kHeritage[0], lat, lon); }
 
 NightPolicy night_policy(double lat, double lon) {
     struct Box { double s, n, w, e; NightPolicy p; };
     static const Box kBoxes[] = {
-        {49.8, 61.0, -11.0, 2.0, {0.15f, 0.50f}},     // UK/Ireland
-        {41.0, 51.2, -5.5, 8.3, {0.35f, 0.20f}},      // France
-        {45.5, 55.5, 2.5, 17.0, {0.15f, 0.30f}},      // Germany/Benelux/Alps
-        {55.0, 71.5, 4.0, 32.0, {0.05f, 0.35f}},      // Scandinavia/Baltic
-        {-48.0, -10.0, 112.0, 179.0, {0.0f, 0.10f}},  // Australia/New Zealand
+        // UK counties: Warwickshire 63 % part-night, North Yorkshire ~60 % off midnight-5 am, Somerset off or -50 %.
+        {49.8, 61.0, -11.0, 2.0, {0.35f, 0.50f}},
+        // Wallonia: motorway lights off 22-05 since 2022, interchanges lit (Brussels Times). Rough borders.
+        {50.40, 50.75, 3.35, 4.90, {0.15f, 0.30f, 0.5f, 0.8f}},
+        {50.10, 50.40, 4.00, 4.90, {0.15f, 0.30f, 0.5f, 0.8f}},
+        {49.50, 50.75, 4.90, 6.45, {0.15f, 0.30f, 0.5f, 0.8f}},
+        // Netherlands: motorways dimmed 23-05 where busy, otherwise off (SWOV).
+        {51.25, 53.60, 3.30, 6.00, {0.10f, 0.30f, 0.5f, 0.5f}},
+        {51.80, 53.60, 6.00, 7.20, {0.10f, 0.30f, 0.5f, 0.5f}},
+        // France: 35 % of all communes switch off completely at night (SDES 2025), 73 % fully or partly (Cerema).
+        {42.3, 49.5, -5.5, 7.6, {0.45f, 0.20f}},
+        {49.5, 50.75, -5.5, 4.2, {0.45f, 0.20f}},
+        {50.75, 51.1, -5.5, 2.6, {0.45f, 0.20f}},
+        // Germany/Alps: town examples only (Weimar -50 %): every other lamp in a few districts.
+        {45.5, 55.5, 2.5, 17.0, {0.15f, 0.30f, 0.5f}},
+        {55.0, 71.5, 4.0, 32.0, {0.05f, 0.35f}},      // Scandinavia/Baltic (1.1.1 estimate, not sourced)
+        {-48.0, -10.0, 112.0, 179.0, {0.0f, 0.10f}},  // Australia/New Zealand (1.1.1 estimate, not sourced)
     };
     for (const Box& b : kBoxes)
-        if (lat >= b.s && lat < b.n && lon >= b.w && lon < b.e) return b.p;
+        if (lat >= b.s && lat < b.n && lon >= b.w && lon < b.e) {
+            NightPolicy p = b.p;
+            if (p.off > 0 && in_city(kLitCities, sizeof kLitCities / sizeof kLitCities[0], lat, lon)) p.off = 0;
+            return p;
+        }
     return {0.0f, 0.0f};
 }
 
@@ -132,7 +205,7 @@ const Cdf& cdf_for(const float prd[4], const float amp[4]) {
 uint8_t residential_color(const RegionMix& mix, float u) {
     if (u < mix.res_hps) return 0;
     float v = (u - mix.res_hps) / std::max(1e-3f, 1.0f - mix.res_hps) * (1.0f - mix.res_hps);
-    return v < mix.res_3000 ? 1 : v < mix.res_3000 + mix.res_cool ? 3 : 2;
+    return v < mix.res_2700 ? kColor2700 : (v -= mix.res_2700) < mix.res_3000 ? 1 : v < mix.res_3000 + mix.res_cool ? 3 : 2;
 }
 
 }  // namespace
@@ -234,6 +307,23 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
     if (!built_in) { add_density(tn, own.km); built_in = &own; }
     const BuiltMap& bm = *built_in;
     std::unordered_set<uint64_t> mast_cells;  // junction high masts: at most one group per 800 m cell
+    // Junctions of lit main roads (three or more arterial chain ends at one node): real towns add corner
+    // luminaires there (FHWA lighting handbook ch. 7). Counted first, lit once each.
+    auto node_key = [](const scen::LL& q) { return ((uint64_t)(uint32_t)std::lround(q.lat * 1e5) << 32) | (uint32_t)std::lround(q.lon * 1e5); };
+    auto main_road = [&](const scen::Chain& c) -> bool {
+        if (c.count < 2 || c.def >= tn.defs.size() || !tn.defs[c.def]) return false;
+        const scen::RoadType* rt = tn.defs[c.def]->resolve(c.subtype);
+        if (!rt || rt->lamps.empty()) return false;
+        if (rt->lanes >= 4) return true;
+        for (const scen::LampRule& r : rt->lamps)
+            if (r.kind >= scen::LAMP_PRIMARY) return true;
+        return false;
+    };
+    std::unordered_map<uint64_t, uint8_t> main_ends;
+    for (const scen::Chain& c : tn.dsf.chains)
+        if (main_road(c))
+            for (uint32_t e : {c.first, c.first + c.count - 1}) { uint8_t& k = main_ends[node_key(tn.dsf.pts[e])]; if (k < 255) ++k; }
+    std::unordered_set<uint64_t> junctions_lit;
     auto built = [&](double lat, double lon) { return bm.at(lat, lon) >= kBuiltKm; };
     // Near a built-up area: for keeping lamps on lit roads where roads between towns are dark. The
     // neighbours fill the sparse cells inside towns (parks, big blocks) and keep the lamps at a town's edge.
@@ -274,6 +364,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
         bool hwy_road = rt->lanes >= 6;
         for (const scen::LampRule& r : rt->lamps) hwy_road |= r.kind == scen::LAMP_HIGHWAY;
         const bool rural_ok = hwy_road ? motorway_ok : country_ok;
+        const bool heritage = heritage_centre(lat0 + py[0] / kDegLat, lon0 + px[0] / kx) || heritage_centre(lat0 + py.back() / kDegLat, lon0 + px.back() / kx);
 
         for (size_t ri = 0; ri < rt->lamps.size(); ++ri) {
             const scen::LampRule& r = rt->lamps[ri];
@@ -315,7 +406,13 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                         else {
                             float hps = r.kind == scen::LAMP_PRIMARY ? 0.4f * mix.res_hps + 0.6f * mix.hwy_hps : mix.res_hps;
                             float v = (u - hps) / std::max(1e-3f, 1.0f - hps) * (1.0f - mix.res_hps);  // LED split as in the region
-                            L.color = u < hps ? 0 : v < mix.res_3000 ? 1 : v < mix.res_3000 + mix.res_cool ? 3 : 2;
+                            L.color = u < hps ? 0 : v < mix.res_2700 ? kColor2700 : (v -= mix.res_2700) < mix.res_3000 ? 1 : v < mix.res_3000 + mix.res_cool ? 3 : 2;
+                            // Historic centres: about a third of the side-street lamps are lanterns (low, warm, dimmer).
+                            if (r.kind == scen::LAMP_RESIDENTIAL && heritage && heritage_centre(lat, lon) && unit(hash32(h ^ 0x1A27u)) < 0.35f) {
+                                L.kind = kKindLantern;
+                                L.color = kColor2700;
+                                L.head_m = 4.5f;
+                            }
                         }
                         if (unit(hash32(h ^ 0x5DEECE66u)) < kDeadShare) { h = hash32(h + 1); s += r.dist_min + (r.dist_max - r.dist_min) * unit(h); continue; }
                         L.level = (uint8_t)(hash32(h ^ (uint32_t)std::lround(s * 4)) & 3);
@@ -362,17 +459,45 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
         auto is_built = [&](double x, double y) { return built(lat0 + y / kDegLat, lon0 + x / kx); };
         const RegionMix rmix = region_mix(lat0 + py[0] / kDegLat, lon0 + px[0] / kx);
         const double halfw = std::max(3.0, (double)rt->width * 0.5);
+        // Corner lamps at junctions of lit main roads: two, on opposite corners, at the arterials' lamp height.
+        if (lit && top >= scen::LAMP_PRIMARY && !hwy) {
+            for (int end = 0; end < 2; ++end) {
+                const uint32_t pi = end ? c.count - 1 : 0, qi = end ? c.count - 2 : 1;
+                const uint64_t key = node_key(p[pi]);
+                auto it = main_ends.find(key);
+                if (it == main_ends.end() || it->second < 3 || !junctions_lit.insert(key).second) continue;
+                if (!rural_ok && !near_built(lat0 + py[pi] / kDegLat, lon0 + px[pi] / kx)) continue;
+                double dx = px[pi] - px[qi], dy = py[pi] - py[qi];
+                const double dl = std::hypot(dx, dy);
+                if (dl < 1e-6) continue;
+                dx /= dl; dy /= dl;
+                const double r = halfw * 1.4 + 4.0;
+                uint32_t jh = hash32((uint32_t)(key ^ (key >> 32)) ^ 0x1C7u);
+                const float hps = 0.4f * rmix.res_hps + 0.6f * rmix.hwy_hps, u = unit(jh);
+                const uint8_t col = u < hps ? 0 : residential_color(rmix, (u - hps) / std::max(1e-3f, 1.0f - hps) * (1.0f - rmix.res_hps) + rmix.res_hps);
+                for (double a : {0.785398, 3.926991}) {  // 45 and 225 degrees from the road: opposite corners
+                    const double ca = std::cos(a), sa = std::sin(a);
+                    emit(px[pi] + (dx * ca - dy * sa) * r, py[pi] + (dx * sa + dy * ca) * r, scen::LAMP_PRIMARY, col, 10.0f, jh = hash32(jh + 1), 0);
+                }
+            }
+        }
         // Unlit roads inside built-up areas: X-Plane's road type has no lamps, but real towns light these
         // streets. Sparse, low side-street lamps, drawn like our other lamps (from X-Plane's lamp range out).
+        // Japan: security lights (防犯灯) on utility poles, ~30 m apart and dim (Panasonic, Yokohama spec): closer
+        // and dimmer here, so the same light per street comes as finer cool-white dots.
         if (!lit) {
+            const bool jp = std::strcmp(rmix.name, "Japan") == 0;
+            const double gap = jp ? 55.0 : 100.0, var = jp ? 35.0 : 80.0;
             uint32_t uh = hash32(chain_seed ^ 0x0711u);
-            for (double s = 10.0 + unit(uh) * 100.0; s < len; uh = hash32(uh + 1), s += 100.0 + 80.0 * unit(uh)) {
+            for (double s = 10.0 + unit(uh) * gap; s < len; uh = hash32(uh + 1), s += gap + var * unit(uh)) {
                 double x, y;
                 uh = hash32(uh + 1);
                 at(s, (unit(uh) < 0.5f ? -1.0 : 1.0) * (halfw + 1.0), x, y);
                 if (!is_built(x, y) || unit(hash32(uh ^ 0xDEADu)) < kDeadShare) continue;
                 uint32_t d = hash2((int32_t)std::floor(x / 2000.0), (int32_t)std::floor(y / 2000.0), 0xD157u + (uint32_t)lat0 * 131u + (uint32_t)lon0);
-                emit(x, y, scen::LAMP_RESIDENTIAL, residential_color(rmix, unit(d)), 7.0f, uh, 0);
+                if (jp) { emit(x, y, kKindSecurity, unit(hash32(uh ^ 0x7Au)) < 0.8f ? 3 : 2, 6.0f, uh, 0); continue; }
+                const bool lantern = heritage && heritage_centre(lat0 + y / kDegLat, lon0 + x / kx) && unit(hash32(uh ^ 0x1A27u)) < 0.35f;
+                emit(x, y, lantern ? kKindLantern : scen::LAMP_RESIDENTIAL, lantern ? kColor2700 : residential_color(rmix, unit(d)), lantern ? 4.5f : 7.0f, uh, 0);
             }
         }
         // House and window light: porches, yards, lit windows along streets in built-up areas. Warm, dim, and
@@ -395,7 +520,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                 const uint8_t color = unit(hash32(mh ^ 0xC1u)) < rmix.hwy_hps ? 0 : 2;
                 for (int k = 0; k < 3; ++k) {
                     uint32_t kh = hash32(mh + 0x200u + (uint32_t)k);
-                    emit(px[0] + (unit(kh) - 0.5) * 60.0, py[0] + (unit(hash32(kh)) - 0.5) * 60.0, kKindMast, color, 25.0f, kh);
+                    emit(px[0] + (unit(kh) - 0.5) * 60.0, py[0] + (unit(hash32(kh)) - 0.5) * 60.0, kKindMast, color, 40.0f, kh);  // masts: 38-53 m
                 }
             }
         }
@@ -428,7 +553,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
             const double set = (unit(ch) < 0.5f ? -1.0 : 1.0) * (30.0 + 35.0 * unit(hash32(ch ^ 0x51u)));
             at(s, set, x, y);
             ch = hash32(ch + 1);
-            if (unit(ch) > 0.25f * opt.extras * (0.4f + value_noise(x / 1500.0, y / 1500.0, 0x10A7u))) continue;
+            if (unit(ch) > 0.25f * opt.extras * mix.lots * (0.4f + value_noise(x / 1500.0, y / 1500.0, 0x10A7u))) continue;
             const uint8_t color = unit(hash32(ch ^ 0xC01u)) < mix.res_hps ? 0 : unit(hash32(ch ^ 0xC02u)) < 0.4f ? 3 : 2;
             const int n = 3 + (int)(hash32(ch ^ 0x77u) % 5);
             for (int k = 0; k < n; ++k) {
