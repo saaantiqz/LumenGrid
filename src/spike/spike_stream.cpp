@@ -197,6 +197,7 @@ struct Cell {
     double fade_t0 = 0;
     bool dying = false;      // its tile was replaced or unloaded: freed a slice per frame, never shown again
     bool must_show = false;  // its instance was taken down for a brightness swap: shown again at once
+    bool hidden = false;     // instance made hidden: its tile is waiting to take over from the one it replaces
     int32_t live_pos = -1;   // index in g_live while it has an instance
     uint32_t held_n = 0;     // lights its instance holds
     uint8_t wk[kNumBands] = {};  // merge strip length (cells along the view) each band's file was written with
@@ -210,6 +211,46 @@ std::vector<int> g_live;
 size_t g_held = 0;       // lights held by all instances
 size_t g_src_bytes = 0;  // lamp data of all cells
 size_t g_fx_clean = 0;   // live cells checked in a row with nothing to update (pace_fx stops at g_live.size())
+// ---- X-Plane object calls, timed ----------------------------------------------------------------
+// X-Plane can hold an instance or object call for a long time while it loads its own scenery (1.1.2 flight
+// logs: frames of 0.4-1.7 s right after a tile came in, when a whole tile's lights changed in one frame).
+// Every call is timed. Once one blocks, or a frame's calls add up, this frame makes no more switches; and the
+// number of switches a frame may make follows what the calls have cost lately.
+constexpr int kSwitchesPerFrame = 48;
+constexpr double kXpBlockUs = 2000.0;  // a single call this slow: X-Plane is busy
+constexpr double kXpFrameUs = 2500.0;  // all object calls of one frame
+int g_switch_budget = 0;
+int g_switch_denied = 0;    // switches put off this frame (budget): the picture is not settled yet
+double g_xp_frame_us = 0;   // this frame's object calls
+double g_xp_cost_us = 10;   // recent cost of one call: rises at once, falls slowly
+bool g_xp_busy = false;     // this frame: no more switches
+struct XpStat { uint32_t n = 0, slow = 0; double us = 0, max = 0; };
+XpStat g_xps[4], g_xpf[4];  // create, destroy, position, unload: since the last status line / this frame
+const char* const kXpNames[4] = {"create", "destroy", "position", "unload"};
+void xp_note(int k, double t0) {
+    const double us = qpc_us() - t0;
+    for (XpStat* s : {&g_xps[k], &g_xpf[k]}) { ++s->n; s->us += us; s->max = std::max(s->max, us); if (us > kXpBlockUs) ++s->slow; }
+    g_xp_frame_us += us;
+    const double u = std::min(us, 5000.0);
+    g_xp_cost_us = u > g_xp_cost_us ? 0.5 * (g_xp_cost_us + u) : 0.98 * g_xp_cost_us + 0.02 * u;
+    if (us > kXpBlockUs || g_xp_frame_us > kXpFrameUs) g_xp_busy = true;
+    if (g_xp_busy) g_switch_budget = 0;
+}
+XPLMInstanceRef xp_create(XPLMObjectRef o, const char** drefs) { const double t = qpc_us(); XPLMInstanceRef i = XPLMCreateInstance(o, drefs); xp_note(0, t); return i; }
+void xp_destroy(XPLMInstanceRef i) { const double t = qpc_us(); XPLMDestroyInstance(i); xp_note(1, t); }
+void xp_pos(XPLMInstanceRef i, const XPLMDrawInfoDouble_t* p, const float* fx) { const double t = qpc_us(); XPLMInstanceSetPositionDouble(i, p, fx); xp_note(2, t); }
+void xp_unload(XPLMObjectRef o) { const double t = qpc_us(); XPLMUnloadObject(o); xp_note(3, t); }
+// Switches this frame may make: what ~2.5 ms of calls buys at the recent cost (a switch is ~2 calls), 1..48.
+int xp_switch_allowance() {
+    if (g_xp_busy) return 0;
+    return std::clamp((int)(kXpFrameUs / std::max(10.0, 2.0 * g_xp_cost_us)), 1, kSwitchesPerFrame);
+}
+void xp_frame_start() {
+    g_xp_frame_us = 0;
+    g_xp_busy = false;
+    for (XpStat& s : g_xpf) s = XpStat{};
+}
+
 void inst_made(int ci) {
     Cell& c = g_cells[ci];
     c.live_pos = (int32_t)g_live.size();
@@ -220,7 +261,7 @@ void inst_made(int ci) {
 void inst_drop(int ci) {
     Cell& c = g_cells[ci];
     if (!c.inst) return;
-    XPLMDestroyInstance(c.inst);
+    xp_destroy(c.inst);
     c.inst = nullptr;
     g_held -= c.held_n;
     c.held_n = 0;
@@ -244,6 +285,8 @@ struct Tile {
     std::shared_ptr<Tile> repl;  // the same tile being read again (new options, or finer levels): shown when ready
     double repl_t0 = 0;
     bool fresh = false;          // just swapped in: its first lights replace others, so they don't fade in
+    bool handing = false;        // replacement: everything it shows is loaded; its instances are being made, hidden
+    bool revealing = false;      // just took over: the sweep is still showing it (not walked meanwhile)
     double near_m = 0;
     std::shared_ptr<TileWork> work;
     Node root;
@@ -251,6 +294,13 @@ struct Tile {
     std::string dir;
 };
 std::map<std::pair<int, int>, Tile> g_tiles;
+struct Reveal {
+    struct Item { double lon; int cell; uint32_t gen; };
+    std::pair<int, int> tile{};
+    std::vector<Item> items;
+    size_t i = 0;
+};
+Reveal g_reveal;  // the one tile handover sweep in progress
 uint32_t g_tile_gen = 0;
 
 // ---- worker threads -----------------------------------------------------------------------------
@@ -764,7 +814,7 @@ void free_cell(int ci) {
     inst_drop(ci);
     Cell& c = g_cells[ci];
     for (auto& o : c.obj)
-        if (o) { XPLMUnloadObject(o); o = nullptr; ++g_unloads; }
+        if (o) { xp_unload(o); o = nullptr; ++g_unloads; }
     if (c.src) { g_src_bytes -= c.src->size() * sizeof(spike::LodLight); g_trash.push_back(std::move(c.src)); }
     c = Cell{};
     c.gen = g_cells[ci].gen + 1;
@@ -786,37 +836,49 @@ int alloc_cell() {
     return (int)g_cells.size() - 1;
 }
 
+void take_loaded(XPLMObjectRef obj, LoadRef* r);
+// Loads that came in while X-Plane was busy and would have swapped an instance: taken in a later frame.
+std::vector<std::pair<XPLMObjectRef, LoadRef*>> g_late_loads;
 void loaded_cb(XPLMObjectRef obj, void* ref) {
     LoadRef* r = (LoadRef*)ref;
     --g_loads_pending;
     g_prof_objload_us += qpc_us() - r->t_req;
     ++g_prof_objloads;
+    if (g_xp_busy && !g_sync_load && obj) { g_late_loads.push_back({obj, r}); return; }
+    take_loaded(obj, r);
+}
+void take_late_loads() {
+    size_t i = 0;
+    for (; i < g_late_loads.size() && !g_xp_busy; ++i) take_loaded(g_late_loads[i].first, g_late_loads[i].second);
+    g_late_loads.erase(g_late_loads.begin(), g_late_loads.begin() + i);
+}
+void take_loaded(XPLMObjectRef obj, LoadRef* r) {
     bool mine = r->cell >= 0 && r->cell < (int)g_cells.size() && g_cells[r->cell].alive && g_cells[r->cell].gen == r->gen;
     if (!obj) ++g_loads_failed;
-    else if (!mine) XPLMUnloadObject(obj);
+    else if (!mine) xp_unload(obj);
     else {
         Cell& c = g_cells[r->cell];
         const int b = r->band;
         if (r->wg != c.wg[b]) {  // finished after a brightness change: only a stand-in until the new file loads
-            if (c.obj[b]) XPLMUnloadObject(obj);
+            if (c.obj[b]) xp_unload(obj);
             else { c.obj[b] = obj; c.stale[b] = true; }
         } else {
             if (c.obj[b]) {  // swap in place of the older file: the new instance first, so no frame goes without it
                 if (c.cur == b && c.inst) {
                     const char* drefs[] = {kDuskDataref, kNightDataref, kFlickerDataref, nullptr};
-                    XPLMInstanceRef ni = XPLMCreateInstance(obj, drefs);
+                    XPLMInstanceRef ni = xp_create(obj, drefs);
                     if (ni) {
                         XPLMInstanceSetAutoShift(ni);
                         if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
-                        float fx[3] = {c.fade_step <= kFadeSteps ? g_fx[0] * c.fade_step / kFadeSteps : g_fx[0], g_fx[1], g_fx[2]};
-                        XPLMInstanceSetPositionDouble(ni, &c.pose, fx);
+                        float fx[3] = {c.hidden ? 0.0f : c.fade_step <= kFadeSteps ? g_fx[0] * c.fade_step / kFadeSteps : g_fx[0], g_fx[1], g_fx[2]};
+                        xp_pos(ni, &c.pose, fx);
                         inst_drop(r->cell);
                         c.inst = ni;
                         inst_made(r->cell);
                         if (c.fade_step > kFadeSteps) { c.ver_all = g_ver_all; c.ver_flick = g_ver_flick; }
                     } else { inst_drop(r->cell); c.cur = -1; c.must_show = true; }
                 }
-                XPLMUnloadObject(c.obj[b]);
+                xp_unload(c.obj[b]);
             }
             c.obj[b] = obj;
             c.stale[b] = false;
@@ -1021,11 +1083,8 @@ void deactivate(Node& n) {
 // Creating and taking down instances is X-Plane's slow part (a big detail switch made thousands in one frame,
 // and frames of 0.1-3 s when X-Plane was busy loading scenery). Each frame may make kSwitchesPerFrame changes;
 // the rest wait a frame and keep showing what they show, so nothing goes dark or doubles meanwhile.
-constexpr int kSwitchesPerFrame = 48;
 constexpr double kStaggerM = 25000.0;  // tiles further than this are walked every 4th frame
 constexpr double kWalkBudgetUs = 4000.0;
-int g_switch_budget = 0;
-int g_switch_denied = 0;  // switches put off this frame (budget): the picture is not settled yet
 int gate_band(Cell& c, int sb, bool force) {
     if (sb == c.cur || sb < 0 || force || g_sync_load || c.must_show) return sb;
     if (g_switch_budget > 0) { --g_switch_budget; return sb; }
@@ -1097,7 +1156,8 @@ bool cut_ready(const Node& n) {
 // no extra objects, at most kFadeSets instance updates per frame.
 std::vector<int> g_fading;
 
-void apply(Node& n, bool covered = false) {
+// hidden: instances are made invisible (a replacement tile getting ready); the sweep shows them.
+void apply(Node& n, bool covered = false, bool hidden = false) {
     Cell& c = g_cells[n.cell];
     int tgt = g_on ? c.tgt : -1;
     if (g_day_off && tgt >= 0) {  // daylight: no instances at all (every light would be hidden anyway)
@@ -1112,41 +1172,45 @@ void apply(Node& n, bool covered = false) {
         if (c.cur >= 0) {
             if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
             const char* drefs[] = {kDuskDataref, kNightDataref, kFlickerDataref, nullptr};
-            c.inst = XPLMCreateInstance(c.obj[c.cur], drefs);
+            c.inst = xp_create(c.obj[c.cur], drefs);
             inst_made(n.cell);
             c.must_show = false;
             XPLMInstanceSetAutoShift(c.inst);
-            const bool fade = !was && !covered && !kids_were && !g_sync_load && g_fx[0] > 0;
-            float fx[3] = {fade ? 0.0f : g_fx[0], g_fx[1], g_fx[2]};
+            const bool fade = !hidden && !was && !covered && !kids_were && !g_sync_load && g_fx[0] > 0;
+            float fx[3] = {fade || hidden ? 0.0f : g_fx[0], g_fx[1], g_fx[2]};
             c.fade_step = fade ? 0 : 255;
+            c.hidden = hidden;
             if (fade) { c.fade_t0 = qpc_us(); g_fading.push_back(n.cell); }
-            XPLMInstanceSetPositionDouble(c.inst, &c.pose, fx);
+            xp_pos(c.inst, &c.pose, fx);
             c.ver_all = g_ver_all;
             c.ver_flick = g_ver_flick;
         }
         ++g_swaps;
     }
     if (n.sub || n.kids_live) {  // one more pass after a merge, to take the children's instances away
-        for (Node& k : n.kids) apply(k, covered || was);
+        for (Node& k : n.kids) apply(k, covered || was, hidden);
         n.kids_live = n.sub;
     }
 }
 
 bool try_swap(Tile& t);
+void run_reveal();
 void select_lamps() {
     double t_sel0 = qpc_us();
     double cx = g_cx, cy = g_cy, cz = g_cz;
     g_load_reqs.clear();
     g_pose_budget = 150;
-    g_switch_budget = g_sync_load ? (1 << 30) : kSwitchesPerFrame;
+    g_switch_budget = g_sync_load ? (1 << 30) : xp_switch_allowance();
     g_switch_denied = 0;
+    take_late_loads();
+    run_reveal();
     g_radial_budget = g_sync_load ? 0 : 16;
     int swaps_left = g_sync_load ? (1 << 30) : 1;  // tile replacements taking over: one per frame
     int ti = 0;
     for (auto& [k, t] : g_tiles) {
         if (!g_sync_load && qpc_us() - t_sel0 > kWalkBudgetUs) g_switch_budget = 0;  // over time: all keep what they show
         if (t.repl && swaps_left > 0 && try_swap(t)) --swaps_left;
-        if (t.state != T_READY || t.root.cell < 0) continue;
+        if (t.state != T_READY || t.root.cell < 0 || t.revealing) continue;
         // Far tiles change slowly: each is walked every 4th frame (in turn), near ones every frame.
         ++ti;
         if (g_tune.stagger && !g_sync_load && !t.fresh && t.near_m > kStaggerM && ((g_frame + ti) & 3) != 0) continue;
@@ -1157,6 +1221,15 @@ void select_lamps() {
     }
     double t_walk = qpc_us();
     step_time(S_WALK, t_walk - t_sel0);
+    if (t_walk - t_sel0 > 50e3) {
+        std::string calls;
+        for (int k = 0; k < 4; ++k) {
+            char b[96];
+            std::snprintf(b, sizeof b, "%s %s %u (max %.1f ms, %u slow)", k ? "," : "", kXpNames[k], g_xpf[k].n, g_xpf[k].max / 1000, g_xpf[k].slow);
+            calls += b;
+        }
+        log("stream: slow frame: walk %.0f ms, of which X-Plane object calls %.0f ms:%s", (t_walk - t_sel0) / 1000, g_xp_frame_us / 1000, calls.c_str());
+    }
     std::sort(g_load_reqs.begin(), g_load_reqs.end(), [](const LoadReq& a, const LoadReq& b) { return a.prio < b.prio; });
     for (const LoadReq& r : g_load_reqs) {
         if (g_loads_pending >= kMaxInFlight) break;
@@ -1176,7 +1249,7 @@ void select_lamps() {
     double t_load = qpc_us();
     step_time(S_LOAD, t_load - t_walk);
     // Unload objects nobody needs any more (512 cells per frame, round robin).
-    for (int n = 0; n < 512 && !g_cells.empty(); ++n) {
+    for (int n = 0; n < 512 && !g_cells.empty() && (!g_xp_busy || g_sync_load); ++n) {
         int ci = (int)(g_unload_cursor++ % g_cells.size());
         Cell& c = g_cells[ci];
         if (!c.alive) continue;
@@ -1186,7 +1259,7 @@ void select_lamps() {
             bool keep = reach && std::abs(b - c.want) <= 1;
             if (c.level == 0 && b == c.want) keep = true;  // the tile's own object stays (cheap, far view)
             if (c.want < 0 && b == kNumBands - 1) keep = reach;  // prepared just past the horizon: keep, don't reload
-            if (!keep) { XPLMUnloadObject(c.obj[b]); c.obj[b] = nullptr; ++g_unloads; }
+            if (!keep) { xp_unload(c.obj[b]); c.obj[b] = nullptr; ++g_unloads; }
         }
     }
     step_time(S_UNLOAD, qpc_us() - t_load);
@@ -1202,18 +1275,24 @@ void destroy_all_instances() {
 
 // A tile going away (unloaded, or replaced by a new read): its shown lights go at once; its cells are freed a
 // slice per frame (reap_cells) and its tree on a worker.
-void retire_node(Node& root) {
+// keep_shown: cells still showing are listed there instead, and keep their instance until the sweep takes
+// it down (a tile handing over); every other cell is freed a slice per frame.
+void retire_node(Node& root, std::vector<int>* keep_shown = nullptr) {
     if (root.cell < 0 && root.kids.empty()) return;
     std::vector<Node*> st{&root};
     while (!st.empty()) {
         Node* n = st.back();
         st.pop_back();
         if (n->cell >= 0) {
-            inst_drop(n->cell);
             Cell& c = g_cells[n->cell];
-            c.cur = c.tgt = -1;
+            c.tgt = -1;
             c.dying = true;
-            g_dying.push_back(n->cell);
+            if (keep_shown && c.inst) keep_shown->push_back(n->cell);
+            else {
+                inst_drop(n->cell);
+                c.cur = -1;
+                g_dying.push_back(n->cell);
+            }
         }
         for (Node& k : n->kids) st.push_back(&k);
     }
@@ -1236,6 +1315,7 @@ void reap_cells() {
     int n = 0;
     while (!g_dying.empty()) {
         if ((++n & 31) == 0 && !g_sync_load && qpc_us() - t0 > 700.0) break;
+        if (g_xp_busy && !g_sync_load) break;
         int ci = g_dying.back();
         g_dying.pop_back();
         if (g_cells[ci].alive && g_cells[ci].dying) free_cell(ci);
@@ -1318,7 +1398,7 @@ Tile make_tile(int la, int lon, double d, int depth) {
     push_job(std::move(j));
     return t;
 }
-void retire_tile(Tile& t);
+void retire_tile(Tile& t, std::vector<int>* keep_shown = nullptr);
 
 void update_tiles() {
     if (!g_zones_resolved && g_airports_ready) resolve_zones();
@@ -1443,10 +1523,10 @@ void abort_setup(Tile& t) {
     t.work->setup_i = 0;
     g_purge_writes = true;
 }
-void retire_tile(Tile& t) {
+void retire_tile(Tile& t, std::vector<int>* keep_shown) {
     if (t.repl) { retire_tile(*t.repl); t.repl.reset(); }
     abort_setup(t);
-    retire_node(t.root);
+    retire_node(t.root, keep_shown);
     if (t.state == T_READY || t.state == T_SETUP) {
         Job j;
         j.type = J_DELETE_DIR;
@@ -1482,19 +1562,82 @@ void reload_all_tiles() {
 
 // A replacement takes over once all it would show is loaded (or after 60 s), in the same frame the old
 // tile's lights go: no gap, no double lights.
+// Everything the tile would show has its instance (made hidden while handing over).
+bool all_made(const Node& n) {
+    const Cell& c = g_cells[n.cell];
+    if (n.sub) {
+        for (const Node& k : n.kids)
+            if (!all_made(k)) return false;
+        return true;
+    }
+    if (c.near_m > g_vis_radius) return true;
+    return c.inst && (n.kids.empty() || !wants_sub(n, c));
+}
+void collect_shown(const Node& n, std::vector<Reveal::Item>& out) {
+    const Cell& c = g_cells[n.cell];
+    if (c.inst) out.push_back({c.lon, n.cell, c.gen});
+    if (n.sub || n.kids_live)
+        for (const Node& k : n.kids) collect_shown(k, out);
+}
+
+// The handover sweep: west to east across the tile, the new tile's instances are shown and the old one's
+// taken down, as many per frame as X-Plane allows (at most a thin strip is doubled or missing meanwhile).
+void run_reveal() {
+    Reveal& v = g_reveal;
+    if (v.items.empty()) return;
+    while (v.i < v.items.size()) {
+        if (g_xp_busy && !g_sync_load) return;
+        const Reveal::Item it = v.items[v.i++];
+        Cell& c = g_cells[it.cell];
+        if (c.gen != it.gen || !c.alive) continue;
+        if (c.dying) {  // the old tile's
+            inst_drop(it.cell);
+            c.cur = -1;
+            g_dying.push_back(it.cell);
+        } else if (c.inst && c.hidden) {
+            c.hidden = false;
+            if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
+            xp_pos(c.inst, &c.pose, g_fx);
+            c.ver_all = g_ver_all;
+            c.ver_flick = g_ver_flick;
+        }
+    }
+    auto t = g_tiles.find(v.tile);
+    if (t != g_tiles.end()) t->second.revealing = false;
+    v = Reveal{};
+}
+
+// A replacement tile takes over in three steps, so no frame makes a whole tile's worth of X-Plane calls (the
+// 1.1.2 freezes): it loads what it would show (deciding only); then its instances are made hidden, a few per
+// frame under the switch budget, while the old tile still shows; then the sweep shows it.
 bool try_swap(Tile& t) {
     Tile& r = *t.repl;
     bool go = r.state == T_EMPTY;
     if (r.state == T_READY && r.root.cell >= 0) {
         visit(r.root.cell, g_cx, g_cy, g_cz);
-        walk(r.root, g_cx, g_cy, g_cz);  // decides and loads what it would show; nothing is shown yet
-        go = cut_ready(r.root) || qpc_us() - t.repl_t0 > 60e6;
+        const int budget = g_switch_budget, denied = g_switch_denied;
+        if (!r.handing) g_switch_budget = 1 << 30;  // deciding only: no X-Plane calls, so no budget used
+        walk(r.root, g_cx, g_cy, g_cz);
+        if (!r.handing) { g_switch_budget = budget; g_switch_denied = denied; }
+        const double age = qpc_us() - t.repl_t0;
+        if (!r.handing && (cut_ready(r.root) || age > 60e6)) r.handing = true;
+        else if (r.handing) apply(r.root, true, true);
+        go = r.handing && (all_made(r.root) || age > 120e6);
     }
-    if (!go) return false;
+    if (!go || !g_reveal.items.empty() || (g_xp_busy && !g_sync_load)) return false;
+    Reveal v;
+    v.tile = {t.lat, t.lon};
+    if (r.state == T_READY && r.root.cell >= 0) collect_shown(r.root, v.items);
+    std::vector<int> old;
     std::shared_ptr<Tile> keep = std::move(t.repl);
-    retire_tile(t);
+    retire_tile(t, &old);
+    for (int ci : old) v.items.push_back({g_cells[ci].lon, ci, g_cells[ci].gen});
     t = std::move(*keep);
-    t.fresh = true;
+    t.handing = false;
+    std::stable_sort(v.items.begin(), v.items.end(), [](const Reveal::Item& a, const Reveal::Item& b) { return a.lon < b.lon; });
+    t.revealing = !v.items.empty();
+    g_reveal = std::move(v);
+    run_reveal();
     return true;
 }
 
@@ -1778,7 +1921,9 @@ XPLMCommandRef g_cmd_pause = nullptr, g_cmd_unpause = nullptr, g_cmd_shot = null
 // Nothing left to read, build, write, load, switch or fade.
 bool stream_idle() {
     // In daylight nothing is shown on purpose: switches held back then are not "still loading".
-    if (g_loads_pending > 0 || !g_load_reqs.empty() || !g_fading.empty() || !g_dying.empty() || (g_switch_denied > 0 && !g_day_off)) return false;
+    if (g_loads_pending > 0 || !g_load_reqs.empty() || !g_fading.empty() || !g_dying.empty() || !g_late_loads.empty() || !g_reveal.items.empty() ||
+        (g_switch_denied > 0 && !g_day_off))
+        return false;
     for (auto& [k, t] : g_tiles)
         if (t.repl || (t.state != T_READY && t.state != T_EMPTY)) return false;
     std::lock_guard<std::mutex> lk(g_mx);
@@ -2089,10 +2234,10 @@ void tick_fades() {
         Cell& c = g_cells[g_fading[i]];
         if (!c.alive || !c.inst || c.cur < 0 || c.fade_step > kFadeSteps) { g_fading[i] = g_fading.back(); g_fading.pop_back(); continue; }
         int step = std::min(kFadeSteps, (int)((now - c.fade_t0) / step_us) + 1);
-        if (step > c.fade_step && sets < kFadeSets) {
+        if (step > c.fade_step && sets < kFadeSets && !g_xp_busy) {
             c.fade_step = (uint8_t)step;
             float fx[3] = {g_fx[0] * step / kFadeSteps, g_fx[1], g_fx[2]};
-            XPLMInstanceSetPositionDouble(c.inst, &c.pose, fx);
+            xp_pos(c.inst, &c.pose, fx);
             ++sets;
             if (step == kFadeSteps) { c.fade_step = 255; c.ver_all = g_ver_all; c.ver_flick = g_ver_flick; g_fading[i] = g_fading.back(); g_fading.pop_back(); continue; }
         }
@@ -2108,13 +2253,13 @@ void pace_fx() {
     const int max_sets = g_sync_load ? 1 << 30 : 40;  // ~40 instance updates per frame: about 0.2-0.4 ms
     const size_t max_checks = g_sync_load ? N : 2048;
     int sets = 0;
-    for (size_t n = 0; n < max_checks && sets < max_sets && g_fx_clean < N; ++n) {
+    for (size_t n = 0; n < max_checks && sets < max_sets && g_fx_clean < N && (!g_xp_busy || g_sync_load); ++n) {
         Cell& c = g_cells[g_live[g_fx_cursor++ % N]];
         ++g_fx_clean;
-        if (c.cur < 0 || c.fade_step != 255) continue;  // fading in: tick_fades sets it
+        if (c.cur < 0 || c.fade_step != 255 || c.hidden) continue;  // fading in: tick_fades sets it; hidden: the sweep does
         if (c.ver_all == g_ver_all && (c.ver_flick == g_ver_flick || !c.flick[c.cur])) continue;
         if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
-        XPLMInstanceSetPositionDouble(c.inst, &c.pose, g_fx);
+        xp_pos(c.inst, &c.pose, g_fx);
         c.ver_all = g_ver_all;
         c.ver_flick = g_ver_flick;
         ++sets;
@@ -2212,6 +2357,7 @@ void update_tick();
 float loop_cb(float, float, int, void*) {
     double t_start = qpc_us();
     ++g_frame;
+    xp_frame_start();
     double cpu = plat::main_cpu_us();
     Sample s{};
     if (g_last_frame_qpc > 0 && cpu >= 0 && g_last_cpu_us >= 0) {
@@ -2335,7 +2481,16 @@ float loop_cb(float, float, int, void*) {
             std::snprintf(t, sizeof t, "%s%s %.0f/%.0f", k ? ", " : "", kStepNames[k], g_step_sum[k] / n, g_step_max[k]);
             steps += t;
         }
+        std::string calls;
+        for (int k = 0; k < 4; ++k) {
+            char t[96];
+            std::snprintf(t, sizeof t, "%s%s %u/%.0f/%.0f", k ? ", " : "", kXpNames[k], g_xps[k].n, g_xps[k].n ? g_xps[k].us / g_xps[k].n : 0.0, g_xps[k].max);
+            calls += t;
+            if (g_xps[k].slow) { std::snprintf(t, sizeof t, " (%u over 2 ms)", g_xps[k].slow); calls += t; }
+            g_xps[k] = XpStat{};
+        }
         log("stream: plugin time per frame avg/max us: %s | origin resets %zu, cells %zu", steps.c_str(), g_origin_resets, g_cells.size() - g_free_cells.size());
+        log("stream: X-Plane object calls n/avg/max us: %s", calls.c_str());
         for (int k = 0; k < kSteps; ++k) g_step_sum[k] = g_step_max[k] = 0;
         g_origin_resets = 0;
         g_win.clear();
