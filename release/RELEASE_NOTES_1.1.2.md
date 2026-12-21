@@ -38,6 +38,7 @@ Thanks to everyone who sent logs, screenshots and reports.
 **Faster**
 - **Fewer lights for X-Plane to draw** at Medium and Low quality (above), most in dense cities seen from low: New York about half the lights.
 - **No grids of big dots while loading**: an area stays dark until its own lights are in, then fades in.
+- **No line where the city gets less detailed**: far merged lights are a bit brighter so they match the near ones, and the change of detail is spread out instead of a straight line. New slider **Far lights brightness match** to tune it.
 - **Nothing drawn in daylight**: the lights are taken down after dawn and put back before dusk (before, hidden lights still cost ~2.7 ms per frame by day).
 - **Less work per frame**: far areas are checked less often, and nothing scans every light any more.
 - **No blink** when a setting changes: the new lights appear before the old ones go.

@@ -126,6 +126,11 @@ Changes apply on their own about a second after you stop moving a slider.
                            one, for slower PCs (far cities look a bit
                            grainier and shift a little when you turn or
                            zoom). Ultra: more lights, for strong PCs
+- Far lights brightness match  0-0.60 (default 0.25): far lights are
+                           merged into fewer, brighter ones. Raise it if
+                           you see a line where the city looks darker
+                           further away; lower it if far away looks too
+                           bright. 0 = off
 - Highway traffic, House lights, Car parks and junction masts: 0-200 %
 - Dimmer at high altitude  0-70 %: lights get a bit softer as you climb
                            (in steps at 2,000 / 4,500 / 7,000 m). Off = 0
@@ -170,6 +175,7 @@ It is also read at every start. Lines (missing lines keep the default):
   late_night 1         0 = all lamps stay on all night
   fps_target 0         0 = FPS guard off, or 15 - 120
   quality 2            0 Low, 1 Medium, 2 High, 3 Ultra
+  merge_boost 0.25     0 - 0.6    (far lights brightness match)
   off_near -           airports without LumenGrid lights, e.g. EGLL KJFK:8
 
 DAY AND NIGHT

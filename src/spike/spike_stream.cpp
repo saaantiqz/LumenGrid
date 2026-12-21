@@ -2479,7 +2479,7 @@ bool clipboard_get(std::string& out) { return plat::clipboard_get(out); }
 XPWidgetID g_swin = nullptr, g_status = nullptr, g_preset_name = nullptr, g_save_name = nullptr;
 XPWidgetID g_sl_bright, g_sl_range, g_sl_traffic, g_sl_houses, g_sl_extras, g_v_bright, g_v_range, g_v_traffic, g_v_houses, g_v_extras;
 XPWidgetID g_cb_update = nullptr;
-XPWidgetID g_sl_quality = nullptr, g_v_quality = nullptr;
+XPWidgetID g_sl_quality = nullptr, g_v_quality = nullptr, g_sl_boost = nullptr, g_v_boost = nullptr;
 XPWidgetID g_sl_color, g_v_color, g_sl_fps, g_v_fps, g_sl_altdim, g_v_altdim, g_cb_night, g_tf_off, g_bt_off, g_bt_report, g_progress, g_progress2;
 XPWidgetID g_rb_mw[3], g_rb_cr[3], g_cb_fade, g_bt_apply, g_bt_prev, g_bt_next, g_bt_load, g_bt_save, g_bt_copy, g_bt_paste, g_bt_folder, g_bt_rescan;
 Settings g_ui;  // what the window shows; applied on its own ~1 s after the last change (distance and fade at once)
@@ -2489,7 +2489,7 @@ constexpr int kRangeHorizon = kRangeMaxKm;  // slider end: "to the horizon"
 void set_status(const char* msg) { if (g_status) XPSetWidgetDescriptor(g_status, msg); }
 bool ui_pending() {
     return !(g_ui.opt == g_set.opt) || std::fabs(g_ui.bright - g_set.bright) > 1e-3f || std::fabs(g_ui.color - g_set.color) > 1e-3f ||
-           std::fabs(g_ui.alt_dim - g_set.alt_dim) > 1e-3f || g_ui.quality != g_set.quality;
+           std::fabs(g_ui.alt_dim - g_set.alt_dim) > 1e-3f || g_ui.quality != g_set.quality || std::fabs(g_ui.merge_boost - g_set.merge_boost) > 1e-3f;
 }
 // The settings as the window shows them: the slider values that wait to be applied, the rest as applied.
 Settings ui_settings() {
@@ -2499,6 +2499,7 @@ Settings ui_settings() {
     s.color = g_ui.color;
     s.alt_dim = g_ui.alt_dim;
     s.quality = g_ui.quality;
+    s.merge_boost = g_ui.merge_boost;
     return s;
 }
 void make_bug_report();
@@ -2506,6 +2507,8 @@ void ui_values() {
     char b[64];
     std::snprintf(b, sizeof b, "%.0f %%", g_ui.bright * 100); XPSetWidgetDescriptor(g_v_bright, b);
     XPSetWidgetDescriptor(g_v_quality, spike::quality_name(g_ui.quality));
+    if (g_ui.merge_boost > 0.005f) std::snprintf(b, sizeof b, "%.2f", g_ui.merge_boost); else std::snprintf(b, sizeof b, "off");
+    XPSetWidgetDescriptor(g_v_boost, b);
     if (g_ui.range_km) std::snprintf(b, sizeof b, "%d km", g_ui.range_km); else std::snprintf(b, sizeof b, "horizon");
     XPSetWidgetDescriptor(g_v_range, b);
     std::snprintf(b, sizeof b, "%.0f %%", g_ui.opt.traffic * 100); XPSetWidgetDescriptor(g_v_traffic, b);
@@ -2529,6 +2532,7 @@ void sync_settings_ui() {
     g_ui = g_set;
     XPSetWidgetProperty(g_sl_bright, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.bright * 100));
     XPSetWidgetProperty(g_sl_quality, xpProperty_ScrollBarSliderPosition, g_ui.quality);
+    XPSetWidgetProperty(g_sl_boost, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.merge_boost * 100));
     XPSetWidgetProperty(g_sl_range, xpProperty_ScrollBarSliderPosition, g_ui.range_km ? g_ui.range_km : kRangeHorizon);
     XPSetWidgetProperty(g_sl_traffic, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.opt.traffic * 100));
     XPSetWidgetProperty(g_sl_houses, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.opt.houses * 100));
@@ -2555,6 +2559,7 @@ int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
         g_ui_changed_at = qpc_us();
         if (w == g_sl_bright) g_ui.bright = v / 100.0f;
         else if (w == g_sl_quality) g_ui.quality = std::clamp((int)v, 0, 3);
+        else if (w == g_sl_boost) g_ui.merge_boost = std::clamp(v, 0, 60) / 100.0f;
         else if (w == g_sl_traffic) g_ui.opt.traffic = v / 100.0f;
         else if (w == g_sl_houses) g_ui.opt.houses = v / 100.0f;
         else if (w == g_sl_extras) g_ui.opt.extras = v / 100.0f;
@@ -2767,7 +2772,7 @@ void settings_fallback();
 void show_settings() {
     log("stream: settings: opening (window %s)", g_swin ? "exists" : "new");
     if (!g_swin) {
-        const int W = 520, H = 734;
+        const int W = 520, H = 762;
         int x0, y0;
         fit_window(target_screen("settings"), W, H, x0, y0);
         g_swin = XPCreateWidget(x0, y0, x0 + W, y0 - H, 1, "LumenGrid settings", 1, nullptr, xpWidgetClass_MainWindow);
@@ -2799,6 +2804,7 @@ void show_settings() {
         };
         slider("Brightness / dot size", 25, 200, g_sl_bright, g_v_bright);
         slider("Quality (far lights merged)", 0, 3, g_sl_quality, g_v_quality);
+        slider("Far lights brightness match", 0, 60, g_sl_boost, g_v_boost);
         slider("Lamp colour (orange - white)", 0, 200, g_sl_color, g_v_color);
         slider("Distance (right = horizon)", kRangeMinKm, kRangeHorizon, g_sl_range, g_v_range);
         slider("FPS guard (left = off)", 10, 120, g_sl_fps, g_v_fps);
