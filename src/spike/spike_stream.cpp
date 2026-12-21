@@ -119,6 +119,7 @@ constexpr double kNightStartH = 0.5, kNightEndH = 5.0;              // local tim
 constexpr double kFlickerCycleS = 40.0;
 std::atomic<float> g_cd_scale{1.0f};  // light size option, read by the workers when writing light files
 std::atomic<float> g_color{0.0f};     // lamp colour option (-1 orange .. 1 white), read by the workers too
+std::atomic<int> g_write_night{0};    // late-night state the workers write (-1: both, switched by animation)
 constexpr double kDuskStartDeg = 1.5, kDuskFullDeg = -3.0;  // sun elevation: first lamps on, all on
 
 // ---- small helpers ------------------------------------------------------------------------------
@@ -185,9 +186,42 @@ struct Cell {
     double fade_t0 = 0;
     bool dying = false;      // its tile was replaced or unloaded: freed a slice per frame, never shown again
     bool must_show = false;  // its instance was taken down for a brightness swap: shown again at once
+    int32_t live_pos = -1;   // index in g_live while it has an instance
+    uint32_t held_n = 0;     // lights its instance holds
+    uint8_t wk[kNumBands] = {};  // merge strip length (cells along the view) each band's file was written with
+    uint8_t ws[kNumBands] = {};  // and the strip direction step
 };
 std::vector<Cell> g_cells;
 std::vector<int> g_free_cells;
+// Cells with an instance, so per-frame work and counts never scan every cell (1.1.2: up to 3 million cells,
+// and the 10 s status line scanned them all twice).
+std::vector<int> g_live;
+size_t g_held = 0;       // lights held by all instances
+size_t g_src_bytes = 0;  // lamp data of all cells
+size_t g_fx_clean = 0;   // live cells checked in a row with nothing to update (pace_fx stops at g_live.size())
+void inst_made(int ci) {
+    Cell& c = g_cells[ci];
+    c.live_pos = (int32_t)g_live.size();
+    g_live.push_back(ci);
+    c.held_n = c.cur >= 0 ? c.lights[c.cur] : 0;
+    g_held += c.held_n;
+}
+void inst_drop(int ci) {
+    Cell& c = g_cells[ci];
+    if (!c.inst) return;
+    XPLMDestroyInstance(c.inst);
+    c.inst = nullptr;
+    g_held -= c.held_n;
+    c.held_n = 0;
+    if (c.live_pos >= 0 && c.live_pos < (int32_t)g_live.size() && g_live[c.live_pos] == ci) {
+        const int last = g_live.back();
+        g_live[c.live_pos] = last;
+        g_cells[last].live_pos = c.live_pos;
+        g_live.pop_back();
+        if (g_fx_clean < g_live.size()) g_fx_clean = 0;  // order changed mid-sweep: sweep again
+    }
+    c.live_pos = -1;
+}
 
 enum TileState { T_QUEUED, T_READING, T_PROBE, T_BUILDING, T_SETUP, T_READY, T_EMPTY };
 struct Node { int cell = -1; bool sub = false, kids_live = false; std::vector<Node> kids; };  // kids_live: a child may still show something
@@ -222,6 +256,8 @@ struct Job {
     lamps::NightPolicy night{};
     std::string path;
     uint16_t wgen = 0;  // WRITE: light-file generation
+    uint8_t rk = 1;     // WRITE: merge strip length along the view (cells), 1 = square cells
+    float rang = 0;     // WRITE: strip direction (radians, cell frame)
     std::shared_ptr<const void> trash;  // FREE: big data to let go of on a worker, not on X-Plane's main thread
     // results
     bool ok = false;
@@ -429,7 +465,10 @@ void job_write(Job& j) {
     const Lights& in = *j.src;
     Lights merged;
     const Lights* use = &in;
-    if (j.cell_m > 0) { merged = spike::merge_lights(in, j.cell_m); use = &merged; }
+    if (j.cell_m > 0) {
+        merged = j.rk > 1 ? spike::merge_lights_aniso(in, j.cell_m, j.rk, j.rang) : spike::merge_lights(in, j.cell_m);
+        use = &merged;
+    }
     else {  // nearest band: X-Plane's own cars and buildings are there, so leave out far-only traffic and lots
         for (const auto& l : in) if (!l.far_only) merged.push_back(l);
         use = &merged;
@@ -441,7 +480,8 @@ void job_write(Job& j) {
     std::vector<spike::LodLevel> one = {{j.lod_near, 1000000, *use}};
     spike::LightFx fx;
     fx.dusk_dataref = kDuskDataref;
-    fx.night_dataref = kNightDataref;
+    fx.night_state = g_write_night.load();
+    fx.night_dataref = fx.night_state < 0 ? kNightDataref : nullptr;
     fx.flicker_dataref = kFlickerDataref;
     fx.night_off = j.night.off;
     // Late at night (00:30-05:00) roads empty and households sleep, everywhere: most traffic and about half
@@ -561,6 +601,24 @@ inline void step_time(int k, double us) { g_step_sum[k] += us; g_step_max[k] = s
 XPLMMenuID g_menu = nullptr;
 int g_mi_on = 0, g_mi_off = 0;
 bool g_on = true;
+// 1.1.2 efficiency switches (all on; the benchmark suite turns them off one by one to measure each).
+struct Tune {
+    bool stagger = true;       // far tiles walked every 4th frame
+    bool day_off = true;       // no instances in daylight
+    bool static_night = true;  // late-night state written into the files (no hidden copies, no night animation)
+    bool radial = true;        // lights overlapping on screen merged along the view (quality setting)
+};
+Tune g_tune;
+bool g_day_off = false;            // daylight: instances taken down
+spike::QualitySpec g_qspec = spike::quality_spec(2);
+int g_quality = 2;
+double g_dbeta = 0;  // vertical screen angle merged along the view (radians); 0 = off
+XPLMDataRef dr_paused = nullptr, dr_fov = nullptr, dr_win_w = nullptr, dr_win_h = nullptr, dr_vis = nullptr, dr_zulu_w = nullptr, dr_vr = nullptr;
+int g_radial_budget = 0;  // merge-strip rewrites left this frame
+void set_quality(int q) {
+    g_quality = std::clamp(q, 0, 3);
+    g_qspec = spike::quality_spec(g_quality);
+}
 double g_cam_lat = 0, g_cam_lon = 0, g_cam_alt = 0, g_radius = kMinRadiusM, g_vis_radius = kMinRadiusM;
 double g_ref_x = NAN, g_ref_y = 0, g_ref_z = 0;
 double g_last_tile_update = 0;
@@ -581,6 +639,10 @@ size_t g_loads_done = 0, g_unloads = 0, g_writes_done = 0, g_swaps = 0, g_tiles_
 double g_probe_ms = 0;
 
 struct LoadRef { int cell; uint32_t gen; int band; uint16_t wg; double t_req; };
+// Fade-in steps (see tick_fades).
+constexpr int kFadeSteps = 4, kFadeSets = 48;
+constexpr double kFadeS = 1.6;
+XPLMDrawInfoDouble_t cell_pose(const Cell& c);
 // Light-file generation: bumped when the brightness changes, so every band is written again under a new name
 // (X-Plane keeps loaded objects by path) and swapped in place while the old one stays on screen.
 uint16_t g_wgen = 0;
@@ -597,11 +659,11 @@ std::vector<std::shared_ptr<const void>> g_trash;
 std::vector<int> g_dying;    // cells of replaced or unloaded tiles, freed a slice per frame
 bool g_purge_writes = false;  // drop queued light-file writes of dying cells
 void free_cell(int ci) {
+    inst_drop(ci);
     Cell& c = g_cells[ci];
-    if (c.inst) { XPLMDestroyInstance(c.inst); c.inst = nullptr; }
     for (auto& o : c.obj)
         if (o) { XPLMUnloadObject(o); o = nullptr; ++g_unloads; }
-    if (c.src) g_trash.push_back(std::move(c.src));
+    if (c.src) { g_src_bytes -= c.src->size() * sizeof(spike::LodLight); g_trash.push_back(std::move(c.src)); }
     c = Cell{};
     c.gen = g_cells[ci].gen + 1;
     g_free_cells.push_back(ci);
@@ -637,8 +699,21 @@ void loaded_cb(XPLMObjectRef obj, void* ref) {
             if (c.obj[b]) XPLMUnloadObject(obj);
             else { c.obj[b] = obj; c.stale[b] = true; }
         } else {
-            if (c.obj[b]) {  // swap in place of the older brightness
-                if (c.cur == b && c.inst) { XPLMDestroyInstance(c.inst); c.inst = nullptr; c.cur = -1; c.must_show = true; }
+            if (c.obj[b]) {  // swap in place of the older file: the new instance first, so no frame goes without it
+                if (c.cur == b && c.inst) {
+                    const char* drefs[] = {kDuskDataref, kNightDataref, kFlickerDataref, nullptr};
+                    XPLMInstanceRef ni = XPLMCreateInstance(obj, drefs);
+                    if (ni) {
+                        XPLMInstanceSetAutoShift(ni);
+                        if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
+                        float fx[3] = {c.fade_step <= kFadeSteps ? g_fx[0] * c.fade_step / kFadeSteps : g_fx[0], g_fx[1], g_fx[2]};
+                        XPLMInstanceSetPositionDouble(ni, &c.pose, fx);
+                        inst_drop(r->cell);
+                        c.inst = ni;
+                        inst_made(r->cell);
+                        if (c.fade_step > kFadeSteps) { c.ver_all = g_ver_all; c.ver_flick = g_ver_flick; }
+                    } else { inst_drop(r->cell); c.cur = -1; c.must_show = true; }
+                }
                 XPLMUnloadObject(c.obj[b]);
             }
             c.obj[b] = obj;
@@ -709,6 +784,28 @@ int want_band(const Cell& c) {
     return hi;
 }
 
+// Merge strips along the view (quality setting): strip length k (cells) and direction step for cell c's band
+// with merge cells of cell_m, keeping the current (cur_k, cur_s) unless the view has clearly moved on.
+double cam_angle(const Cell& c) {  // direction from the cell to the camera in the cell's frame (x east, z south)
+    const double p1 = c.lat * geo::kDeg, p2 = g_cam_lat * geo::kDeg, dl = (g_cam_lon - c.lon) * geo::kDeg;
+    const double brg = std::atan2(std::sin(dl) * std::cos(p2), std::cos(p1) * std::sin(p2) - std::sin(p1) * std::cos(p2) * std::cos(dl));
+    return std::atan2(-std::cos(brg), std::sin(brg));
+}
+// Merge cell of band b for cell c: the band's cell, or the coarser pre-merge its lights already have (far pieces
+// keep lights pre-merged at 1/40 of their size), times the quality's scale. 0: every lamp (nearest band).
+float band_cell(const Cell& c, int b) {
+    if (b <= 0) return 0.0f;
+    return std::max(kBands[b].cell_m, c.premerge) * g_qspec.hscale;
+}
+void radial_for(const Cell& c, float cell_m, int cur_k, int cur_s, int& k, int& sec) {
+    k = 1;
+    sec = 0;
+    if (!g_tune.radial || g_dbeta <= 0) return;
+    const double rho = std::max(1.0, c.near_m + 0.5 * c.radius);
+    k = spike::radial_k(spike::radial_ratio(g_dbeta, rho, g_cam_alt - c.h, cell_m), cur_k ? cur_k : 1, g_qspec.kmax);
+    if (k > 1) sec = spike::radial_sector(cam_angle(c), cur_k > 1 ? cur_s : -1);
+}
+
 // Make band b of cell ci available: write its file (worker), then load it (nearest first).
 void ensure(int ci, int b) {
     Cell& c = g_cells[ci];
@@ -722,15 +819,22 @@ void ensure(int ci, int b) {
         j.gen = c.gen;
         j.band = b;
         j.src = c.src;
-        j.cell_m = kBands[b].cell_m > c.premerge ? kBands[b].cell_m : 0.0f;
+        const float cell = band_cell(c, b);
+        int k = 1, sec = 0;
+        if (cell > 0) radial_for(c, cell, c.wk[b], c.ws[b], k, sec);
+        j.cell_m = (k > 1 || cell > c.premerge * 1.001f) ? cell : 0.0f;  // else: the pre-merged lights as they are
+        c.wk[b] = (uint8_t)k;
+        c.ws[b] = (uint8_t)sec;
+        j.rk = (uint8_t)k;
+        j.rang = (float)spike::sector_angle(sec);
         // Within ~4 km: the closest ring belongs to X-Plane's own lamps. X-Plane switches a whole object by the
         // distance to its centre, so a block only appears once even its nearest lamp is past X-Plane's range
         // (centre distance 750 m + the block's radius); otherwise its near side doubled X-Plane's lamps.
         j.lod_near = b <= 1 ? kXpLampLodM + (float)c.radius : 0.0f;
         j.night = lamps::night_policy(c.lat, c.lon);
-        j.wgen = c.wg[b] = g_wgen;
+        j.wgen = c.wg[b] = (uint16_t)(c.wg[b] + 1);  // every rewrite gets a new name (X-Plane keeps objects by path)
         char suffix[24];
-        band_suffix(suffix, sizeof suffix, b, g_wgen);
+        band_suffix(suffix, sizeof suffix, b, j.wgen);
         j.path = g_gen_dir + c.path + suffix;
         push_job(std::move(j));
     } else if (c.fstate[b] == 2 && (!c.obj[b] || c.stale[b]) && !c.loading[b]) {
@@ -750,6 +854,22 @@ int show_band(const Cell& c) {
     return -1;
 }
 
+// The view moved on (direction or steepness): the band in use is written again with new strips; the old file
+// stays on screen until the new one is loaded, then they swap in one frame (loaded_cb).
+void radial_check(int ci) {
+    Cell& c = g_cells[ci];
+    const int b = c.want;
+    if (b < 0 || c.fstate[b] != 2 || c.wk[b] == 0) return;
+    const float cell = band_cell(c, b);
+    if (cell <= 0) return;
+    int k, sec;
+    radial_for(c, cell, c.wk[b], c.ws[b], k, sec);
+    if (k == c.wk[b] && (k <= 1 || sec == c.ws[b])) return;
+    --g_radial_budget;
+    c.fstate[b] = 0;
+    if (c.obj[b]) c.stale[b] = true;
+}
+
 void visit(int ci, double cx, double cy, double cz) {
     Cell& c = g_cells[ci];
     cell_near(c, cx, cy, cz);
@@ -759,6 +879,8 @@ void visit(int ci, double cx, double cy, double cz) {
         return;
     }
     c.want = want_band(c);
+    // Every 16th walk of its tile (far tiles are walked every 4th frame, so frame/4 keeps every cell in turn).
+    if (g_radial_budget > 0 && ((ci + (g_frame >> 2)) & 15) == 0) radial_check(ci);
     ensure(ci, c.want);
     if (c.want > 0 && c.near_m < kBands[c.want - 1].far_m * 1.2) ensure(ci, c.want - 1);
 }
@@ -779,6 +901,7 @@ void deactivate(Node& n) {
 // and frames of 0.1-3 s when X-Plane was busy loading scenery). Each frame may make kSwitchesPerFrame changes;
 // the rest wait a frame and keep showing what they show, so nothing goes dark or doubles meanwhile.
 constexpr int kSwitchesPerFrame = 48;
+constexpr double kStaggerM = 25000.0;  // tiles further than this are walked every 4th frame
 constexpr double kWalkBudgetUs = 4000.0;
 int g_switch_budget = 0;
 int g_switch_denied = 0;  // switches put off this frame (budget): the picture is not settled yet
@@ -847,21 +970,25 @@ bool cut_ready(const Node& n) {
 // Fade-in: lights that appear where nothing was shown (a new tile or block, not a switch between levels of
 // detail) come on in kFadeSteps quarters over kFadeS instead of all at once. Per-instance dusk values only:
 // no extra objects, at most kFadeSets instance updates per frame.
-constexpr int kFadeSteps = 4, kFadeSets = 48;
-constexpr double kFadeS = 1.6;
 std::vector<int> g_fading;
 
 void apply(Node& n, bool covered = false) {
     Cell& c = g_cells[n.cell];
     int tgt = g_on ? c.tgt : -1;
+    if (g_day_off && tgt >= 0) {  // daylight: no instances at all (every light would be hidden anyway)
+        if (c.cur < 0 || g_sync_load) tgt = -1;
+        else if (g_switch_budget > 0) { --g_switch_budget; tgt = -1; }
+        else tgt = c.cur;  // taken down over a few frames, not all in one
+    }
     const bool was = c.cur >= 0, kids_were = n.kids_live;
     if (tgt != c.cur) {
-        if (c.inst) { XPLMDestroyInstance(c.inst); c.inst = nullptr; }
+        inst_drop(n.cell);
         c.cur = tgt;
         if (c.cur >= 0) {
             if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
             const char* drefs[] = {kDuskDataref, kNightDataref, kFlickerDataref, nullptr};
             c.inst = XPLMCreateInstance(c.obj[c.cur], drefs);
+            inst_made(n.cell);
             c.must_show = false;
             XPLMInstanceSetAutoShift(c.inst);
             const bool fade = !was && !covered && !kids_were && !g_sync_load && g_fx[0] > 0;
@@ -888,11 +1015,16 @@ void select_lamps() {
     g_pose_budget = 150;
     g_switch_budget = g_sync_load ? (1 << 30) : kSwitchesPerFrame;
     g_switch_denied = 0;
+    g_radial_budget = g_sync_load ? 0 : 16;
     int swaps_left = g_sync_load ? (1 << 30) : 1;  // tile replacements taking over: one per frame
+    int ti = 0;
     for (auto& [k, t] : g_tiles) {
         if (!g_sync_load && qpc_us() - t_sel0 > kWalkBudgetUs) g_switch_budget = 0;  // over time: all keep what they show
         if (t.repl && swaps_left > 0 && try_swap(t)) --swaps_left;
         if (t.state != T_READY || t.root.cell < 0) continue;
+        // Far tiles change slowly: each is walked every 4th frame (in turn), near ones every frame.
+        ++ti;
+        if (g_tune.stagger && !g_sync_load && !t.fresh && t.near_m > kStaggerM && ((g_frame + ti) & 3) != 0) continue;
         visit(t.root.cell, cx, cy, cz);
         walk(t.root, cx, cy, cz, t.fresh);  // just swapped in: shows everything it has now, whatever the budget
         apply(t.root, t.fresh);
@@ -936,8 +1068,11 @@ void select_lamps() {
 }
 
 void destroy_all_instances() {
-    for (auto& c : g_cells)
-        if (c.inst) { XPLMDestroyInstance(c.inst); c.inst = nullptr; c.cur = -1; }
+    while (!g_live.empty()) {
+        const int ci = g_live.back();
+        inst_drop(ci);
+        g_cells[ci].cur = -1;
+    }
 }
 
 // A tile going away (unloaded, or replaced by a new read): its shown lights go at once; its cells are freed a
@@ -949,8 +1084,8 @@ void retire_node(Node& root) {
         Node* n = st.back();
         st.pop_back();
         if (n->cell >= 0) {
+            inst_drop(n->cell);
             Cell& c = g_cells[n->cell];
-            if (c.inst) { XPLMDestroyInstance(c.inst); c.inst = nullptr; }
             c.cur = c.tgt = -1;
             c.dying = true;
             g_dying.push_back(n->cell);
@@ -1073,6 +1208,22 @@ void update_tiles() {
             g_guard.limit_km > 0 ? ", shortened by the FPS guard" : g_range_km > 0 ? ", distance set in settings" : "");
     g_vis_radius = rr.vis;
     g_radius = rr.load;
+    // Screen pixel size for the quality merge: X-Plane's horizontal field of view over the window width (zoom
+    // included); a headset: ~100 degrees over ~2,000 pixels per eye.
+    {
+        XPLMCameraPosition_t cp;
+        XPLMReadCameraPosition(&cp);
+        const bool vr = dr_vr && XPLMGetDatai(dr_vr) != 0;
+        const double fov = dr_fov ? std::clamp((double)XPLMGetDataf(dr_fov), 20.0, 170.0) : 60.0;
+        const int W = dr_win_w ? XPLMGetDatai(dr_win_w) : 1920;
+        const double px = vr ? 100.0 * geo::kDeg / 2000.0 : fov * geo::kDeg / std::max(0.2f, cp.zoom) / std::max(640, W);
+        const double db = g_tune.radial ? g_qspec.px * px : 0.0;
+        if (std::fabs(db - g_dbeta) > 0.05 * std::max(db, 1e-9)) {
+            log("stream: quality %s: lights within %.1f px of each other along the view are merged (field of view %.0f deg, %d px wide%s)",
+                spike::quality_name(g_quality), g_qspec.px, fov, W, vr ? ", headset" : "");
+            g_dbeta = db;
+        }
+    }
     // Poles: tiles stop at 89 N / -90 S; near them every longitude is close, so the whole ring is scanned.
     double coslat = std::max(0.02, std::cos(std::min(89.0, std::fabs(g_cam_lat)) * geo::kDeg));
     double reach = g_radius + (g_ahead_ok ? kAheadMaxM : 0.0);
@@ -1130,6 +1281,7 @@ bool finish_tile_build(Tile& t, double budget_us) {
         c.h = cb.h;
         c.radius = cb.radius;
         c.src = cb.src;
+        if (c.src) g_src_bytes += c.src->size() * sizeof(spike::LodLight);
         c.path = t.dir + plat::kSep + cb.name;
         c.stamp = g_frame;
         cell_of[i] = ci;
@@ -1232,7 +1384,7 @@ void refresh_light_files() {
             if (c.obj[b]) c.stale[b] = true;
         }
     }
-    log("stream: brightness changed - rewriting light files (generation %u)", (unsigned)g_wgen);
+    log("stream: light files written again (generation %u): brightness, colour, quality or late-night state changed", (unsigned)g_wgen);
 }
 
 // Every tile, replacements being read included.
@@ -1385,14 +1537,13 @@ std::string summarize(const char* label, const std::vector<Sample>& s) {
 }
 
 size_t held_lights(size_t per_level[kNumLevels] = nullptr, size_t inst_level[kNumLevels] = nullptr) {
-    size_t n = 0;
-    for (auto& c : g_cells) {
-        if (!c.alive || !c.inst || c.cur < 0) continue;
-        n += c.lights[c.cur];
-        if (per_level) per_level[c.level] += c.lights[c.cur];
+    if (!per_level && !inst_level) return g_held;
+    for (int ci : g_live) {
+        const Cell& c = g_cells[ci];
+        if (per_level) per_level[c.level] += c.held_n;
         if (inst_level) ++inst_level[c.level];
     }
-    return n;
+    return g_held;
 }
 
 struct Bench { bool running = false; int step = 0; double t0 = 0; std::vector<Sample> acc; std::vector<float> p50[2], p95[2], held[2], plug[2]; };
@@ -1462,10 +1613,20 @@ const Scene kScenes[] = {
     {"EDDF_approach_day", 50.082, 8.766, 900, 249, -3, 13.0, 80},       // the same view at 13:00 (lights hidden)
 };
 constexpr int kNumScenes = (int)(sizeof kScenes / sizeof kScenes[0]);
+// Each scene is measured with every variant: "new" (all 1.1.2 efficiency switches on), "before" (all off: the
+// checkpoint's light files and behaviour), "no_merge" (all on but the merge along the view).
+struct Variant { const char* name; Tune t; };
+const Variant kVariants[] = {
+    {"new", {true, true, true, true}},
+    {"before", {false, false, false, false}},
+    {"no_merge", {true, true, true, false}},
+};
+constexpr int kNumVariants = (int)(sizeof kVariants / sizeof kVariants[0]);
+constexpr int kRounds = 4;  // per variant: OFF, ON, OFF, ON
 enum { SU_PLACE, SU_ARRIVE, SU_LOAD, SU_ROUND, SU_SHOT };
 struct Suite {
     bool running = false, cam = false;
-    int scene = 0, phase = SU_PLACE, round = 0, next_after_shot = 0;
+    int scene = 0, phase = SU_PLACE, round = 0, next_after_shot = 0, variant = 0;
     double t0 = 0, t_place = 0, t_arrive = 0, t_meas = 0, t_check = 0, t_stable = 0;
     size_t held_last = 0;
     std::vector<Sample> acc;
@@ -1485,7 +1646,6 @@ Suite g_suite;
 std::vector<std::string> g_suite_csv;
 double g_scenery_msg_t = 0;  // when X-Plane last said it finished loading scenery (preload starts there)
 double g_await_idle_t = 0;   // > 0: log once when everything is loaded after this scenery load
-XPLMDataRef dr_paused = nullptr, dr_fov = nullptr, dr_win_w = nullptr, dr_win_h = nullptr, dr_vis = nullptr, dr_zulu_w = nullptr;
 XPLMCommandRef g_cmd_pause = nullptr, g_cmd_unpause = nullptr, g_cmd_shot = nullptr, g_cmd_chase = nullptr;
 
 // Nothing left to read, build, write, load, switch or fade.
@@ -1512,14 +1672,15 @@ void count_view(size_t& in_view, size_t& in_vis) {
     const Vec3 r{std::cos(hd), 0, std::sin(hd)};
     const Vec3 u{-std::sin(hd) * std::sin(pt), std::cos(pt), std::cos(hd) * std::sin(pt)};
     const double vis = dr_vis ? XPLMGetDataf(dr_vis) : 1e9;
-    for (auto& c : g_cells) {
-        if (!c.alive || !c.inst || c.cur < 0) continue;
+    for (int ci : g_live) {
+        Cell& c = g_cells[ci];
+        if (c.cur < 0) continue;
         if (!c.pos_ok) { XPLMWorldToLocal(c.lat, c.lon, c.h, &c.lx, &c.ly, &c.lz); c.pos_ok = true; }
         const Vec3 d{c.lx - cp.x, c.ly - cp.y, c.lz - cp.z};
         const double zc = d.dot(f), m = c.radius * 1.5;
         if (zc < -c.radius || std::fabs(d.dot(r)) > zc * th + m || std::fabs(d.dot(u)) > zc * tv + m) continue;
-        in_view += c.lights[c.cur];
-        if (d.len() - c.radius < vis) in_vis += c.lights[c.cur];
+        in_view += c.held_n;
+        if (d.len() - c.radius < vis) in_vis += c.held_n;
     }
 }
 
@@ -1535,10 +1696,20 @@ int suite_cam(XPLMCameraPosition_t* p, int losing, void*) {
     return 1;
 }
 
+void refresh_light_files();
+void apply_tune(const Tune& t) {
+    const bool rewrite = t.static_night != g_tune.static_night || t.radial != g_tune.radial;
+    g_tune = t;
+    g_write_night = t.static_night ? (int)g_fx[1] : -1;
+    g_last_tile_update = 0;  // quality merge size again on the next frame
+    if (rewrite) refresh_light_files();
+}
+
 void suite_finish(const char* why) {
     if (g_suite.cam) XPLMDontControlCamera();
     g_suite.cam = false;
     g_suite.running = false;
+    apply_tune(Tune{});
     set_on(true);
     std::string path = g_dir + "suite_results.csv";
     if (FILE* f = std::fopen(path.c_str(), "a")) {
@@ -1553,6 +1724,7 @@ void suite_start() {
     g_bench.running = false;
     g_suite = Suite{};
     g_suite.running = true;
+    apply_tune(kVariants[0].t);
     if (g_cmd_chase) XPLMCommandOnce(g_cmd_chase);  // an outside view first (XPLMCamera.h)
     XPLMControlCamera(xplm_ControlCameraForever, suite_cam, nullptr);
     g_suite.cam = true;
@@ -1562,24 +1734,22 @@ void suite_start() {
     std::string set = settings_to_text(g_set, "suite", true);
     for (auto& ch : set)
         if (ch == '\n') ch = ';';
-    log("stream: SUITE started %s, LumenGrid %s, %d scenes, hands off. View %.0f deg, %dx%d. Settings: %s", when, kVersion, kNumScenes,
+    log("stream: SUITE started %s, LumenGrid %s, %d scenes x %d variants, hands off. View %.0f deg, %dx%d. Settings: %s", when, kVersion, kNumScenes, kNumVariants,
         dr_fov ? XPLMGetDataf(dr_fov) : 0.0f, dr_win_w ? XPLMGetDatai(dr_win_w) : 0, dr_win_h ? XPLMGetDatai(dr_win_h) : 0, set.c_str());
     char hdr[160];
     std::snprintf(hdr, sizeof hdr, "# %s LumenGrid %s", when, kVersion);
     g_suite_csv.push_back(hdr);
-    g_suite_csv.push_back("scene,cpu_off_p50,cpu_on_p50,delta_p50,delta_p95,worst_on,gpu_off,gpu_on,plugin_us_on,lights_held,lights_in_view,lights_in_view_vis,"
+    g_suite_csv.push_back("scene,variant,cpu_off_p50,cpu_on_p50,delta_p50,delta_p95,worst_on,gpu_off,gpu_on,plugin_us_on,lights_held,lights_in_view,lights_in_view_vis,"
                           "visibility_m,ram_private_mb,ram_resident_mb,lamp_data_mb,cells,lights_load_s,xplane_load_s,fully_loaded,load_profile,plugin_steps_us");
 }
 
-void suite_scene_done() {
+void suite_variant_done() {
     Suite& u = g_suite;
     const Scene& sc = kScenes[u.scene];
     auto med = [](const std::vector<float>& v) { return v.empty() ? 0.0f : pctl(v, 0.5); };
     double res = 0, prv = 0;
     plat::process_mem_mb(res, prv);
-    size_t src_bytes = 0, cells = 0;
-    for (auto& c : g_cells)
-        if (c.alive) { ++cells; if (c.src) src_bytes += c.src->size() * sizeof(spike::LodLight); }
+    const size_t src_bytes = g_src_bytes, cells = g_cells.size() - g_free_cells.size();
     std::string steps;
     for (int k = 0; k < kSteps; ++k) {
         char t[48];
@@ -1587,22 +1757,35 @@ void suite_scene_done() {
         steps += t;
     }
     char row[1200];
-    std::snprintf(row, sizeof row, "%s,%.2f,%.2f,%+.2f,%+.2f,%.2f,%.2f,%.2f,%.0f,%zu,%zu,%zu,%.0f,%.0f,%.0f,%.0f,%zu,%.1f,%.1f,%s,%s,%s", sc.name,
+    std::snprintf(row, sizeof row, "%s,%s,%.2f,%.2f,%+.2f,%+.2f,%.2f,%.2f,%.2f,%.0f,%zu,%zu,%zu,%.0f,%.0f,%.0f,%.0f,%zu,%.1f,%.1f,%s,%s,%s", sc.name,
+                  kVariants[u.variant].name,
                   med(u.p50[0]), med(u.p50[1]), med(u.p50[1]) - med(u.p50[0]), med(u.p95[1]) - med(u.p95[0]), med(u.worst[1]), med(u.gpu[0]), med(u.gpu[1]),
                   med(u.plug[1]), u.held, u.view, u.view_vis, dr_vis ? XPLMGetDataf(dr_vis) : 0.0f, prv, res, src_bytes / 1048576.0, cells, u.load_s,
                   u.xp_s, u.loaded ? "yes" : "no", u.load_txt.c_str(), steps.c_str());
     g_suite_csv.push_back(row);
     log("stream: SUITE,%s", row);
-    if (++u.scene >= kNumScenes) { suite_finish("all scenes done"); return; }
-    u.phase = SU_PLACE;
     for (int m = 0; m < 2; ++m) { u.p50[m].clear(); u.p95[m].clear(); u.worst[m].clear(); u.gpu[m].clear(); u.plug[m].clear(); }
     std::fill(std::begin(u.steps_on), std::end(u.steps_on), 0.0);
     u.steps_rounds = 0;
+    if (++u.variant < kNumVariants) {  // next variant: its light files, then wait until all is loaded again
+        apply_tune(kVariants[u.variant].t);
+        log("stream: SUITE %s: variant %s", sc.name, kVariants[u.variant].name);
+        u.load_txt = "-";
+        const double now = qpc_us();
+        u.t_arrive = u.t_stable = u.t_check = now;
+        u.xp_s = 0;
+        u.phase = SU_LOAD;
+        return;
+    }
+    u.variant = 0;
+    apply_tune(kVariants[0].t);
+    if (++u.scene >= kNumScenes) { suite_finish("all scenes done"); return; }
+    u.phase = SU_PLACE;
 }
 
 void suite_shot(int next) {
     if (g_cmd_shot) XPLMCommandOnce(g_cmd_shot);
-    log("stream: SUITE screenshot: %s, lamps %s", kScenes[g_suite.scene].name, g_on ? "ON" : "OFF");
+    log("stream: SUITE screenshot: %s, variant %s, lamps %s", kScenes[g_suite.scene].name, kVariants[g_suite.variant].name, g_on ? "ON" : "OFF");
     g_suite.phase = SU_SHOT;
     g_suite.next_after_shot = next;
     g_suite.t0 = qpc_us();
@@ -1610,7 +1793,7 @@ void suite_shot(int next) {
 
 void suite_next_round() {
     Suite& u = g_suite;
-    if (++u.round >= 6) { suite_scene_done(); return; }
+    if (++u.round >= kRounds) { suite_variant_done(); return; }
     set_on(u.round % 2 == 1);
     u.phase = SU_ROUND;
     u.t0 = qpc_us();
@@ -1633,15 +1816,15 @@ void suite_end_round() {
         const double n = (double)std::max<size_t>(1, u.acc.size());
         for (int k = 0; k < kSteps; ++k) u.steps_on[k] += (g_step_acc[k] - u.steps0[k]) / n;
         ++u.steps_rounds;
-        if (u.round == 5) {
+        if (u.round == kRounds - 1) {
             for (double& v : u.steps_on) v /= u.steps_rounds;
             u.held = held_lights();
             count_view(u.view, u.view_vis);
         }
     }
-    log("stream: SUITE round %d %s: %s", u.round / 2 + 1, kScenes[u.scene].name, summarize(on ? "ON" : "OFF", u.acc).c_str());
+    log("stream: SUITE round %d %s %s: %s", u.round / 2 + 1, kScenes[u.scene].name, kVariants[u.variant].name, summarize(on ? "ON" : "OFF", u.acc).c_str());
     u.acc.clear();
-    if (u.round == 0 || u.round == 5) suite_shot(u.round);
+    if ((u.round == 0 && u.variant == 0) || u.round == kRounds - 1) suite_shot(u.round);
     else suite_next_round();
 }
 
@@ -1694,11 +1877,11 @@ void suite_frame(const Sample& s, double now) {
             u.t_check = now;
             const size_t h = held_lights();
             bool fx_left = false;  // dusk/night values still being handed to instances (after the time jump)
-            for (auto& c : g_cells)
-                if (c.alive && c.inst && c.ver_all != g_ver_all) { fx_left = true; break; }
+            for (int ci : g_live)
+                if (g_cells[ci].ver_all != g_ver_all) { fx_left = true; break; }
             if (h != u.held_last || fx_left || !stream_idle()) { u.held_last = h; u.t_stable = now; }
             const bool done = now - u.t_stable > 2e6 && now - u.t_arrive > 5e6;
-            const bool timeout = now - u.t_arrive > 900e6;
+            const bool timeout = now - u.t_arrive > (u.variant ? 300e6 : 900e6);
             if (!done && !timeout) break;
             u.loaded = done;
             u.load_s = (u.t_stable - u.t_arrive) / 1e6;
@@ -1708,8 +1891,9 @@ void suite_frame(const Sample& s, double now) {
                           g_prof_n[J_BUILD] - u.profn0[J_BUILD], (g_prof_us[J_WRITE] - u.prof0[J_WRITE]) / 1e6, g_prof_n[J_WRITE] - u.profn0[J_WRITE],
                           g_prof_objloads - u.obj_n0, g_prof_objloads > u.obj_n0 ? (g_prof_objload_us - u.obj_us0) / 1000.0 / (g_prof_objloads - u.obj_n0) : 0.0);
             u.load_txt = t;
-            log("stream: SUITE %s: %s in %.1f s after X-Plane's scenery load (%.1f s): %s", sc.name, done ? "all lights loaded" : "NOT fully loaded", u.load_s,
-                u.xp_s, t);
+            if (u.variant > 0) u.load_txt = "-";  // a variant switch: light files written again, not a scenery load
+            log("stream: SUITE %s %s: %s in %.1f s after %s (%.1f s): %s", sc.name, kVariants[u.variant].name, done ? "all lights loaded" : "NOT fully loaded",
+                u.load_s, u.variant ? "the switch" : "X-Plane's scenery load", u.xp_s, t);
             u.round = -1;
             suite_next_round();
             break;
@@ -1737,8 +1921,7 @@ void suite_frame(const Sample& s, double now) {
         }
         case SU_SHOT:
             if (now - u.t0 < 2e6) break;
-            if (u.next_after_shot == 5) suite_scene_done();
-            else suite_next_round();
+            suite_next_round();
             break;
     }
 }
@@ -1748,7 +1931,10 @@ void suite_frame(const Sample& s, double now) {
 // pace_fx() hands it to the instances a few at a time. Telling ~1,000 instances in one frame cost 7-14 ms
 // every 2 s (the flicker step), a hitch users noticed in 1.1.0.
 size_t g_fx_cursor = 0;
-void push_fx(bool flicker_only) { ++(flicker_only ? g_ver_flick : g_ver_all); }
+void push_fx(bool flicker_only) {
+    ++(flicker_only ? g_ver_flick : g_ver_all);
+    g_fx_clean = 0;
+}
 
 void tick_fades() {
     if (g_fading.empty()) return;
@@ -1769,13 +1955,18 @@ void tick_fades() {
     }
 }
 
+// Walks the instanced cells only, and only after a value changed (1.1.2: it scanned 8,192 of all cells every
+// frame, ~0.15 ms, whether anything had changed or not).
 void pace_fx() {
-    if (g_cells.empty()) return;
+    const size_t N = g_live.size();
+    if (N == 0 || g_fx_clean >= N) return;
     const int max_sets = g_sync_load ? 1 << 30 : 40;  // ~40 instance updates per frame: about 0.2-0.4 ms
+    const size_t max_checks = g_sync_load ? N : 2048;
     int sets = 0;
-    for (size_t n = 0, N = std::min<size_t>(g_cells.size(), g_sync_load ? g_cells.size() : 8192); n < N && sets < max_sets; ++n) {
-        Cell& c = g_cells[g_fx_cursor++ % g_cells.size()];
-        if (!c.alive || !c.inst || c.cur < 0 || c.fade_step != 255) continue;  // fading in: tick_fades sets it
+    for (size_t n = 0; n < max_checks && sets < max_sets && g_fx_clean < N; ++n) {
+        Cell& c = g_cells[g_live[g_fx_cursor++ % N]];
+        ++g_fx_clean;
+        if (c.cur < 0 || c.fade_step != 255) continue;  // fading in: tick_fades sets it
         if (c.ver_all == g_ver_all && (c.ver_flick == g_ver_flick || !c.flick[c.cur])) continue;
         if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
         XPLMInstanceSetPositionDouble(c.inst, &c.pose, g_fx);
@@ -1797,6 +1988,12 @@ void update_dusk() {
     if (dr_xp_lights) f = std::max(f, (double)XPLMGetDataf(dr_xp_lights));
     if (g_fade_low && dr_agl) f *= std::clamp(kFadeKeep + (1.0 - kFadeKeep) * XPLMGetDataf(dr_agl) / kFadeTopM, kFadeKeep, 1.0);
     float q = (float)(std::floor(f * spike::kDuskGroups + 1e-6) / spike::kDuskGroups);
+    // Daylight: instances taken down (every light hidden anyway); back up 2 degrees before the first lamps come on.
+    const bool was = g_day_off;
+    if (!g_tune.day_off || q > 0) g_day_off = false;
+    else if (pitch > kDuskStartDeg + 2.5) g_day_off = true;
+    else if (pitch < kDuskStartDeg + 2.0) g_day_off = false;
+    if (g_day_off != was) log("stream: %s (sun at %.1f deg)", g_day_off ? "daylight: lights taken down until dusk" : "dusk is near: lights set up again", pitch);
     if (q == g_dusk) return;
     log("stream: dusk: sun at %.1f deg, %.0f%% of lamps on", pitch, q * 100.0);
     g_dusk = q;
@@ -1813,6 +2010,7 @@ void update_night_and_flicker() {
         log("stream: %s (local %.2f h)", night > 0 ? "late night: part-night lamps off, LED lamps dimmed where that is the practice" : "late night over", h);
         g_fx[1] = night;
         push_fx(false);
+        if (g_tune.static_night) { g_write_night = (int)night; refresh_light_files(); }
     }
     double t = XPLMGetDataf(dr_run_time) / kFlickerCycleS;
     float v = (float)(std::floor((t - std::floor(t)) * 20.0) / 20.0);
@@ -1974,9 +2172,7 @@ float loop_cb(float, float, int, void*) {
             std::lock_guard<std::mutex> lk(g_mx);
             queued = g_jobs.size();
         }
-        size_t src_bytes = 0;
-        for (auto& c : g_cells)
-            if (c.alive && c.src) src_bytes += c.src->size() * sizeof(spike::LodLight);
+        const size_t src_bytes = g_src_bytes;
         std::string bydepth;
         for (int d = 0; d < kNumLevels; ++d)
             if (il[d]) { char t[48]; std::snprintf(t, sizeof t, " %d:%zu/%zu", d, lv[d], il[d]); bydepth += t; }
@@ -2059,8 +2255,9 @@ void load_prefs() {
     g_color = g_set.color;
     g_late_night = g_set.late_night;
     g_range_km = g_set.range_km;
-    log("stream: settings: lamp colour %+.0f%%, high-altitude dimming %.0f%%, late-night switch-off %s, FPS guard %s, off near airports: %s",
-        g_set.color * 100, g_set.alt_dim * 100, g_set.late_night ? "on" : "off",
+    set_quality(g_set.quality);
+    log("stream: settings: quality %s, lamp colour %+.0f%%, high-altitude dimming %.0f%%, late-night switch-off %s, FPS guard %s, off near airports: %s",
+        spike::quality_name(g_set.quality), g_set.color * 100, g_set.alt_dim * 100, g_set.late_night ? "on" : "off",
         g_set.fps_target ? (std::to_string(g_set.fps_target) + " FPS").c_str() : "off", g_set.off_near.empty() ? "none" : g_set.off_near.c_str());
 }
 
@@ -2068,7 +2265,7 @@ void sync_settings_ui();
 void apply_settings(const Settings& s) {
     const bool placed = !(s.opt == g_opt) || s.off_near != g_set.off_near;  // what is placed: read the roads again
     const bool rewrite = std::fabs(s.bright - g_set.bright) > 1e-3f || std::fabs(s.color - g_set.color) > 1e-3f ||
-                         std::fabs(s.alt_dim - g_set.alt_dim) > 1e-3f;  // only how lights look: rewrite the files in place
+                         std::fabs(s.alt_dim - g_set.alt_dim) > 1e-3f || s.quality != g_set.quality;  // only how lights look: rewrite in place
     g_set = s;
     g_fade_low = s.fade;
     g_range_km = s.range_km;
@@ -2077,6 +2274,7 @@ void apply_settings(const Settings& s) {
     g_alt_factor = spike::alt_dim_factor(g_alt_level, s.alt_dim);
     g_cd_scale = s.bright * g_alt_factor;
     g_color = s.color;
+    set_quality(s.quality);
     if (placed) {
         g_opt = s.opt;
         resolve_zones();
@@ -2084,9 +2282,9 @@ void apply_settings(const Settings& s) {
     } else if (rewrite) refresh_light_files();  // nothing goes dark: each band swaps when its new file is loaded
     save_prefs();
     log("stream: settings: brightness %.0f%%, distance %s%d km, traffic %.0f%%, houses %.0f%%, car parks %.0f%%, motorways %d, roads %d, fade %d, "
-        "colour %+.0f%%, altitude dimming %.0f%%, late night %d, FPS guard %d, off near \"%s\"",
+        "colour %+.0f%%, altitude dimming %.0f%%, late night %d, FPS guard %d, off near \"%s\", quality %s",
         s.bright * 100, s.range_km ? "" : "horizon ", s.range_km, s.opt.traffic * 100, s.opt.houses * 100, s.opt.extras * 100, s.opt.motorway,
-        s.opt.country, s.fade ? 1 : 0, s.color * 100, s.alt_dim * 100, s.late_night ? 1 : 0, s.fps_target, s.off_near.c_str());
+        s.opt.country, s.fade ? 1 : 0, s.color * 100, s.alt_dim * 100, s.late_night ? 1 : 0, s.fps_target, s.off_near.c_str(), spike::quality_name(s.quality));
 }
 void set_fade(bool on) {
     Settings s = g_set;
@@ -2106,11 +2304,11 @@ void scan_presets() {
     g_presets.push_back({"Default (auto by region)", d});
     { Settings s = d; s.bright = 0.5f; g_presets.push_back({"Sharp small dots", s}); }
     { Settings s = d; s.opt.motorway = 0; s.opt.country = 0; g_presets.push_back({"Dark between towns everywhere", s}); }
-    { Settings s = d; s.range_km = 100; s.opt.traffic = 0.5f; s.opt.houses = 0.5f; s.opt.extras = 0.5f; g_presets.push_back({"Performance", s}); }
-    { Settings s = d; s.range_km = 50; s.opt.traffic = 0; s.opt.houses = 0; s.opt.extras = 0; g_presets.push_back({"Low-end PC", s}); }
+    { Settings s = d; s.range_km = 100; s.opt.traffic = 0.5f; s.opt.houses = 0.5f; s.opt.extras = 0.5f; s.quality = 1; g_presets.push_back({"Performance", s}); }
+    { Settings s = d; s.range_km = 50; s.opt.traffic = 0; s.opt.houses = 0; s.opt.extras = 0; s.quality = 0; g_presets.push_back({"Low-end PC", s}); }
     { Settings s = d; s.bright = 1.5f; s.opt.traffic = 1.5f; s.opt.houses = 1.5f; s.opt.extras = 1.5f; g_presets.push_back({"Bright busy city", s}); }
     // VR: headsets show lights larger and brighter, and need the frame rate most.
-    { Settings s = d; s.bright = 0.6f; s.range_km = 120; s.opt.traffic = 0.5f; s.opt.houses = 0.5f; s.opt.extras = 0.6f; s.alt_dim = 0.3f;
+    { Settings s = d; s.bright = 0.6f; s.range_km = 120; s.opt.traffic = 0.5f; s.opt.houses = 0.5f; s.opt.extras = 0.6f; s.alt_dim = 0.3f; s.quality = 1;
       g_presets.push_back({"VR (softer, lighter on the PC)", s}); }
     { Settings s = d; s.color = -1.0f; g_presets.push_back({"Classic orange sodium everywhere", s}); }
     { Settings s = d; s.color = 1.0f; g_presets.push_back({"Modern white LED everywhere", s}); }
@@ -2136,6 +2334,7 @@ bool clipboard_get(std::string& out) { return plat::clipboard_get(out); }
 XPWidgetID g_swin = nullptr, g_status = nullptr, g_preset_name = nullptr, g_save_name = nullptr;
 XPWidgetID g_sl_bright, g_sl_range, g_sl_traffic, g_sl_houses, g_sl_extras, g_v_bright, g_v_range, g_v_traffic, g_v_houses, g_v_extras;
 XPWidgetID g_cb_update = nullptr;
+XPWidgetID g_sl_quality = nullptr, g_v_quality = nullptr;
 XPWidgetID g_sl_color, g_v_color, g_sl_fps, g_v_fps, g_sl_altdim, g_v_altdim, g_cb_night, g_tf_off, g_bt_off, g_bt_report, g_progress, g_progress2;
 XPWidgetID g_rb_mw[3], g_rb_cr[3], g_cb_fade, g_bt_apply, g_bt_prev, g_bt_next, g_bt_load, g_bt_save, g_bt_copy, g_bt_paste, g_bt_folder, g_bt_rescan;
 Settings g_ui;  // what the window shows; applied on its own ~1 s after the last change (distance and fade at once)
@@ -2145,7 +2344,7 @@ constexpr int kRangeHorizon = kRangeMaxKm;  // slider end: "to the horizon"
 void set_status(const char* msg) { if (g_status) XPSetWidgetDescriptor(g_status, msg); }
 bool ui_pending() {
     return !(g_ui.opt == g_set.opt) || std::fabs(g_ui.bright - g_set.bright) > 1e-3f || std::fabs(g_ui.color - g_set.color) > 1e-3f ||
-           std::fabs(g_ui.alt_dim - g_set.alt_dim) > 1e-3f;
+           std::fabs(g_ui.alt_dim - g_set.alt_dim) > 1e-3f || g_ui.quality != g_set.quality;
 }
 // The settings as the window shows them: the slider values that wait to be applied, the rest as applied.
 Settings ui_settings() {
@@ -2154,12 +2353,14 @@ Settings ui_settings() {
     s.bright = g_ui.bright;
     s.color = g_ui.color;
     s.alt_dim = g_ui.alt_dim;
+    s.quality = g_ui.quality;
     return s;
 }
 void make_bug_report();
 void ui_values() {
     char b[64];
     std::snprintf(b, sizeof b, "%.0f %%", g_ui.bright * 100); XPSetWidgetDescriptor(g_v_bright, b);
+    XPSetWidgetDescriptor(g_v_quality, spike::quality_name(g_ui.quality));
     if (g_ui.range_km) std::snprintf(b, sizeof b, "%d km", g_ui.range_km); else std::snprintf(b, sizeof b, "horizon");
     XPSetWidgetDescriptor(g_v_range, b);
     std::snprintf(b, sizeof b, "%.0f %%", g_ui.opt.traffic * 100); XPSetWidgetDescriptor(g_v_traffic, b);
@@ -2182,6 +2383,7 @@ void sync_settings_ui() {
     if (!g_swin) return;
     g_ui = g_set;
     XPSetWidgetProperty(g_sl_bright, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.bright * 100));
+    XPSetWidgetProperty(g_sl_quality, xpProperty_ScrollBarSliderPosition, g_ui.quality);
     XPSetWidgetProperty(g_sl_range, xpProperty_ScrollBarSliderPosition, g_ui.range_km ? g_ui.range_km : kRangeHorizon);
     XPSetWidgetProperty(g_sl_traffic, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.opt.traffic * 100));
     XPSetWidgetProperty(g_sl_houses, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.opt.houses * 100));
@@ -2207,6 +2409,7 @@ int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
         int v = (int)XPGetWidgetProperty(w, xpProperty_ScrollBarSliderPosition, nullptr);
         g_ui_changed_at = qpc_us();
         if (w == g_sl_bright) g_ui.bright = v / 100.0f;
+        else if (w == g_sl_quality) g_ui.quality = std::clamp((int)v, 0, 3);
         else if (w == g_sl_traffic) g_ui.opt.traffic = v / 100.0f;
         else if (w == g_sl_houses) g_ui.opt.houses = v / 100.0f;
         else if (w == g_sl_extras) g_ui.opt.extras = v / 100.0f;
@@ -2419,7 +2622,7 @@ void settings_fallback();
 void show_settings() {
     log("stream: settings: opening (window %s)", g_swin ? "exists" : "new");
     if (!g_swin) {
-        const int W = 520, H = 706;
+        const int W = 520, H = 734;
         int x0, y0;
         fit_window(target_screen("settings"), W, H, x0, y0);
         g_swin = XPCreateWidget(x0, y0, x0 + W, y0 - H, 1, "LumenGrid settings", 1, nullptr, xpWidgetClass_MainWindow);
@@ -2450,6 +2653,7 @@ void show_settings() {
             return bt;
         };
         slider("Brightness / dot size", 25, 200, g_sl_bright, g_v_bright);
+        slider("Quality (far lights merged)", 0, 3, g_sl_quality, g_v_quality);
         slider("Lamp colour (orange - white)", 0, 200, g_sl_color, g_v_color);
         slider("Distance (right = horizon)", kRangeMinKm, kRangeHorizon, g_sl_range, g_v_range);
         slider("FPS guard (left = off)", 10, 120, g_sl_fps, g_v_fps);
@@ -2672,7 +2876,6 @@ void reload_prefs_file() {
 XPLMWindowID g_toast = nullptr;
 std::string g_toast_text;
 double g_toast_until = 0;
-XPLMDataRef dr_vr = nullptr;
 void toast_draw(XPLMWindowID w, void*) {
     if (qpc_us() > g_toast_until) { XPLMSetWindowIsVisible(w, 0); return; }
     int l, t, r, b;
@@ -3073,7 +3276,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     }
     XPLMAppendMenuSeparator(g_menu);
     XPLMAppendMenuItem(g_menu, "Run benchmark (75 s, hands off)", (void*)M_BENCH, 0);
-    XPLMAppendMenuItem(g_menu, "Run benchmark suite (5 scenes, ~25 min, hands off; again to stop)", (void*)M_SUITE, 0);
+    XPLMAppendMenuItem(g_menu, "Run benchmark suite (5 scenes, ~40 min, hands off; again to stop)", (void*)M_SUITE, 0);
     g_mi_update = XPLMAppendMenuItem(g_menu, "Check for updates", (void*)M_UPDATE, 0);
     XPLMAppendMenuSeparator(g_menu);
     {

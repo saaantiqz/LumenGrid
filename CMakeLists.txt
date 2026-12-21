@@ -118,3 +118,5 @@ endif()
 # Host tool, runs on the real X-Plane install (read-only): roads -> lamps -> top-down PNG.
 add_executable(roads_tool tests/roads_tool.cpp)
 target_link_libraries(roads_tool PRIVATE lg_core)
+add_executable(view_tool tests/view_tool.cpp)
+target_link_libraries(view_tool PRIVATE lg_core)

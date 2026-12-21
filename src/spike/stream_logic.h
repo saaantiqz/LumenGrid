@@ -61,6 +61,7 @@ struct Settings {
     float color = 0.0f;     // -1 all orange sodium .. 0 regional mix .. +1 all white LED (street lamps only)
     float alt_dim = 0.0f;   // 0-0.7: brightness taken off at high altitude (0 = off)
     bool late_night = true; // part-night switch-off and dimming after 00:30 local, where that is the practice
+    int quality = 2;        // 0 Low, 1 Medium, 2 High, 3 Ultra: how far lights that overlap on screen are merged
     // Per computer (kept when a preset is loaded or settings are pasted; not written into presets):
     int fps_target = 0;     // FPS guard: 0 off, else 15-120
     std::string off_near;   // airports where LumenGrid stays off: "EGLL KJFK:8" (ICAO[:km])
@@ -116,5 +117,38 @@ constexpr float kOffNearKm = 5.0f;
 struct OffNear { std::string icao; float km; };
 std::vector<OffNear> parse_off_near(const std::string& text);
 std::string off_near_text(const std::vector<OffNear>& v);  // normalised: "EGLL KJFK:8"
+
+// ---- quality: lights that overlap on screen are merged (1.1.2) -------------------------------------
+// Seen at a shallow angle, a city is squashed vertically: lamps one behind the other along the line of sight
+// land within a pixel or two of each other on screen. Those are merged into one light (summed intensity)
+// along the view direction; across the view nothing changes, so the far city keeps its width and density.
+// px: largest vertical spread on screen (pixels) merged into one light. hscale: merge cells across the view
+// (1 = as 1.1.1). kmax: longest merge strip, in merge cells. Ultra: no merging along the view (1.1.1 look).
+struct QualitySpec { float px, hscale; int kmax; };
+inline QualitySpec quality_spec(int q) {
+    switch (std::clamp(q, 0, 3)) {
+        case 0: return {3.5f, 1.6f, 16};  // Low
+        case 1: return {2.0f, 1.25f, 8};  // Medium
+        case 2: return {1.0f, 1.0f, 8};   // High (default): only lights that overlap within a pixel
+        default: return {0.0f, 1.0f, 1};  // Ultra
+    }
+}
+const char* quality_name(int q);
+constexpr int kRadialSectors = 64;  // merge strips point at the camera in steps of 360/64 = 5.6 degrees
+// How many merge cells long a strip along the view can be: the vertical screen angle `dbeta` (radians) seen
+// at ground distance `rho` from a camera `h_rel` metres above the ground there, over the cell size (earth's
+// curvature lowers far ground, which makes it steeper). 0 when the camera is at or below the ground.
+inline double radial_ratio(double dbeta, double rho, double h_rel, double cell_m) {
+    const double h = h_rel + rho * rho / (2.0 * 6371000.0);
+    if (h < 20.0 || cell_m <= 0 || dbeta <= 0) return 0.0;
+    return dbeta * rho * rho / (h * cell_m);
+}
+// Strip length in cells (1, 2, 4, 8, 16) for a ratio, with hysteresis around the current one: a change rewrites
+// the light file, so it only changes when the ratio has clearly moved past a step.
+int radial_k(double ratio, int cur_k, int kmax);
+// Direction step (0..kRadialSectors-1) for an angle in radians; `cur` is kept while the angle stays within
+// 1.25 half-steps of its centre. sector_angle: the step's centre.
+int radial_sector(double ang, int cur);
+inline double sector_angle(int s) { return (s + 0.5) * 6.283185307179586 / kRadialSectors; }
 
 }  // namespace lg::spike

@@ -78,6 +78,10 @@ struct LightFx {
     bool flicker = false;
     bool aim = true;
     float cd_scale = 1.0f;  // user "Light size": X-Plane sizes a billboard by its intensity, so smaller = dimmer
+    // Late-night state written into the file instead of hidden copies (1.1.2): -1 = both states in the file,
+    // switched by night_dataref (LED lamps stored twice); 0 = evening (every lamp, full); 1 = late night
+    // (part-night lamps and the late share of traffic/houses left out, dimmed lamps written dimmed).
+    int night_state = -1;
 };
 struct FxCounts { size_t lights = 0, night_off = 0, dimmed = 0, flicker = 0; };
 bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& levels, const LightFx& fx, FxCounts* counts = nullptr);
@@ -91,6 +95,9 @@ std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const 
 // The same merge applied to already-merged lights (merging is associative: per-channel intensities add,
 // positions are intensity-weighted). cell_m <= 0 returns the input.
 std::vector<LodLight> merge_lights(const std::vector<LodLight>& in, float cell_m);
+// Merge along the view: cells `cell_m` wide across and k * cell_m long along the direction `ang` (radians, in
+// the x-z plane, pointing at the camera), fixed in the world. k <= 1 is merge_lights.
+std::vector<LodLight> merge_lights_aniso(const std::vector<LodLight>& in, float cell_m, int k, float ang);
 
 // ---- Far carpet (hybrid v2) ----------------------------------------------------------------------
 // One small emissive octahedron per merged light, for distances where X-Plane's own lights cost too

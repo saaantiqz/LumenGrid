@@ -148,6 +148,31 @@ int main() {
         CHECK(g.update(0, 30, 1, 100) && g.limit_km == 0);    // switched off: limit gone
         CHECK(guarded_range_km(0, 0) == 0 && guarded_range_km(0, 120) == 120 && guarded_range_km(80, 120) == 80 && guarded_range_km(200, 120) == 120);
     }
+    // --- 1.1.2 quality: merge strips along the view
+    {
+        CHECK(quality_spec(3).px == 0 && quality_spec(2).px > 0 && quality_spec(0).px > quality_spec(1).px && quality_spec(1).px > quality_spec(2).px);
+        CHECK(quality_spec(9).px == quality_spec(3).px && quality_spec(-1).px == quality_spec(0).px);
+        const double db = 1.5 * 60 * 0.017453292519943295 / 1920;  // 1.5 px at 60 deg over 1920 px (Medium-ish)
+        CHECK(radial_ratio(db, 80000, 2000, 320) > 6 && radial_ratio(db, 80000, 2000, 320) < 7);  // LA far field: ~6.5 cells (curvature: +500 m)
+        CHECK(radial_ratio(db, 10000, 2000, 80) < 1);  // near: square cells
+        CHECK(radial_ratio(db, 5000, -50, 50) == 0);   // camera below the ground there: nothing
+        CHECK(radial_ratio(db, 300000, 10700, 1500) < radial_ratio(db, 300000, 0.0 + 10700 - 7000, 1500));  // curvature counted
+        CHECK(radial_k(0.5, 0, 8) == 1 && radial_k(2.2, 1, 8) == 1 && radial_k(2.6, 1, 8) == 2 && radial_k(9, 1, 8) == 8 && radial_k(40, 1, 8) == 8);
+        CHECK(radial_k(4.5, 2, 8) == 2 && radial_k(5.2, 2, 8) == 4);  // up only well past the step
+        CHECK(radial_k(3.4, 4, 8) == 4 && radial_k(3.0, 4, 8) == 2);  // down only below 0.8 x
+        CHECK(radial_k(40, 1, 1) == 1);                               // Ultra: never
+        const double st = 6.283185307179586 / kRadialSectors;
+        CHECK(radial_sector(0.01, -1) == 0 && radial_sector(-0.01, -1) == kRadialSectors - 1 && radial_sector(6.3, -1) == 0);
+        CHECK(radial_sector(st * 1.1, 0) == 0 && radial_sector(st * 1.2, 0) == 1);  // hysteresis: 1.25 half-steps
+        CHECK(std::fabs(sector_angle(0) - st / 2) < 1e-12);
+        Settings s;
+        CHECK(s.quality == 2);
+        s.quality = 0;
+        Settings r;
+        CHECK(settings_from_text(settings_to_text(s, "q"), r) && r.quality == 0);
+        CHECK(settings_from_text("quality 7\n", r) && r.quality == 3);
+        CHECK(std::string(quality_name(1)) == "Medium");
+    }
     std::printf(g_fail ? "stream: %d failures\n" : "stream: all passed\n", g_fail);
     return g_fail ? EXIT_FAILURE : EXIT_SUCCESS;
 }

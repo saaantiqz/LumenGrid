@@ -272,6 +272,63 @@ int main(int argc, char** argv) {
         CHECK(fc.flicker == 0 && fc.dimmed == 0);
     }
 
+    // --- 1.1.2 merge along the view: strips k cells long pointing at the camera, fixed in the world
+    {
+        using lg::spike::LodLight;
+        std::vector<LodLight> row;  // 40 lamps every 10 m along +x (the view direction), white, 1000 cd each
+        for (int i = 0; i < 40; ++i) row.push_back({5.0f + 10.0f * i, 0, 5.0f, 1, 1, 1, 1000});
+        auto sq = lg::spike::merge_lights(row, 50);
+        auto k1 = lg::spike::merge_lights_aniso(row, 50, 1, 0.0f);
+        CHECK(k1.size() == sq.size() && sq.size() == 8);  // k = 1: the same as square cells
+        auto k4 = lg::spike::merge_lights_aniso(row, 50, 4, 0.0f);  // strips along x (angle 0): 200 m long
+        CHECK(k4.size() == 2);
+        double sum = 0;
+        for (auto& l : k4) sum += l.cd;
+        CHECK(std::fabs(sum - 40000) < 1);  // light is conserved
+        auto across = lg::spike::merge_lights_aniso(row, 50, 4, 1.5707963f);  // strips along z: the row lies across them
+        CHECK(across.size() == 8);  // nothing merged across the view beyond the square cells
+        std::vector<LodLight> grid;  // 100 x 100 m grid, 10 m spacing
+        for (int i = 0; i < 10; ++i)
+            for (int j = 0; j < 10; ++j) grid.push_back({5.0f + 10 * i, 0, 5.0f + 10 * j, 1, 0.5f, 0.2f, 500});
+        CHECK(lg::spike::merge_lights_aniso(grid, 20, 2, 0.3f).size() < lg::spike::merge_lights(grid, 20).size());
+        auto m1 = lg::spike::merge_lights_aniso(grid, 20, 2, 0.3f), m2 = lg::spike::merge_lights_aniso(grid, 20, 2, 0.3f);
+        bool same = m1.size() == m2.size();
+        for (size_t i = 0; same && i < m1.size(); ++i) same = m1[i].x == m2[i].x && m1[i].z == m2[i].z && m1[i].cd == m2[i].cd;
+        CHECK(same);  // deterministic
+    }
+    // --- 1.1.2 late-night state in the file: no hidden copies, no night animation
+    {
+        std::vector<lg::spike::LodLight> led;  // LED lamps (blue >= 0.3) under 13,000 cd
+        for (int i = 0; i < 2000; ++i) led.push_back({(float)(i % 50) * 7.0f, 0, (float)(i / 50) * 7.0f, 1, 0.9f, 0.8f, 9000});
+        lg::spike::LightFx fx;
+        fx.dusk_dataref = "lumengrid/dusk";
+        fx.night_dataref = "lumengrid/night";
+        fx.night_off = 0.2f;
+        fx.night_dim = 0.5f;
+        fx.aim = false;
+        lg::spike::FxCounts dyn, eve, late;
+        CHECK(lg::spike::write_lights_fx(tmp + "t_dyn.obj", {{0, 100000, led}}, fx, &dyn));
+        fx.night_dataref = nullptr;
+        fx.night_state = 0;
+        CHECK(lg::spike::write_lights_fx(tmp + "t_eve.obj", {{0, 100000, led}}, fx, &eve));
+        fx.night_state = 1;
+        CHECK(lg::spike::write_lights_fx(tmp + "t_late.obj", {{0, 100000, led}}, fx, &late));
+        auto count = [&](const std::string& f, const char* what) {
+            std::string t = slurp(f);
+            size_t n = 0;
+            for (size_t p = t.find(what); p != std::string::npos; p = t.find(what, p + 1)) ++n;
+            return n;
+        };
+        const size_t ndyn = count(tmp + "t_dyn.obj", "LIGHT_PARAM"), neve = count(tmp + "t_eve.obj", "LIGHT_PARAM"),
+                     nlate = count(tmp + "t_late.obj", "LIGHT_PARAM");
+        CHECK(neve == 2000);                          // evening: every lamp once
+        CHECK(ndyn == 2000 + dyn.dimmed);             // dynamic: dimmed lamps stored twice
+        CHECK(nlate == 2000 - late.night_off);        // late: part-night lamps left out
+        CHECK(eve.night_off == late.night_off && eve.dimmed == late.dimmed && late.dimmed > 600);
+        CHECK(count(tmp + "t_eve.obj", "lumengrid/night") == 0 && count(tmp + "t_dyn.obj", "lumengrid/night") > 0);
+        CHECK(count(tmp + "t_late.obj", " 4500cd ") > 600);  // dimmed lamps written at half intensity
+    }
+
     std::printf(g_fail ? "spike_b: %d failures\n" : "spike_b: all passed\n", g_fail);
     return g_fail ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -171,10 +171,18 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
                 ++cnt.flicker;
             }
             int mode = 0;
-            if (fx.night_dataref) {
+            if (fx.night_dataref || fx.night_state >= 0) {
                 if (l.cls && unit(pos_hash(l, 0x7A0Fu)) < fx.cls_night_off[l.cls % 3]) mode = 1;
                 else if (!tail && l.cd < 13000.0f && unit(pos_hash(l, 0x0FF5u)) < fx.night_off) mode = 1;
                 else if (led && unit(pos_hash(l, 0xD1A1u)) < fx.night_dim) mode = 2;
+            }
+            if (fx.night_state >= 0) {  // one state in the file: no hidden copies, no night animation
+                ++cnt.lights;
+                if (mode == 1) { ++cnt.night_off; if (fx.night_state == 1) continue; }
+                float cd = l.cd;
+                if (mode == 2) { ++cnt.dimmed; if (fx.night_state == 1) cd *= fx.dim_factor; }
+                blocks[{g, 0, flick}].push_back({c, cd});
+                continue;
             }
             blocks[{g, mode, flick}].push_back({c, l.cd});
             ++cnt.lights;
@@ -250,12 +258,14 @@ std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const 
     return out;
 }
 
-std::vector<LodLight> merge_lights(const std::vector<LodLight>& in, float cell_m) {
-    if (cell_m <= 0) return in;
+template <class CellOf>
+static std::vector<LodLight> merge_by(const std::vector<LodLight>& in, float cell_m, CellOf cell_of) {
     struct Acc { double w = 0, x = 0, y = 0, z = 0, r = 0, g = 0, b = 0; uint8_t cls = 0; };
     std::unordered_map<uint64_t, Acc> cells;
+    cells.reserve(in.size() / 2 + 16);
     for (const LodLight& l : in) {
-        int64_t cx = (int64_t)std::floor(l.x / cell_m), cz = (int64_t)std::floor(l.z / cell_m);
+        int64_t cx, cz;
+        cell_of(l, cx, cz);
         const bool cell_m_keep_cls = cell_m < kClsMergeM;
         Acc& a = cells[(((uint64_t)(cx + (1 << 29)) << 32) | (uint32_t)(cz + (1 << 30))) ^ (cell_m_keep_cls ? (uint64_t)l.cls << 62 : 0)];
         a.cls = cell_m_keep_cls ? l.cls : 0;
@@ -272,6 +282,25 @@ std::vector<LodLight> merge_lights(const std::vector<LodLight>& in, float cell_m
     }
     std::sort(out.begin(), out.end(), [](const LodLight& p, const LodLight& q) { return p.x != q.x ? p.x < q.x : p.z != q.z ? p.z < q.z : p.cls < q.cls; });
     return out;
+}
+
+std::vector<LodLight> merge_lights(const std::vector<LodLight>& in, float cell_m) {
+    if (cell_m <= 0) return in;
+    return merge_by(in, cell_m, [cell_m](const LodLight& l, int64_t& cx, int64_t& cz) {
+        cx = (int64_t)std::floor(l.x / cell_m);
+        cz = (int64_t)std::floor(l.z / cell_m);
+    });
+}
+
+std::vector<LodLight> merge_lights_aniso(const std::vector<LodLight>& in, float cell_m, int k, float ang) {
+    if (cell_m <= 0) return in;
+    if (k <= 1) return merge_lights(in, cell_m);
+    const double ca = std::cos(ang), sa = std::sin(ang), along = (double)cell_m * k;
+    return merge_by(in, cell_m, [=](const LodLight& l, int64_t& cx, int64_t& cz) {
+        const double r = l.x * ca + l.z * sa, t = -l.x * sa + l.z * ca;  // along the view, across it
+        cx = (int64_t)std::floor(t / cell_m);
+        cz = (int64_t)std::floor(r / along);
+    });
 }
 
 // ---- far carpet ---------------------------------------------------------------------------------
