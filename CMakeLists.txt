@@ -77,11 +77,6 @@ target_link_libraries(lg_common PUBLIC xplm lg_core Threads::Threads)
 # ---- Checkpoint 3 test: lamps on the real roads (path B1, X-Plane photometric lights via XPLMInstance) ----
 add_library(LumenGrid SHARED src/spike/spike_stream.cpp)
 target_link_libraries(LumenGrid PRIVATE lg_common)
-if(WIN32)  # OpenGL 1.1 for the settings window's round (i) icons
-  target_link_libraries(LumenGrid PRIVATE opengl32)
-elseif(APPLE)
-  target_link_options(LumenGrid PRIVATE "SHELL:-framework OpenGL")
-endif()  # Linux: X-Plane's libGL provides the symbols at load time
 set_target_properties(LumenGrid PROPERTIES
   OUTPUT_NAME "LumenGrid" SUFFIX ".xpl" PREFIX ""   # <folder>/<win|mac|lin>_x64/<folder>.xpl
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/LumenGrid/${LG_PLATFORM_DIR}"

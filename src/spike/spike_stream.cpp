@@ -2772,18 +2772,6 @@ void place_widget_window(XPWidgetID w, const char* what) {
 
 
 // ---- (i) info icons next to the sliders: hover or click shows a short explanation, moving away hides it ----
-// Minimal OpenGL 1.1 for the round icon, declared here so no GL headers are needed on any platform.
-#if defined(_WIN32)
-#define LG_GLAPI __stdcall
-#else
-#define LG_GLAPI
-#endif
-extern "C" {
-void LG_GLAPI glBegin(unsigned int mode);
-void LG_GLAPI glEnd();
-void LG_GLAPI glVertex2f(float x, float y);
-void LG_GLAPI glColor4f(float r, float g, float b, float a);
-}
 struct InfoTip { XPWidgetID icon = nullptr; const char* text = ""; };
 std::vector<InfoTip> g_tips;
 int g_tip_shown = -1;
@@ -2821,16 +2809,16 @@ int info_icon_cb(XPWidgetMessage msg, XPWidgetID id, intptr_t, intptr_t) {
     int l, t, r, b;
     XPGetWidgetGeometry(id, &l, &t, &r, &b);
     bool hot = g_tip_shown >= 0 && g_tips[g_tip_shown].icon == id;
-    const float cx = (l + r) * 0.5f, cy = (t + b) * 0.5f, rad = std::min(r - l, t - b) * 0.5f;
-    XPLMSetGraphicsState(0, 0, 0, 0, 1, 0, 0);
-    if (hot) glColor4f(0.30f, 0.60f, 0.95f, 1.0f); else glColor4f(0.42f, 0.47f, 0.53f, 1.0f);
-    glBegin(6);  // GL_TRIANGLE_FAN
-    glVertex2f(cx, cy);
-    for (int k = 0; k <= 32; ++k) glVertex2f(cx + rad * std::cos(k * 0.19634954f), cy + rad * std::sin(k * 0.19634954f));
-    glEnd();
-    float white[3] = {1, 1, 1};
+    // A small dark badge with a white "i" (X-Plane's own UI drawing: OpenGL shapes do not show in X-Plane 12).
+    const int n = hot ? 4 : 3;
+    for (int k = 0; k < n; ++k) XPLMDrawTranslucentDarkBox(l, t, r, b);
+    float col[3] = {1, 1, 1};
+    if (hot) { col[0] = 0.55f; col[1] = 0.80f; col[2] = 1.0f; }
     char i_txt[] = "i";
-    XPLMDrawString(white, (int)(cx - XPLMMeasureString(xplmFont_Proportional, "i", 1) * 0.5f + 0.5f), (int)(cy - 4), i_txt, nullptr, xplmFont_Proportional);
+    const int iw = XPLMMeasureString(xplmFont_Proportional, "i", 1) > 0 ? (int)XPLMMeasureString(xplmFont_Proportional, "i", 1) : 3;
+    const int x = (l + r - iw) / 2, y = (t + b) / 2 - 4;
+    XPLMDrawString(col, x, y, i_txt, nullptr, xplmFont_Proportional);
+    XPLMDrawString(col, x + 1, y, i_txt, nullptr, xplmFont_Proportional);  // twice, 1 px apart: bolder
     return 1;
 }
 int info_box_cb(XPWidgetMessage msg, XPWidgetID id, intptr_t, intptr_t) {
