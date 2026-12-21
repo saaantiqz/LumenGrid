@@ -7,7 +7,7 @@
 >
 > **Optional:** YALP (paid add-on) for extra glow around the lights.
 
-## LumenGrid 1.1.2: tester fixes and new options
+## LumenGrid 1.2: tester fixes and new options
 
 Thanks to everyone who sent logs, screenshots and reports.
 
@@ -60,7 +60,7 @@ Thanks to everyone who sent logs, screenshots and reports.
 - **No blink** when a setting changes: the new lights appear before the old ones go.
 - **Half the RAM for lamp data**: each light is stored in 16 bytes instead of 32.
 
-**Measured** (i5-10400F, RX 9060 XT, 1080p; time LumenGrid adds to each frame, 1.1.2 before → after these changes, Medium quality):
+**Measured** (i5-10400F, RX 9060 XT, 1080p; time LumenGrid adds to each frame, 1.2 before → after these changes, Medium quality):
 
 | Scene | Before | After |
 |---|---|---|

@@ -84,7 +84,7 @@ bool settings_from_text(const std::string& text, Settings& out) {
     return true;
 }
 
-// ---- 1.1.2 features -------------------------------------------------------------------------------
+// ---- 1.2 features -------------------------------------------------------------------------------
 void shift_color(float rgb[3], float shift) {
     shift = std::clamp(shift, -1.0f, 1.0f);
     if (shift == 0 || !std::isfinite(rgb[0] + rgb[1] + rgb[2])) return;

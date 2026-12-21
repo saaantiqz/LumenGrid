@@ -18,7 +18,7 @@ namespace lg::lamps {
 RegionMix region_mix(double lat, double lon) {
     struct Box { double s, n, w, e; RegionMix m; };
     // First match wins: specific areas before the larger ones that contain them.
-    // 1.1.2: LED shares from published counts (docs/05 section 4); boxes without a source keep 1.1.1's values.
+    // 1.2: LED shares from published counts (docs/05 section 4); boxes without a source keep 1.1.1's values.
     static const Box kBoxes[] = {
         // LA: 98 % LED (city), County streets 2700 K.
         {33.0, 35.0, -119.5, -116.5, {0.05f, 0.05f, 0.05f, 0.40f, "Los Angeles (98% LED)", 0.20f}},
@@ -81,7 +81,7 @@ bool rural_roads_dark(double lat, double lon) {
     // Europe, Iceland to the Urals' western edge, Gibraltar to the North Cape (Turkey's European side included):
     // rural roads generally unlit except motorways near junctions (CEDR).
     if (lat >= 35.0 && lat <= 71.5 && lon >= -25.0 && lon <= 40.0) return true;
-    // USA/Canada (1.1.2): road lighting by warrant (FHWA): rural interstates and country roads unlit, interchanges
+    // USA/Canada (1.2): road lighting by warrant (FHWA): rural interstates and country roads unlit, interchanges
     // lit. Junction masts are kept; towns keep their lit roads.
     return lat >= 24.0 && lat < 72.0 && lon >= -170.0 && lon < -52.0;
 }

@@ -85,7 +85,7 @@ int main() {
         Settings g;  // Windows line ends, a truncated last line
         CHECK(settings_from_text("LumenGrid preset: x\r\nbrightness 0.5\r\nhouses 1.2\r\ntraff", g) && g.bright == 0.5f && std::fabs(g.opt.houses - 1.2f) < 1e-6);
     }
-    // --- 1.1.2 settings: new lines round trip; per-computer lines only in the prefs file; old files keep defaults
+    // --- 1.2 settings: new lines round trip; per-computer lines only in the prefs file; old files keep defaults
     {
         Settings a;
         a.color = -0.6f; a.alt_dim = 0.4f; a.late_night = false; a.fps_target = 45; a.off_near = "EGLL KJFK:8";
@@ -152,7 +152,7 @@ int main() {
         CHECK(g.update(0, 30, 1, 100) && g.limit_km == 0);    // switched off: limit gone
         CHECK(guarded_range_km(0, 0) == 0 && guarded_range_km(0, 120) == 120 && guarded_range_km(80, 120) == 80 && guarded_range_km(200, 120) == 120);
     }
-    // --- 1.1.2 quality: merge strips along the view
+    // --- 1.2 quality: merge strips along the view
     {
         CHECK(quality_spec(3).px == 0 && quality_spec(2).px == 0 && quality_spec(0).px > quality_spec(1).px && quality_spec(1).px > 0);
         CHECK(quality_spec(2).hscale == 1 && quality_spec(3).hscale < 1 && quality_spec(0).hscale > 1);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #pragma once
-// Disk cache of placed lamps (1.1.2): a tile's lamps with their ground heights, so a second flight over the same
+// Disk cache of placed lamps (1.2): a tile's lamps with their ground heights, so a second flight over the same
 // area skips reading the scenery (1-2 s per tile) and the terrain probes on X-Plane's main thread.
 // A file is used only when its key matches exactly (LumenGrid version, placement settings, scenery order,
 // library.txt files, apt.dat files, the tile's DSF files) and every file the lamps were read from (road

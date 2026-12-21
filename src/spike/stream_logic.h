@@ -50,7 +50,7 @@ inline Radii radii_for(double alt_m, int range_km) {
 // Tiles (lat, lon) whose nearest point is within `radius_m` of (lat, lon): what the plugin reads at that distance.
 std::vector<std::pair<int, int>> tiles_within(double lat, double lon, double radius_m);
 
-// Settings file and presets. Defaults (1.1.2): a bit softer than 1.1.1 (testers, VR): brightness 80 %, traffic
+// Settings file and presets. Defaults (1.2): a bit softer than 1.1.1 (testers, VR): brightness 80 %, traffic
 // and house light 70 %.
 constexpr int kRangeMinKm = 20, kRangeMaxKm = 300;  // distance slider; the right end means "to the horizon"
 struct Settings {
@@ -87,7 +87,7 @@ inline Settings keep_machine(Settings s, const Settings& cur) {
     return s;
 }
 
-// ---- 1.1.2 features -------------------------------------------------------------------------------
+// ---- 1.2 features -------------------------------------------------------------------------------
 // Lamp colour: shift < 0 mixes a street lamp's colour towards orange sodium, > 0 towards white LED (4000 K).
 void shift_color(float rgb[3], float shift);
 
@@ -119,7 +119,7 @@ struct OffNear { std::string icao; float km; };
 std::vector<OffNear> parse_off_near(const std::string& text);
 std::string off_near_text(const std::vector<OffNear>& v);  // normalised: "EGLL KJFK:8"
 
-// ---- quality: lights that overlap on screen are merged (1.1.2) -------------------------------------
+// ---- quality: lights that overlap on screen are merged (1.2) -------------------------------------
 // Seen at a shallow angle, a city is squashed vertically: lamps one behind the other along the line of sight
 // land within a pixel or two of each other on screen. Those are merged into one light (summed intensity)
 // along the view direction; across the view nothing changes, so the far city keeps its width and density.
@@ -129,7 +129,7 @@ struct QualitySpec { float px, hscale; int kmax; };
 inline QualitySpec quality_spec(int q) {
     switch (std::clamp(q, 0, 3)) {
         // Merging along the view follows the camera, so lights shift a little when it turns or zooms: only for
-        // slower PCs. High (default) and Ultra never do it (1.1.2 testing: blinking and moving lights).
+        // slower PCs. High (default) and Ultra never do it (1.2 testing: blinking and moving lights).
         case 0: return {2.5f, 1.4f, 16};  // Low
         case 1: return {1.0f, 1.0f, 8};   // Medium: lights that overlap within a pixel
         case 2: return {0.0f, 1.0f, 1};   // High (default): as 1.1.1

@@ -52,7 +52,7 @@ bool write_b1_lights_obj(const std::string& path, const std::vector<ObjLamp>& la
 // effects can treat them differently (traffic thins out, houses go dark, lamps follow the council policy).
 struct LodLight { float x, y, z, r, g, b, cd; uint8_t far_only = 0, cls = 0; uint16_t n = 1; };  // n: lamps merged into it
 struct LodLevel { float near_m, far_m; std::vector<LodLight> lights; };
-// A piece's lights as kept in RAM (1.1.2: 16 bytes a light instead of 32, so the lamp data in RAM halves):
+// A piece's lights as kept in RAM (1.2: 16 bytes a light instead of 32, so the lamp data in RAM halves):
 // positions in steps of `scale` metres (y in quarter metres), colour in 8 bits a channel, intensity on a log
 // scale (0.03 % steps), unpacked only while a light file is written.
 struct PackedLight { int16_t x, y, z; uint8_t r, g, b, flags; uint16_t cd, n, spare; };
@@ -90,15 +90,15 @@ struct LightFx {
     bool flicker = false;
     bool aim = true;
     float cd_scale = 1.0f;  // user "Light size": X-Plane sizes a billboard by its intensity, so smaller = dimmer
-    // Late-night state written into the file instead of hidden copies (1.1.2): -1 = both states in the file,
+    // Late-night state written into the file instead of hidden copies (1.2): -1 = both states in the file,
     // switched by night_dataref (LED lamps stored twice); 0 = evening (every lamp, full); 1 = late night
     // (part-night lamps and the late share of traffic/houses left out, dimmed lamps written dimmed).
     int night_state = -1;
-    // Merged lights written brighter by n^merge_alpha (1.1.2): X-Plane draws one light of 4x the intensity
+    // Merged lights written brighter by n^merge_alpha (1.2): X-Plane draws one light of 4x the intensity
     // dimmer than 4 lights, so a merged level looked darker than the one nearer it (a line across cities).
     float merge_alpha = 0.0f;
     float cell_m = 0;  // merge cell size the lights were made with (0 = single lamps): see merged_cd
-    // Late night by district (1.1.2): the piece's origin (degrees) places each light in a ~3 km district;
+    // Late night by district (1.2): the piece's origin (degrees) places each light in a ~3 km district;
     // night_off is the share of districts going dark, night_half the share of lamps that go in such a district,
     // hwy_off the share of motorway lamps (class 3) switched off.
     double lat0 = 0, lon0 = 0;
@@ -109,7 +109,7 @@ constexpr uint8_t kClsStreet = 0, kClsTraffic = 1, kClsHouse = 2, kClsMotorway =
 // Intensity a merged light (n lamps, summed intensity l.cd) is drawn with, in cells of cell_m metres:
 //  - a few lamps merged close up must not look like one big lamp hanging in the air: at most K times their
 //    average, K = 1.3 up to 88 m cells (out to ~25 km), then growing a little faster than the cell area, so the
-//    light per area climbs smoothly with distance (1.1.2 had full sums from 200 m cells: a step at 25 km);
+//    light per area climbs smoothly with distance (1.2 had full sums from 200 m cells: a step at 25 km);
 //  - far merged lights get the boost n^alpha (X-Plane draws one bright light smaller than the many it
 //    replaces), phased in from 88 m to 500 m cells and halved again towards the 1.5 km cells at the horizon,
 //    so the horizon is a softer glow instead of big white dots.

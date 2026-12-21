@@ -1,4 +1,4 @@
-# 05 — Real-world street lighting: sources and what LumenGrid does with them (1.1.2)
+# 05 — Real-world street lighting: sources and what LumenGrid does with them (1.2)
 
 Research done 2026-12-21 with web search and the documents linked below. Only public, free sources were used;
 nothing was bought and no site was signed into. Each value lists the region, the source, how sure we are, and
@@ -195,4 +195,4 @@ hold more than ~150 lamps per km².
 
 **Chosen:** commercial car-park lighting along main roads follows the per-person ratio: full in the Americas, Gulf
 and Australia, 0.5 × in Europe and Japan. The per-city check is done by eye on the benchmark screenshots (see the
-1.1.2 report), not against satellite numbers.
+1.2 report), not against satellite numbers.

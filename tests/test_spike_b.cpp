@@ -289,7 +289,7 @@ int main(int argc, char** argv) {
         CHECK(fc.flicker == 0 && fc.dimmed == 0);
     }
 
-    // --- 1.1.2 merge along the view: strips k cells long pointing at the camera, fixed in the world
+    // --- 1.2 merge along the view: strips k cells long pointing at the camera, fixed in the world
     {
         using lg::spike::LodLight;
         std::vector<LodLight> row;  // 40 lamps every 10 m along +x (the view direction), white, 1000 cd each
@@ -341,7 +341,7 @@ int main(int argc, char** argv) {
             }
         }
     }
-    // --- 1.1.2 packed lights (16 bytes): positions, colour, intensity and counts survive the round trip
+    // --- 1.2 packed lights (16 bytes): positions, colour, intensity and counts survive the round trip
     {
         std::vector<lg::spike::LodLight> ls = {{-12000.5f, 812.25f, 9000.0f, 1, 0.463f, 0.176f, 7500, 1, 3, 1},
                                                {35.2f, -40.0f, -11999, 0.62f, 0.07f, 1, 2.5e6f, 0, 1, 900}};
@@ -355,7 +355,7 @@ int main(int argc, char** argv) {
                  u[i].far_only == ls[i].far_only;
         CHECK(ok);
     }
-    // --- 1.1.2 late-night state in the file: no hidden copies, no night animation
+    // --- 1.2 late-night state in the file: no hidden copies, no night animation
     {
         std::vector<lg::spike::LodLight> led;  // LED lamps (blue >= 0.3) under 13,000 cd
         for (int i = 0; i < 2000; ++i) led.push_back({(float)(i % 50) * 7.0f, 0, (float)(i / 50) * 7.0f, 1, 0.9f, 0.8f, 9000});

@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
     tn.defs.push_back(std::make_shared<scen::NetDef>(net));
     std::vector<lamps::RoadLamp> out;
     lamps::PlaceStats st;
-    lamps::PlaceOptions lit_opt;  // a lone road in the USA is dark between towns by default (1.1.2): ask for it lit
+    lamps::PlaceOptions lit_opt;  // a lone road in the USA is dark between towns by default (1.2): ask for it lit
     lit_opt.country = lit_opt.motorway = 1;
     lamps::place_lamps(tn, [](double, double) { return true; }, out, st, nullptr, lit_opt);
     CHECK(st.chains_with_rules == 1);
@@ -313,7 +313,7 @@ int main(int argc, char** argv) {
                     "1 0 0 0 HELI h\n130 b\n111 41.0 -74.0\n111 41.0 -73.98\n113 41.02 -73.98\n", seen2);
         CHECK(std::fabs(a2.centers["DATM"].lat - 40.5) < 1e-9 && std::fabs(a2.centers["DATM"].lon + 73.5) < 1e-9);
         CHECK(std::fabs(a2.centers["HELI"].lat - 41.01) < 1e-9);  // boundary only
-        {  // parsed index saved and read back (1.1.2 airport cache): same masks and centres; other key refused
+        {  // parsed index saved and read back (1.2 airport cache): same masks and centres; other key refused
             const std::string f = (std::filesystem::temp_directory_path() / "lumengrid_apt_test.lga").u8string();
             CHECK(ai.save(f, "k1"));
             scen::AirportIndex b, c;

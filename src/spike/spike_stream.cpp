@@ -85,15 +85,15 @@ namespace {
 // out as the brightest patches. Ratio side street : arterial : highway about 1 : 2.6 : 3.8.
 // House/window light is dim and warm; motorway high masts (25 m, several floodlights each) are the brightest.
 // Extras are sparse (to keep the light count low), so each point stands for more cars/windows/floodlights.
-// 1.1.2: car parks 24,000 -> 14,000 cd and junction masts 45,000 -> 26,000 cd: one point stands for a whole
+// 1.2: car parks 24,000 -> 14,000 cd and junction masts 45,000 -> 26,000 cd: one point stands for a whole
 // car park or mast, and at full value it read as a lone big dot hanging over the town.
 // Kinds: residential, primary, highway, headlights, taillights, car park, house, junction mast, heritage lantern
 // (0.6x a side-street lamp: lower and smaller), Japanese security light (~0.45x: 1,000-2,000 lm units).
 constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 14000.0f, 3500.0f, 26000.0f, 4500.0f, 3400.0f};
-constexpr const char* kVersion = "1.1.2";
+constexpr const char* kVersion = "1.2";
 constexpr int kNumBands = 10;
 // near, far, merge cell (0 = every lamp). Bands 0-6 are mode G's; 7-9 extend it to the horizon.
-// 1.1.2: cells within 25 km are 0.7x the 1.1.1 size (~1/180 of the distance): lamps a few metres apart were
+// 1.2: cells within 25 km are 0.7x the 1.1.1 size (~1/180 of the distance): lamps a few metres apart were
 // merged into one dot that stood out like a beacon.
 const spike::LodSpec kBands[kNumBands] = {{0, 2500, 0},        {2500, 4000, 14},      {4000, 6500, 22},     {6500, 10000, 35},
                                           {10000, 16000, 56},   {16000, 25000, 88},    {25000, 40000, 200},  {40000, 120000, 320},
@@ -108,7 +108,7 @@ constexpr int kNumLevels = kTreeDepth + 1;
 constexpr double kSplitK = 4.0;
 // What a node keeps in RAM: lights pre-merged at 1/40 of its size (finer than any band it will use: it is
 // shown from ~4x its size, where the band cell is ~1/125 of the distance = ~1/33 of its size); leaves keep every lamp.
-inline float premerge_for(int depth, double size_m) { return depth == kTreeDepth ? 0.0f : (float)(size_m / 48.0); }  // 1/48: finer than the 1.1.2 near cells
+inline float premerge_for(int depth, double size_m) { return depth == kTreeDepth ? 0.0f : (float)(size_m / 48.0); }  // 1/48: finer than the 1.2 near cells
 // X-Plane draws its own street-lamp objects (with their road light pools and glow) out to ATTR_LOD 750 m,
 // stretched by its LOD settings. Our near objects start at the same ATTR_LOD distance, so X-Plane applies the
 // same stretch to both: its lamps up close, ours from where they fade.
@@ -207,14 +207,14 @@ struct Cell {
 };
 std::vector<Cell> g_cells;
 std::vector<int> g_free_cells;
-// Cells with an instance, so per-frame work and counts never scan every cell (1.1.2: up to 3 million cells,
+// Cells with an instance, so per-frame work and counts never scan every cell (1.2: up to 3 million cells,
 // and the 10 s status line scanned them all twice).
 std::vector<int> g_live;
 size_t g_held = 0;       // lights held by all instances
 size_t g_src_bytes = 0;  // lamp data of all cells
 size_t g_fx_clean = 0;   // live cells checked in a row with nothing to update (pace_fx stops at g_live.size())
 // ---- X-Plane object calls, timed ----------------------------------------------------------------
-// X-Plane can hold an instance or object call for a long time while it loads its own scenery (1.1.2 flight
+// X-Plane can hold an instance or object call for a long time while it loads its own scenery (1.2 flight
 // logs: frames of 0.4-1.7 s right after a tile came in, when a whole tile's lights changed in one frame).
 // Every call is timed. Once one blocks, or a frame's calls add up, this frame makes no more switches; and the
 // number of switches a frame may make follows what the calls have cost lately.
@@ -805,12 +805,12 @@ inline void step_time(int k, double us) { g_step_sum[k] += us; g_step_max[k] = s
 XPLMMenuID g_menu = nullptr;
 int g_mi_on = 0, g_mi_off = 0;
 bool g_on = true;
-// 1.1.2 efficiency switches (all on; the benchmark suite turns them off one by one to measure each).
+// 1.2 efficiency switches (all on; the benchmark suite turns them off one by one to measure each).
 struct Tune {
     bool stagger = true;       // far tiles walked every 4th frame
     bool day_off = true;       // no instances in daylight
     bool static_night = false; // late-night state written into the files: measured no gain, and a rewrite of every
-                               // file at the late-night switch; off (1.1.2 suite)
+                               // file at the late-night switch; off (1.2 suite)
     bool radial = true;        // lights overlapping on screen merged along the view (quality setting)
 };
 Tune g_tune;
@@ -994,7 +994,7 @@ double cell_near(Cell& c, double cx, double cy, double cz) {
 int want_band(const Cell& c) {
     int lo = 0, hi = kNumBands - 1;
     // Each piece moves its band edges by up to +-15 % (fixed per place), so a change of detail is a ragged zone
-    // rather than a straight line across a city that follows the camera (1.1.2 testing).
+    // rather than a straight line across a city that follows the camera (1.2 testing).
     uint32_t hsh = (uint32_t)std::lround(c.lat * 4096.0) * 2654435761u ^ (uint32_t)std::lround(c.lon * 4096.0) * 2246822519u;
     hsh ^= hsh >> 15;
     hsh *= 2246822519u;
@@ -1083,7 +1083,7 @@ int show_band(const Cell& c) {
 
 // What a cell may show. Something already shown keeps any loaded band until the right one is in (no holes);
 // a cell that shows nothing yet waits for a band of about the right detail, so an area never appears first as
-// a coarse grid of big dots (1.1.2 testing) but fades in at its own detail.
+// a coarse grid of big dots (1.2 testing) but fades in at its own detail.
 int first_band(const Cell& c) {
     if (c.cur >= 0) return show_band(c);
     if (c.want < 0) return -1;
@@ -1664,7 +1664,7 @@ void run_reveal() {
 }
 
 // A replacement tile takes over in three steps, so no frame makes a whole tile's worth of X-Plane calls (the
-// 1.1.2 freezes): it loads what it would show (deciding only); then its instances are made hidden, a few per
+// 1.2 freezes): it loads what it would show (deciding only); then its instances are made hidden, a few per
 // frame under the switch budget, while the old tile still shows; then the sweep shows it.
 bool try_swap(Tile& t) {
     Tile& r = *t.repl;
@@ -1944,7 +1944,7 @@ const Scene kScenes[] = {
     {"LA_2000m_night_cached", 33.960, -118.510, 2000, 90, -6, 23.0, 90, true},
 };
 constexpr int kNumScenes = (int)(sizeof kScenes / sizeof kScenes[0]);
-// Each scene is measured with every variant: "new" (all 1.1.2 efficiency switches on), "before" (all off: the
+// Each scene is measured with every variant: "new" (all 1.2 efficiency switches on), "before" (all off: the
 // checkpoint's light files and behaviour), "no_merge" (all on but the merge along the view).
 struct Variant { const char* name; Tune t; };
 const Variant kVariants[] = {
@@ -2058,7 +2058,7 @@ void suite_finish(const char* why) {
 void suite_start() {
     g_bench.running = false;
     // The first visits read the scenery (the cache is not read, only written); the last one reads the cache.
-    // 1.1.1/1.1.2 emptied the cache here: that threw away the user's cache, and tiles loaded before the suite
+    // 1.1.1/1.2 emptied the cache here: that threw away the user's cache, and tiles loaded before the suite
     // stayed in RAM, so the "cached" visit measured nothing.
     g_cache_read_off = true;
     g_cache_hits = g_cache_misses = 0;
@@ -2315,7 +2315,7 @@ void tick_fades() {
     }
 }
 
-// Walks the instanced cells only, and only after a value changed (1.1.2: it scanned 8,192 of all cells every
+// Walks the instanced cells only, and only after a value changed (1.2: it scanned 8,192 of all cells every
 // frame, ~0.15 ms, whether anything had changed or not).
 void pace_fx() {
     const size_t N = g_live.size();
@@ -2521,7 +2521,7 @@ float loop_cb(float, float, int, void*) {
     }
 
     s.plugin_us = (float)(qpc_us() - t_start);
-    suite_frame(s, t_start);  // after plugin_us is known (1.1.2 suite: that column read 0)
+    suite_frame(s, t_start);  // after plugin_us is known (1.2 suite: that column read 0)
     if (g_bench.running) bench_frame(s, t_start);
     if (s.frame_ms > 0) g_win.push_back(s);
     static double last_log = qpc_us();
@@ -3246,7 +3246,7 @@ void show_settings() {
 // ---- About window: plain text in an X-Plane floating window ---------------------------------------
 XPLMWindowID g_about = nullptr;
 const char* const kAboutLines[] = {
-    "LumenGrid 1.1.2",
+    "LumenGrid 1.2",
     "",
     "Street lights for every city in X-Plane 12, from up close to the horizon.",
     "",
@@ -3538,7 +3538,7 @@ void make_bug_report() {
 constexpr const char* kDownloadUrl = "https://forums.x-plane.org/files/file/103071-lumengrid-street-lights-to-the-horizon-for-every-city/";
 std::thread g_upd_thread;
 std::mutex g_upd_mx;
-std::string g_upd_latest;          // e.g. "1.1.2", empty on failure
+std::string g_upd_latest;          // e.g. "1.2", empty on failure
 std::atomic<int> g_upd_state{0};   // 0 idle, 1 checking, 2 finished (result in g_upd_latest)
 bool g_upd_manual = false;         // started from the menu: also say "up to date" / "could not check"
 int g_mi_update = -1;
@@ -3789,7 +3789,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
         {&g_cmd_next_preset, "lumengrid/next_preset", "LumenGrid: load the next preset"},
         {&g_cmd_prev_preset, "lumengrid/previous_preset", "LumenGrid: load the previous preset"},
         {&g_cmd_report, "lumengrid/bug_report", "LumenGrid: make a bug report file"},
-        // Testing tools, not in the menu (1.1.2): bind them to a key or run them from X-Plane's command search.
+        // Testing tools, not in the menu (1.2): bind them to a key or run them from X-Plane's command search.
         {&g_cmd_bench, "lumengrid/benchmark", "LumenGrid: run the benchmark (75 s, hands off)"},
         {&g_cmd_suite, "lumengrid/benchmark_suite", "LumenGrid: run or stop the benchmark suite (10 scenes, ~80 min, hands off)"},
     };
