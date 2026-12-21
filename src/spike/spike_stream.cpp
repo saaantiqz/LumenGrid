@@ -1934,6 +1934,10 @@ const Scene kScenes[] = {
     {"KLGA_approach_night", 40.700, -73.935, 600, 31, -4, 23.0, 80},    // RWY 04 final over Brooklyn, Manhattan left
     {"EDDF_approach_night", 50.082, 8.766, 900, 249, -3, 23.0, 80},     // 25L/25R final, 15 km out
     {"FL350_Germany_night", 51.300, 9.500, 10668, 200, -4, 23.0, 230},  // over Kassel, looking towards Frankfurt
+    {"Manhattan_10000ft_night", 40.600, -74.030, 3048, 20, -12, 23.0, 120},  // over the Narrows, Manhattan ahead
+    {"Frankfurt_5000ft_night", 50.020, 8.560, 1524, 35, -10, 23.0, 100},    // south-west of the city, looking north-east
+    {"Paris_3000ft_night", 48.820, 2.290, 914, 40, -12, 23.0, 90},          // south-west of the old town, looking at it
+    {"LA_hills_horizon_night", 34.120, -118.300, 420, 165, 0, 23.0, 60},    // low over Griffith Park, the city's horizon
     {"EDDF_approach_day", 50.082, 8.766, 900, 249, -3, 13.0, 80},       // the same view at 13:00 (lights hidden)
     // Back to LA with every tile let go first: its tiles now come from the lamp cache (the suite's earlier
     // visits read the scenery and wrote it). Load time only.
@@ -3787,7 +3791,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
         {&g_cmd_report, "lumengrid/bug_report", "LumenGrid: make a bug report file"},
         // Testing tools, not in the menu (1.1.2): bind them to a key or run them from X-Plane's command search.
         {&g_cmd_bench, "lumengrid/benchmark", "LumenGrid: run the benchmark (75 s, hands off)"},
-        {&g_cmd_suite, "lumengrid/benchmark_suite", "LumenGrid: run or stop the benchmark suite (scenes, ~50 min, hands off)"},
+        {&g_cmd_suite, "lumengrid/benchmark_suite", "LumenGrid: run or stop the benchmark suite (10 scenes, ~80 min, hands off)"},
     };
     for (auto& c : extra) {
         *c.ref = XPLMCreateCommand(c.name, c.desc);

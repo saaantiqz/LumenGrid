@@ -215,7 +215,7 @@ Commands you can bind to a key or joystick button (Settings > Keyboard):
 - lumengrid/benchmark         for testers: measures what LumenGrid costs on
                               your PC (75 s, hands off; result in Log.txt)
 - lumengrid/benchmark_suite   for testers: MOVES YOUR AIRCRAFT to fixed scenes
-                              and measures each (~50 min, hands off; run it
+                              and measures each (~80 min, hands off; run it
                               again to stop). Results: suite_results.csv
 
 
