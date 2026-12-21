@@ -11,6 +11,11 @@
 
 Thanks to everyone who sent logs, screenshots and reports.
 
+**Downloads**
+- `LumenGrid-1.2.zip`: Windows
+- `LumenGrid-1.2-mac.zip`: Mac (Apple Silicon and Intel). First Mac build, not tested in the sim yet: please report problems. If macOS blocks it, run `xattr -dr com.apple.quarantine "X-Plane 12/Resources/plugins/LumenGrid"` in Terminal.
+- `LumenGrid-1.2-linux.zip`: Linux. First Linux build, not tested in the sim yet: please report problems.
+
 **More realistic lights everywhere** (sources for every value: `docs/05-real-world-sources.md` on GitHub)
 - **Real lamp mixes per country**: how much is still orange sodium and how much is LED now comes from published counts (USA, UK, Italy, Spain, Brazil, Japan, Australia, Gulf and more). New areas of their own: Montreal (all warm 3000 K LED), Buenos Aires, Singapore, Moscow, South Korea, Japan. A new warm 2700 K LED colour (France's warm conversions, LA County).
 - **Old towns have heritage lanterns**: in about 40 historic centres (Paris, Rome, Prague, Amsterdam, Boston's Beacon Hill, New Orleans' French Quarter...) a third of the side-street lamps are low, warm and softer.
