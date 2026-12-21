@@ -354,6 +354,9 @@ std::atomic<bool> g_airports_ready{false};
 std::string g_cache_dir, g_scen_fp, g_apt_fp;
 int g_xp_ver = 0;
 std::atomic<int> g_cache_hits{0}, g_cache_misses{0}, g_cache_saves{0};
+// Benchmark suite: tiles are read from the scenery, not the cache (which is still written), so its first visits
+// measure loads from the scenery; the user's cache files stay as they are.
+std::atomic<bool> g_cache_read_off{false};
 std::string hex64(uint64_t v) { char b[20]; std::snprintf(b, sizeof b, "%016llx", (unsigned long long)v); return b; }
 // Everything that decides which lamps a tile gets and where, except the files it is read from (checked
 // separately): version, settings, scenery order and libraries, airports, the tile's DSF in every pack.
@@ -383,7 +386,7 @@ void job_read(Job& j) {
     double t0 = qpc_us();
     // Disk cache first (a tile read without probes can use one read with probes: better heights).
     w.cache_key = tile_cache_key(w, w.probe);
-    if (!w.cache_key.empty()) {
+    if (!w.cache_key.empty() && !g_cache_read_off) {
         std::vector<std::string> keys;
         if (!w.probe) keys.push_back(tile_cache_key(w, true));
         keys.push_back(w.cache_key);
@@ -1932,7 +1935,8 @@ const Scene kScenes[] = {
     {"EDDF_approach_night", 50.082, 8.766, 900, 249, -3, 23.0, 80},     // 25L/25R final, 15 km out
     {"FL350_Germany_night", 51.300, 9.500, 10668, 200, -4, 23.0, 230},  // over Kassel, looking towards Frankfurt
     {"EDDF_approach_day", 50.082, 8.766, 900, 249, -3, 13.0, 80},       // the same view at 13:00 (lights hidden)
-    // Back to LA: its tiles now come from the lamp cache (emptied when the suite starts). Load time only.
+    // Back to LA with every tile let go first: its tiles now come from the lamp cache (the suite's earlier
+    // visits read the scenery and wrote it). Load time only.
     {"LA_2000m_night_cached", 33.960, -118.510, 2000, 90, -6, 23.0, 90, true},
 };
 constexpr int kNumScenes = (int)(sizeof kScenes / sizeof kScenes[0]);
@@ -2043,18 +2047,18 @@ void suite_finish(const char* why) {
         std::fclose(f);
     }
     g_suite_csv.clear();
+    g_cache_read_off = false;
     log("stream: SUITE finished (%s); results added to %s. The sim stays paused.", why, path.c_str());
 }
 
 void suite_start() {
     g_bench.running = false;
-    {  // lamp cache emptied, so the first visits measure loads from the scenery and the last one from the cache
-        size_t n = 0;
-        for (const auto& e : plat::list_dir(g_cache_dir))
-            if (!e.is_dir && e.name.size() > 4 && e.name.compare(e.name.size() - 4, 4, ".lgc") == 0) { plat::delete_file(g_cache_dir + e.name); ++n; }
-        g_cache_hits = g_cache_misses = 0;
-        log("stream: SUITE: lamp cache emptied (%zu files)", n);
-    }
+    // The first visits read the scenery (the cache is not read, only written); the last one reads the cache.
+    // 1.1.1/1.1.2 emptied the cache here: that threw away the user's cache, and tiles loaded before the suite
+    // stayed in RAM, so the "cached" visit measured nothing.
+    g_cache_read_off = true;
+    g_cache_hits = g_cache_misses = 0;
+    log("stream: SUITE: tiles read from the scenery until the cached scene (the lamp cache is kept)");
     g_suite = Suite{};
     g_suite.running = true;
     apply_tune(kVariants[0].t);
@@ -2168,6 +2172,15 @@ void suite_frame(const Sample& s, double now) {
     if (u.phase != SU_PLACE && dr_paused && !XPLMGetDatai(dr_paused) && g_cmd_pause) XPLMCommandOnce(g_cmd_pause);
     switch (u.phase) {
         case SU_PLACE:
+            if (sc.load_only) {  // every tile let go, so this visit loads from the lamp cache, not from RAM
+                while (!g_reveal.items.empty()) { g_xp_busy = false; run_reveal(); }
+                for (auto& [k, t] : g_tiles) retire_tile(t);
+                g_tiles.clear();
+                g_last_tile_update = 0;
+                g_cache_read_off = false;
+                g_cache_hits = g_cache_misses = 0;
+                log("stream: SUITE: all tiles let go; the next visit reads the lamp cache");
+            }
             set_on(true);
             u.round = 0;
             u.t_place = now;
@@ -2561,6 +2574,7 @@ std::string g_skip_ver;      // "Skip this version" in the update notice
 enum { M_ON = 1, M_OFF, M_BENCH, M_ABOUT, M_SETTINGS, M_UPDATE, M_RELOAD, M_REPORT, M_SUITE };
 XPLMCommandRef g_cmd_toggle = nullptr, g_cmd_fade = nullptr, g_cmd_settings = nullptr, g_cmd_reload = nullptr;
 XPLMCommandRef g_cmd_bright_up = nullptr, g_cmd_bright_down = nullptr, g_cmd_next_preset = nullptr, g_cmd_prev_preset = nullptr, g_cmd_report = nullptr;
+XPLMCommandRef g_cmd_bench = nullptr, g_cmd_suite = nullptr;  // testing tools: commands only
 
 
 std::string prefs_path() { return g_dir + "LumenGrid_prefs.txt"; }
@@ -3657,6 +3671,8 @@ int cmd_cb(XPLMCommandRef cmd, XPLMCommandPhase phase, void*) {
     else if (cmd == g_cmd_next_preset) step_preset(1);
     else if (cmd == g_cmd_prev_preset) step_preset(-1);
     else if (cmd == g_cmd_report) make_bug_report();
+    else if (cmd == g_cmd_bench) menu_cb(nullptr, (void*)M_BENCH);
+    else if (cmd == g_cmd_suite) menu_cb(nullptr, (void*)M_SUITE);
     return 0;
 }
 
@@ -3769,14 +3785,15 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
         {&g_cmd_next_preset, "lumengrid/next_preset", "LumenGrid: load the next preset"},
         {&g_cmd_prev_preset, "lumengrid/previous_preset", "LumenGrid: load the previous preset"},
         {&g_cmd_report, "lumengrid/bug_report", "LumenGrid: make a bug report file"},
+        // Testing tools, not in the menu (1.1.2): bind them to a key or run them from X-Plane's command search.
+        {&g_cmd_bench, "lumengrid/benchmark", "LumenGrid: run the benchmark (75 s, hands off)"},
+        {&g_cmd_suite, "lumengrid/benchmark_suite", "LumenGrid: run or stop the benchmark suite (scenes, ~50 min, hands off)"},
     };
     for (auto& c : extra) {
         *c.ref = XPLMCreateCommand(c.name, c.desc);
         XPLMRegisterCommandHandler(*c.ref, cmd_cb, 1, nullptr);
     }
     XPLMAppendMenuSeparator(g_menu);
-    XPLMAppendMenuItem(g_menu, "Run benchmark (75 s, hands off)", (void*)M_BENCH, 0);
-    XPLMAppendMenuItem(g_menu, "Run benchmark suite (6 scenes, ~50 min, hands off; again to stop)", (void*)M_SUITE, 0);
     g_mi_update = XPLMAppendMenuItem(g_menu, "Check for updates", (void*)M_UPDATE, 0);
     XPLMAppendMenuSeparator(g_menu);
     {
@@ -3808,7 +3825,7 @@ PLUGIN_API void XPluginStop() {
     if (g_cmd_fade) XPLMUnregisterCommandHandler(g_cmd_fade, cmd_cb, 1, nullptr);
     if (g_cmd_settings) XPLMUnregisterCommandHandler(g_cmd_settings, cmd_cb, 1, nullptr);
     if (g_cmd_reload) XPLMUnregisterCommandHandler(g_cmd_reload, cmd_cb, 1, nullptr);
-    for (XPLMCommandRef c : {g_cmd_bright_up, g_cmd_bright_down, g_cmd_next_preset, g_cmd_prev_preset, g_cmd_report})
+    for (XPLMCommandRef c : {g_cmd_bright_up, g_cmd_bright_down, g_cmd_next_preset, g_cmd_prev_preset, g_cmd_report, g_cmd_bench, g_cmd_suite})
         if (c) XPLMUnregisterCommandHandler(c, cmd_cb, 1, nullptr);
     if (g_swin) { XPDestroyWidget(g_swin, 1); g_swin = nullptr; }
     {
