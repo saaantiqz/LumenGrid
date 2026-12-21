@@ -206,10 +206,11 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
                     // Width: the omni share of a directional billboard. Interpolated by warmth (blue channel) so
                     // merged mixed lights land in between.
                     float hps = std::clamp((0.42f - l.b) / 0.24f, 0.0f, 1.0f);
-                    std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 1 0 %.2f\n", l.x, l.y, l.z, l.r, l.g, l.b, it.cd * fx.cd_scale,
-                                 0.25f + 0.45f * hps);
+                    std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 1 0 %.2f\n", l.x, l.y, l.z, l.r, l.g, l.b,
+                                 merged_cd({l.x, l.y, l.z, l.r, l.g, l.b, it.cd, 0, 0, l.n}, fx.merge_alpha) * fx.cd_scale, 0.25f + 0.45f * hps);
                 } else
-                    std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 0 0 1\n", l.x, l.y, l.z, l.r, l.g, l.b, it.cd * fx.cd_scale);
+                    std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 0 0 1\n", l.x, l.y, l.z, l.r, l.g, l.b,
+                                 merged_cd({l.x, l.y, l.z, l.r, l.g, l.b, it.cd, 0, 0, l.n}, fx.merge_alpha) * fx.cd_scale);
             }
             while (depth--) std::fprintf(f, "ANIM_end\n");
         }
@@ -233,7 +234,7 @@ std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const 
                 lv.lights.push_back({l.x, l.y, l.z, c[0], c[1], c[2], l.cd, l.far_only, l.cls});
             }
         } else {
-            struct Acc { double w = 0, x = 0, y = 0, z = 0, r = 0, g = 0, b = 0; uint8_t cls = 0; };
+            struct Acc { double w = 0, x = 0, y = 0, z = 0, r = 0, g = 0, b = 0; uint32_t n = 0; uint8_t cls = 0; };
             std::unordered_map<uint64_t, Acc> cells;
             for (const SrcLamp& l : lamps) {
                 int64_t cx = (int64_t)std::floor(l.x / sp.cell_m), cz = (int64_t)std::floor(l.z / sp.cell_m);
@@ -243,12 +244,14 @@ std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const 
                 const float* c = lamp_color(l.color);
                 a.w += l.cd; a.x += l.x * l.cd; a.y += l.y * l.cd; a.z += l.z * l.cd;
                 a.r += c[0] * l.cd; a.g += c[1] * l.cd; a.b += c[2] * l.cd;
+                ++a.n;
             }
             lv.lights.reserve(cells.size());
             for (auto& [k, a] : cells) {
                 double m = std::max(a.r, std::max(a.g, a.b));
                 if (m <= 0) continue;
-                lv.lights.push_back({(float)(a.x / a.w), (float)(a.y / a.w), (float)(a.z / a.w), (float)(a.r / m), (float)(a.g / m), (float)(a.b / m), (float)m, 0, a.cls});
+                lv.lights.push_back({(float)(a.x / a.w), (float)(a.y / a.w), (float)(a.z / a.w), (float)(a.r / m), (float)(a.g / m), (float)(a.b / m), (float)m, 0, a.cls,
+                                     (uint16_t)std::min<uint32_t>(a.n, 65535)});
             }
             // deterministic order (unordered_map iteration order is not)
             std::sort(lv.lights.begin(), lv.lights.end(), [](const LodLight& p, const LodLight& q) { return p.x != q.x ? p.x < q.x : p.z != q.z ? p.z < q.z : p.cls < q.cls; });
@@ -260,7 +263,7 @@ std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const 
 
 template <class CellOf>
 static std::vector<LodLight> merge_by(const std::vector<LodLight>& in, float cell_m, CellOf cell_of) {
-    struct Acc { double w = 0, x = 0, y = 0, z = 0, r = 0, g = 0, b = 0; uint8_t cls = 0; };
+    struct Acc { double w = 0, x = 0, y = 0, z = 0, r = 0, g = 0, b = 0; uint32_t n = 0; uint8_t cls = 0; };
     std::unordered_map<uint64_t, Acc> cells;
     cells.reserve(in.size() / 2 + 16);
     for (const LodLight& l : in) {
@@ -272,13 +275,15 @@ static std::vector<LodLight> merge_by(const std::vector<LodLight>& in, float cel
         double w = l.cd;  // same weights as build_lod_levels: a lamp's max-channel intensity
         a.w += w; a.x += l.x * w; a.y += l.y * w; a.z += l.z * w;
         a.r += l.r * w; a.g += l.g * w; a.b += l.b * w;
+        a.n += l.n;
     }
     std::vector<LodLight> out;
     out.reserve(cells.size());
     for (auto& [k, a] : cells) {
         double m = std::max(a.r, std::max(a.g, a.b));
         if (m <= 0 || a.w <= 0) continue;
-        out.push_back({(float)(a.x / a.w), (float)(a.y / a.w), (float)(a.z / a.w), (float)(a.r / m), (float)(a.g / m), (float)(a.b / m), (float)m, 0, a.cls});
+        out.push_back({(float)(a.x / a.w), (float)(a.y / a.w), (float)(a.z / a.w), (float)(a.r / m), (float)(a.g / m), (float)(a.b / m), (float)m, 0, a.cls,
+                       (uint16_t)std::min<uint32_t>(a.n, 65535)});
     }
     std::sort(out.begin(), out.end(), [](const LodLight& p, const LodLight& q) { return p.x != q.x ? p.x < q.x : p.z != q.z ? p.z < q.z : p.cls < q.cls; });
     return out;

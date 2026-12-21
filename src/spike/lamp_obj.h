@@ -7,6 +7,7 @@
 //      split into distance bands; each band's size is ~1.2 px at its far edge and its
 //      luminance is set so every lamp keeps the same luminous intensity (energy conserved).
 // No X-Plane dependency: unit-tested on the host.
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -49,7 +50,7 @@ bool write_b1_lights_obj(const std::string& path, const std::vector<ObjLamp>& la
 // Merged-light LOD object: one LIGHT_PARAM spot_params_bb_pm per light, grouped in ATTR_LOD ranges.
 // cls: 0 street/flood lamp, 1 traffic, 2 house light. Classes are never merged together, so late-night
 // effects can treat them differently (traffic thins out, houses go dark, lamps follow the council policy).
-struct LodLight { float x, y, z, r, g, b, cd; uint8_t far_only = 0, cls = 0; };
+struct LodLight { float x, y, z, r, g, b, cd; uint8_t far_only = 0, cls = 0; uint16_t n = 1; };  // n: lamps merged into it
 struct LodLevel { float near_m, far_m; std::vector<LodLight> lights; };
 // named_light: nullptr = photometric LIGHT_PARAM spot_params_bb_pm per light; otherwise LIGHT_NAMED <name> x y z
 // (fixed colour/intensity from X-Plane's lights.txt, used to compare per-light cost).
@@ -82,7 +83,11 @@ struct LightFx {
     // switched by night_dataref (LED lamps stored twice); 0 = evening (every lamp, full); 1 = late night
     // (part-night lamps and the late share of traffic/houses left out, dimmed lamps written dimmed).
     int night_state = -1;
+    // Merged lights written brighter by n^merge_alpha (1.1.2): X-Plane draws one light of 4x the intensity
+    // dimmer than 4 lights, so a merged level looked darker than the one nearer it (a line across cities).
+    float merge_alpha = 0.0f;
 };
+inline float merged_cd(const LodLight& l, float alpha) { return l.n > 1 && alpha > 0 ? l.cd * std::pow((float)l.n, alpha) : l.cd; }
 struct FxCounts { size_t lights = 0, night_off = 0, dimmed = 0, flicker = 0; };
 bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& levels, const LightFx& fx, FxCounts* counts = nullptr);
 

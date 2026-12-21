@@ -120,6 +120,7 @@ constexpr double kNightStartH = 0.5, kNightEndH = 5.0;              // local tim
 constexpr double kFlickerCycleS = 40.0;
 std::atomic<float> g_cd_scale{1.0f};  // light size option, read by the workers when writing light files
 std::atomic<float> g_color{0.0f};     // lamp colour option (-1 orange .. 1 white), read by the workers too
+std::atomic<float> g_merge_boost{0.25f};  // settings merge_boost, read by the workers
 std::atomic<int> g_write_night{0};    // late-night state the workers write (-1: both, switched by animation)
 constexpr double kDuskStartDeg = 1.5, kDuskFullDeg = -3.0;  // sun elevation: first lamps on, all on
 
@@ -564,6 +565,7 @@ void job_write(Job& j) {
     fx.cls_night_off[2] = 0.5f;
     fx.night_dim = j.night.dim;
     fx.cd_scale = g_cd_scale.load();
+    fx.merge_alpha = g_merge_boost.load();
     fx.flicker = j.band == 0;  // single lamps only: a merged far light is many lamps
     // Aiming tested 2026-12-11: X-Plane's directional falloff is far stronger than its notes suggest; from 2,000 m
     // most of the city is seen at a shallow angle and the far lamps faded. Off: lamps shine evenly again.
@@ -872,8 +874,15 @@ double cell_near(Cell& c, double cx, double cy, double cz) {
 
 int want_band(const Cell& c) {
     int lo = 0, hi = kNumBands - 1;
+    // Each piece moves its band edges by up to +-15 % (fixed per place), so a change of detail is a ragged zone
+    // rather than a straight line across a city that follows the camera (1.1.2 testing).
+    uint32_t hsh = (uint32_t)std::lround(c.lat * 4096.0) * 2654435761u ^ (uint32_t)std::lround(c.lon * 4096.0) * 2246822519u;
+    hsh ^= hsh >> 15;
+    hsh *= 2246822519u;
+    hsh ^= hsh >> 13;
+    const double jitter = 1.0 + 0.15 * ((hsh & 0xFFFF) / 32767.5 - 1.0);
     for (int b = lo; b < hi; ++b) {
-        double edge = kBands[b].far_m;
+        double edge = kBands[b].far_m * jitter;
         if (c.want >= 0) edge *= (b < c.want) ? (1 - kHyst) : (1 + kHyst);
         if (c.near_m < edge) return b;
     }
@@ -990,7 +999,7 @@ void visit(int ci, double cx, double cy, double cz) {
     // Every 16th walk of its tile (far tiles are walked every 4th frame, so frame/4 keeps every cell in turn).
     if (g_radial_budget > 0 && ((ci + (g_frame >> 2)) & 15) == 0) radial_check(ci);
     ensure(ci, c.want);
-    if (c.want > 0 && c.near_m < kBands[c.want - 1].far_m * 1.2) ensure(ci, c.want - 1);
+    if (c.want > 0 && c.near_m < kBands[c.want - 1].far_m * 1.35) ensure(ci, c.want - 1);  // 1.35: edges move +-15 %
 }
 
 // Per frame: walk every ready tile's level tree and decide what each cell should show. A parent hands over
@@ -2386,6 +2395,7 @@ void load_prefs() {
     g_opt = g_set.opt;
     g_cd_scale = g_set.bright;
     g_color = g_set.color;
+    g_merge_boost = g_set.merge_boost;
     g_late_night = g_set.late_night;
     g_range_km = g_set.range_km;
     set_quality(g_set.quality);
@@ -2398,7 +2408,8 @@ void sync_settings_ui();
 void apply_settings(const Settings& s) {
     const bool placed = !(s.opt == g_opt) || s.off_near != g_set.off_near;  // what is placed: read the roads again
     const bool rewrite = std::fabs(s.bright - g_set.bright) > 1e-3f || std::fabs(s.color - g_set.color) > 1e-3f ||
-                         std::fabs(s.alt_dim - g_set.alt_dim) > 1e-3f || s.quality != g_set.quality;  // only how lights look: rewrite in place
+                         std::fabs(s.alt_dim - g_set.alt_dim) > 1e-3f || s.quality != g_set.quality ||
+                         std::fabs(s.merge_boost - g_set.merge_boost) > 1e-3f;  // only how lights look: rewrite in place
     g_set = s;
     g_fade_low = s.fade;
     g_range_km = s.range_km;
@@ -2407,6 +2418,7 @@ void apply_settings(const Settings& s) {
     g_alt_factor = spike::alt_dim_factor(g_alt_level, s.alt_dim);
     g_cd_scale = s.bright * g_alt_factor;
     g_color = s.color;
+    g_merge_boost = s.merge_boost;
     set_quality(s.quality);
     if (placed) {
         g_opt = s.opt;

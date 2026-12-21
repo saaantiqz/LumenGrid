@@ -62,6 +62,7 @@ struct Settings {
     float alt_dim = 0.0f;   // 0-0.7: brightness taken off at high altitude (0 = off)
     bool late_night = true; // part-night switch-off and dimming after 00:30 local, where that is the practice
     int quality = 2;        // 0 Low, 1 Medium, 2 High, 3 Ultra: how far lights that overlap on screen are merged
+    float merge_boost = 0.25f;  // 0-0.6: merged far lights written brighter by (lamps merged)^this, so detail levels match
     // Per computer (kept when a preset is loaded or settings are pasted; not written into presets):
     int fps_target = 0;     // FPS guard: 0 off, else 15-120
     std::string off_near;   // airports where LumenGrid stays off: "EGLL KJFK:8" (ICAO[:km])

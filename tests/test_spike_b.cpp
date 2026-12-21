@@ -295,6 +295,13 @@ int main(int argc, char** argv) {
         bool same = m1.size() == m2.size();
         for (size_t i = 0; same && i < m1.size(); ++i) same = m1[i].x == m2[i].x && m1[i].z == m2[i].z && m1[i].cd == m2[i].cd;
         CHECK(same);  // deterministic
+        // lamps merged are counted (also through a second merge), and written brighter by n^alpha
+        CHECK(sq.size() == 8 && sq[0].n == 5 && k4[0].n == 20);
+        auto twice = lg::spike::merge_lights(sq, 200);
+        CHECK(twice.size() == 2 && twice[0].n + twice[1].n == 40);
+        CHECK(lg::spike::merged_cd(row[0], 0.25f) == 1000.0f);  // a single lamp: as it is
+        CHECK(std::fabs(lg::spike::merged_cd(k4[0], 0.25f) - 20000.0f * std::pow(20.0f, 0.25f)) < 1);
+        CHECK(lg::spike::merged_cd(k4[0], 0.0f) == k4[0].cd);
     }
     // --- 1.1.2 late-night state in the file: no hidden copies, no night animation
     {

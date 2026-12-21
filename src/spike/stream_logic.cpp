@@ -30,9 +30,9 @@ std::string settings_to_text(const Settings& s, const std::string& name, bool ma
     char b[640];
     std::snprintf(b, sizeof b,
                   "LumenGrid preset: %s\nbrightness %.2f\nrange_km %d\ntraffic %.2f\nhouses %.2f\nextras %.2f\nmotorway %d\ncountry %d\nfade_low %d\n"
-                  "lamp_color %.2f\nhigh_alt_dim %.2f\nlate_night %d\nquality %d\n",
+                  "lamp_color %.2f\nhigh_alt_dim %.2f\nlate_night %d\nquality %d\nmerge_boost %.2f\n",
                   name.c_str(), s.bright, s.range_km, s.opt.traffic, s.opt.houses, s.opt.extras, s.opt.motorway, s.opt.country, s.fade ? 1 : 0,
-                  s.color, s.alt_dim, s.late_night ? 1 : 0, s.quality);
+                  s.color, s.alt_dim, s.late_night ? 1 : 0, s.quality, s.merge_boost);
     std::string t = b;
     if (machine) t += "fps_target " + std::to_string(s.fps_target) + "\noff_near " + (s.off_near.empty() ? "-" : s.off_near) + "\n";
     return t;
@@ -75,6 +75,7 @@ bool settings_from_text(const std::string& text, Settings& out) {
         else if (k == "high_alt_dim") s.alt_dim = std::clamp(v, 0.0f, 0.7f);
         else if (k == "late_night") s.late_night = v != 0;
         else if (k == "quality") s.quality = std::clamp((int)std::lround(v), 0, 3);
+        else if (k == "merge_boost") s.merge_boost = std::clamp(v, 0.0f, 0.6f);
         else if (k == "fps_target") s.fps_target = v < 15 ? 0 : (int)std::lround(std::min(v, 120.0f));
         else --got;
     }
