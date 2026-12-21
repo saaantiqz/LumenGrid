@@ -222,6 +222,7 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
 // Light classes are kept apart only in cells finer than this (bands out to ~16 km); beyond, the late-night
 // difference between classes is invisible, and merging them saves lights.
 constexpr float kClsMergeM = 100.0f;
+constexpr float kClusterCapM = 60.0f, kClusterCap = 1.6f;
 
 std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const std::vector<LodSpec>& specs) {
     std::vector<LodLevel> out;
@@ -263,7 +264,7 @@ std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const 
 
 template <class CellOf>
 static std::vector<LodLight> merge_by(const std::vector<LodLight>& in, float cell_m, CellOf cell_of) {
-    struct Acc { double w = 0, x = 0, y = 0, z = 0, r = 0, g = 0, b = 0; uint32_t n = 0; uint8_t cls = 0; };
+    struct Acc { double w = 0, x = 0, y = 0, z = 0, r = 0, g = 0, b = 0, top = 0; uint32_t n = 0; uint8_t cls = 0; };
     std::unordered_map<uint64_t, Acc> cells;
     cells.reserve(in.size() / 2 + 16);
     for (const LodLight& l : in) {
@@ -276,14 +277,23 @@ static std::vector<LodLight> merge_by(const std::vector<LodLight>& in, float cel
         a.w += w; a.x += l.x * w; a.y += l.y * w; a.z += l.z * w;
         a.r += l.r * w; a.g += l.g * w; a.b += l.b * w;
         a.n += l.n;
+        a.top = std::max(a.top, (double)l.cd);
     }
+    // Near cells (under kClusterCapM): a few lamps close together become one lamp at most kClusterCap times as
+    // bright as the brightest of them, not their sum: a summed dot looked like a big light hanging in the air.
+    const bool cap = cell_m < kClusterCapM;
     std::vector<LodLight> out;
     out.reserve(cells.size());
     for (auto& [k, a] : cells) {
         double m = std::max(a.r, std::max(a.g, a.b));
         if (m <= 0 || a.w <= 0) continue;
+        if (cap && m > a.top * kClusterCap) {
+            const double k = a.top * kClusterCap / m;
+            a.r *= k; a.g *= k; a.b *= k;
+            m *= k;
+        }
         out.push_back({(float)(a.x / a.w), (float)(a.y / a.w), (float)(a.z / a.w), (float)(a.r / m), (float)(a.g / m), (float)(a.b / m), (float)m, 0, a.cls,
-                       (uint16_t)std::min<uint32_t>(a.n, 65535)});
+                       (uint16_t)(cap ? 1 : std::min<uint32_t>(a.n, 65535))});
     }
     std::sort(out.begin(), out.end(), [](const LodLight& p, const LodLight& q) { return p.x != q.x ? p.x < q.x : p.z != q.z ? p.z < q.z : p.cls < q.cls; });
     return out;

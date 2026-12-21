@@ -277,16 +277,16 @@ int main(int argc, char** argv) {
         using lg::spike::LodLight;
         std::vector<LodLight> row;  // 40 lamps every 10 m along +x (the view direction), white, 1000 cd each
         for (int i = 0; i < 40; ++i) row.push_back({5.0f + 10.0f * i, 0, 5.0f, 1, 1, 1, 1000});
-        auto sq = lg::spike::merge_lights(row, 50);
-        auto k1 = lg::spike::merge_lights_aniso(row, 50, 1, 0.0f);
-        CHECK(k1.size() == sq.size() && sq.size() == 8);  // k = 1: the same as square cells
-        auto k4 = lg::spike::merge_lights_aniso(row, 50, 4, 0.0f);  // strips along x (angle 0): 200 m long
+        auto sq = lg::spike::merge_lights(row, 80);
+        auto k1 = lg::spike::merge_lights_aniso(row, 80, 1, 0.0f);
+        CHECK(k1.size() == sq.size() && sq.size() == 5);  // k = 1: the same as square cells
+        auto k4 = lg::spike::merge_lights_aniso(row, 80, 4, 0.0f);  // strips along x (angle 0): 320 m long
         CHECK(k4.size() == 2);
         double sum = 0;
         for (auto& l : k4) sum += l.cd;
         CHECK(std::fabs(sum - 40000) < 1);  // light is conserved
-        auto across = lg::spike::merge_lights_aniso(row, 50, 4, 1.5707963f);  // strips along z: the row lies across them
-        CHECK(across.size() == 8);  // nothing merged across the view beyond the square cells
+        auto across = lg::spike::merge_lights_aniso(row, 80, 4, 1.5707963f);  // strips along z: the row lies across them
+        CHECK(across.size() == 5);  // nothing merged across the view beyond the square cells
         std::vector<LodLight> grid;  // 100 x 100 m grid, 10 m spacing
         for (int i = 0; i < 10; ++i)
             for (int j = 0; j < 10; ++j) grid.push_back({5.0f + 10 * i, 0, 5.0f + 10 * j, 1, 0.5f, 0.2f, 500});
@@ -296,11 +296,16 @@ int main(int argc, char** argv) {
         for (size_t i = 0; same && i < m1.size(); ++i) same = m1[i].x == m2[i].x && m1[i].z == m2[i].z && m1[i].cd == m2[i].cd;
         CHECK(same);  // deterministic
         // lamps merged are counted (also through a second merge), and written brighter by n^alpha
-        CHECK(sq.size() == 8 && sq[0].n == 5 && k4[0].n == 20);
+        CHECK(sq.size() == 5 && sq[0].n == 8 && k4[0].n + k4[1].n == 40);
         auto twice = lg::spike::merge_lights(sq, 200);
         CHECK(twice.size() == 2 && twice[0].n + twice[1].n == 40);
         CHECK(lg::spike::merged_cd(row[0], 0.25f) == 1000.0f);  // a single lamp: as it is
-        CHECK(std::fabs(lg::spike::merged_cd(k4[0], 0.25f) - 20000.0f * std::pow(20.0f, 0.25f)) < 1);
+        CHECK(std::fabs(lg::spike::merged_cd(k4[0], 0.25f) - k4[0].cd * std::pow((float)k4[0].n, 0.25f)) < 1 && k4[0].cd == 1000.0f * k4[0].n);
+        // near cells: three lamps a few metres apart become one lamp at most 1.6x the brightest, not 3x
+        std::vector<LodLight> tri = {{1, 0, 1, 1, 1, 1, 1000}, {6, 0, 2, 1, 1, 1, 1000}, {3, 0, 6, 1, 1, 1, 800}};
+        auto t1 = lg::spike::merge_lights(tri, 14);
+        CHECK(t1.size() == 1 && std::fabs(t1[0].cd - 1600.0f) < 1 && t1[0].n == 1 && lg::spike::merged_cd(t1[0], 0.25f) == t1[0].cd);
+        CHECK(lg::spike::merge_lights(tri, 200)[0].cd == 2800.0f);  // far cells: light is conserved
         CHECK(lg::spike::merged_cd(k4[0], 0.0f) == k4[0].cd);
     }
     // --- 1.1.2 late-night state in the file: no hidden copies, no night animation

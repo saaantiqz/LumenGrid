@@ -89,8 +89,10 @@ constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0
 constexpr const char* kVersion = "1.1.2";
 constexpr int kNumBands = 10;
 // near, far, merge cell (0 = every lamp). Bands 0-6 are mode G's; 7-9 extend it to the horizon.
-const spike::LodSpec kBands[kNumBands] = {{0, 2500, 0},        {2500, 4000, 20},      {4000, 6500, 32},     {6500, 10000, 50},
-                                          {10000, 16000, 80},   {16000, 25000, 125},   {25000, 40000, 200},  {40000, 120000, 320},
+// 1.1.2: cells within 25 km are 0.7x the 1.1.1 size (~1/180 of the distance): lamps a few metres apart were
+// merged into one dot that stood out like a beacon.
+const spike::LodSpec kBands[kNumBands] = {{0, 2500, 0},        {2500, 4000, 14},      {4000, 6500, 22},     {6500, 10000, 35},
+                                          {10000, 16000, 56},   {16000, 25000, 88},    {25000, 40000, 200},  {40000, 120000, 320},
                                           {120000, 250000, 700}, {250000, 600000, 1500}};
 // Adaptive split tree (like a game's terrain quadtree): each tile is the root; a node splits into its four
 // quarters whenever the camera is nearer than kSplitK times the node's size, down to kTreeDepth (~430 m).
@@ -102,7 +104,7 @@ constexpr int kNumLevels = kTreeDepth + 1;
 constexpr double kSplitK = 4.0;
 // What a node keeps in RAM: lights pre-merged at 1/40 of its size (finer than any band it will use: it is
 // shown from ~4x its size, where the band cell is ~1/125 of the distance = ~1/33 of its size); leaves keep every lamp.
-inline float premerge_for(int depth, double size_m) { return depth == kTreeDepth ? 0.0f : (float)(size_m / 40.0); }
+inline float premerge_for(int depth, double size_m) { return depth == kTreeDepth ? 0.0f : (float)(size_m / 48.0); }  // 1/48: finer than the 1.1.2 near cells
 // X-Plane draws its own street-lamp objects (with their road light pools and glow) out to ATTR_LOD 750 m,
 // stretched by its LOD settings. Our near objects start at the same ATTR_LOD distance, so X-Plane applies the
 // same stretch to both: its lamps up close, ours from where they fade.
