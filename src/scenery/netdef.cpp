@@ -2,6 +2,7 @@
 // LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #include "scenery/netdef.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -28,6 +29,14 @@ const RoadType* NetDef::resolve(uint32_t subtype) const {
 
 static float num(const std::string& s) { return std::strtof(s.c_str(), nullptr); }
 
+bool is_boat_model(const std::string& obj_path) {
+    std::string s = obj_path;
+    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+    for (const char* w : {"ship", "boat", "ferry", "vessel", "yacht", "canoe", "barge", "sailing", "kayak"})
+        if (s.find(w) != std::string::npos) return true;
+    return false;
+}
+
 bool parse_net(const std::string& text, NetDef& out) {
     out = NetDef{};
     std::istringstream in(text);
@@ -37,6 +46,8 @@ bool parse_net(const std::string& text, NetDef& out) {
     bool have_virtual = false;
     bool last_was_lamp = false;
     std::vector<std::string> t;
+    std::vector<bool> boat_model;                      // CAR_MODEL list, in order: is it a ship or boat
+    std::unordered_map<RoadType*, int> boat_lanes;     // lanes of each type whose vehicle is a boat
     while (std::getline(in, line)) {
         t.clear();
         std::istringstream ls(line);
@@ -51,9 +62,14 @@ bool parse_net(const std::string& text, NetDef& out) {
             cur->width = num(t[2]);
             cur->center = cur->width * 0.5f;
             last_was_lamp = false;
+        } else if (k == "CAR_MODEL" && t.size() >= 2) {
+            boat_model.push_back(is_boat_model(t[1]));
         } else if ((k == "CAR_DRAPED" || k == "CAR_GRADED") && cur) {
             cur->cars = true;
             if (cur->lanes < 255) ++cur->lanes;
+            // Last field: index into the CAR_MODEL list.
+            size_t mi = t.size() >= 6 ? (size_t)std::strtoul(t.back().c_str(), nullptr, 10) : (size_t)-1;
+            if (mi < boat_model.size() && boat_model[mi]) ++boat_lanes[cur];
         } else if (k == "ROAD_CENTER" && t.size() >= 2 && cur) {
             cur->center = num(t[1]);
         } else if (k == "ROAD_DRAPED" && t.size() >= 3) {
@@ -93,6 +109,18 @@ bool parse_net(const std::string& text, NetDef& out) {
         } else if (k.rfind("OBJECT", 0) == 0 || k.rfind("SEGMENT", 0) == 0 || k.rfind("CAR", 0) == 0) {
             last_was_lamp = false;
         }
+    }
+    // Ship and ferry routes (simHeaven X-World "net2-ships" draws them as a road network with boats for
+    // cars): not roads. No lamps, no traffic, no house light along them.
+    for (auto& [id, rt] : out.types) {
+        auto b = boat_lanes.find(&rt);
+        if (b == boat_lanes.end() || b->second < rt.lanes) continue;
+        out.lamp_rules -= rt.lamps.size();
+        rt.lamps.clear();
+        rt.cars = false;
+        rt.lanes = 0;
+        rt.waterway = true;
+        ++out.waterways;
     }
     return !out.types.empty();
 }

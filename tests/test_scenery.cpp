@@ -2,6 +2,7 @@
 // LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 // Unit tests: DSF network reader (synthetic file), .net lamp-rule parser, lamp placer, noise equalisation.
 #include "lamps/placer.h"
+#include "scenery/airports.h"
 #include "scenery/dsf.h"
 #include "scenery/netdef.h"
 
@@ -65,6 +66,25 @@ static int global_dsf(const char* path) {
         std::printf("global dsf: %zu terrain points, downtown %.0f m, high desert %.0f m\n", g.samples, basin, desert);
         CHECK(basin > 20 && basin < 250 && desert > 600 && desert < 1200);
     }
+    // Water from the base mesh. This tile (34-35 N, 118-117 W: San Gabriel Mountains, Mojave) is nearly all
+    // land; its neighbour +33-119 holds Santa Monica Bay, the Palos Verdes coast and the open Pacific.
+    scen::ElevGrid g2;
+    scen::WaterMask wm;
+    CHECK(scen::read_dsf_terrain_file(path, 34, -118, 64, g2, 512, 1000.0, wm, err) && wm.ok());
+    std::printf("global dsf: +34-118 water %zu triangles, %.1f %% of the tile\n", wm.water_tris, wm.water_share() * 100);
+    CHECK(wm.water_share() < 0.03);
+    std::string coast = path;
+    size_t at = coast.rfind("+34-118.dsf");
+    if (at != std::string::npos) {
+        coast.replace(at, 11, "+33-119.dsf");
+        if (scen::read_dsf_terrain_file(coast, 33, -119, 64, g2, 512, 1000.0, wm, err) && wm.ok()) {
+            std::printf("global dsf: +33-119 water %zu triangles, %.1f %% of the tile; bay %d, open sea %d, downtown %d, LAX %d, Long Beach %d\n", wm.water_tris,
+                        wm.water_share() * 100, wm.at(33.90, -118.55), wm.at(33.3, -118.9), wm.at(33.99, -118.30), wm.at(33.94, -118.40), wm.at(33.80, -118.15));
+            CHECK(wm.water_share() > 0.3 && wm.water_share() < 0.9);
+            CHECK(wm.at(33.90, -118.55) == 2 && wm.at(33.3, -118.9) == 2);                               // bay, open Pacific
+            CHECK(wm.at(33.99, -118.30) == 0 && wm.at(33.94, -118.40) == 0 && wm.at(33.80, -118.15) == 0);  // LA, LAX, Long Beach
+        } else std::printf("global dsf: +33-119 not installed, coast check skipped\n");
+    }
     std::printf(g_fail ? "scenery_global_dsf: %d failures\n" : "scenery_global_dsf: all passed\n", g_fail);
     return g_fail ? EXIT_FAILURE : EXIT_SUCCESS;
 }
@@ -89,6 +109,16 @@ int main(int argc, char** argv) {
         scen::NetDef n2;
         CHECK(scen::parse_net("A\n800\nROADS\nROAD_TYPE 5 10 10 0 1 1 1\nCAR_DRAPED 1 2.0 13 0 0 0\nROAD_TYPE 6 4 4 0 1 1 1\n", n2));
         CHECK(n2.resolve(5) && n2.resolve(5)->cars && n2.resolve(6) && !n2.resolve(6)->cars);
+        // Ship routes (simHeaven X-World "net2-ships"): boats as cars -> a waterway, never a road. A road type
+        // whose lanes mix cars and a car ferry stays a road.
+        scen::NetDef n3;
+        CHECK(scen::parse_net("A\n800\nROADS\nCAR_MODEL simheaven/ships/sea_ferry.obj\nCAR_MODEL lib/cars/car.obj\n"
+                              "ROAD_TYPE 8401 2 128 0 1 1 1\nCAR_DRAPED 0 25.0 6.0 0.001 0\nCAR_DRAPED 1 -25.0 6.0 0.001 0\n"
+                              "OBJECT_DRAPED DIST lib/g10/streetlights/ResLt1V2.obj 2 2 0 0 40 40 15 0 0\n"
+                              "ROAD_TYPE 9 10 10 0 1 1 1\nCAR_DRAPED 0 2.0 13 0 1\nCAR_DRAPED 1 2.0 13 0 0\n", n3));
+        CHECK(n3.resolve(8401) && n3.resolve(8401)->waterway && !n3.resolve(8401)->cars && n3.resolve(8401)->lamps.empty());
+        CHECK(n3.waterways == 1 && n3.lamp_rules == 0 && n3.resolve(9) && n3.resolve(9)->cars && !n3.resolve(9)->waterway);
+        CHECK(scen::is_boat_model("simheaven/ships/inland.obj") && scen::is_boat_model("lib/Boats/Yacht.obj") && !scen::is_boat_model("lib/cars/sedan.obj"));
     }
 
     // --- synthetic DSF: one overlay chain of 3 points, 1 km east-west at 34N
@@ -208,6 +238,81 @@ int main(int argc, char** argv) {
         o3.clear();
         lamps::place_lamps(te, [](double, double) { return true; }, o3, s3, nullptr, busy);
         CHECK(count(o3, false) > normal * 3 / 2);
+        // A village street (lit road type) in Europe: dark when its own pack holds only this one street, lit when
+        // another pack holds the village's other streets in the same cells (built-up counted over all packs).
+        scen::TileNetworks vil = te;
+        vil.dsf.chains[0].subtype = 7;
+        auto withcars = std::make_shared<scen::NetDef>(*te.defs[0]);  // a street with cars, as nearly all lit types are
+        withcars->types[701].cars = true;
+        vil.defs[0] = withcars;
+        o3.clear();
+        lamps::place_lamps(vil, [](double, double) { return true; }, o3, s3);
+        CHECK(count(o3, true) == 0);
+        scen::TileNetworks grid = vil;  // 1.6 km of side streets in each cell along the road
+        grid.dsf.pts.clear();
+        grid.dsf.chains.clear();
+        for (int k = 0; k < 40; ++k) {
+            double la = te.dsf.pts[0].lat + 0.0005 + 0.0001 * (k % 4), lo0 = te.dsf.pts[0].lon + 0.0002 * k;
+            uint32_t first = (uint32_t)grid.dsf.pts.size();
+            grid.dsf.pts.push_back({lo0, la});
+            grid.dsf.pts.push_back({lo0 + 0.0005, la + 0.0003});
+            scen::Chain c = vil.dsf.chains[0];
+            c.first = first;
+            c.count = 2;
+            grid.dsf.chains.push_back(c);
+        }
+        std::vector<scen::TileNetworks> both = {vil, grid};
+        auto bm = lamps::built_map(both);
+        o3.clear();
+        lamps::place_lamps(vil, [](double, double) { return true; }, o3, s3, nullptr, {}, &bm);
+        CHECK(count(o3, true) >= 5);
+    }
+
+    // --- airport ground from apt.dat: a boundary polygon and a runway; the second copy of the same airport
+    // (a lower-priority file) is ignored; a runway alone (no boundary) also counts.
+    {
+        scen::AirportIndex ai;
+        std::unordered_map<std::string, bool> seen;
+        ai.add_text("I\n1200 Generated\n\n1 100 0 0 TEST Test Field\n"
+                    "100 45.00 1 0 0.25 0 2 0 09 33.500 -117.900 0 0 3 0 0 0 27 33.500 -117.860 0 0 3 0 0 0\n"
+                    "130 Airport Boundary\n111 33.49 -117.91\n111 33.49 -117.85\n111 33.51 -117.85\n113 33.51 -117.91\n"
+                    "1 50 0 0 STRP Strip only\n100 20 3 0 0 0 0 0 18 33.300 -117.500 0 0 0 0 0 0 36 33.290 -117.500 0 0 0 0 0 0\n99\n", seen);
+        ai.add_text("1 100 0 0 TEST Duplicate\n130 x\n111 33.0 -118.0\n111 33.0 -117.0\n113 34.0 -117.0\n", seen);
+        CHECK(ai.airports == 2 && ai.boundaries == 1 && ai.runways == 2);
+        std::vector<uint8_t> m;
+        ai.mask(33, -118, lamps::kMaskN, m);
+        auto at = [&](double la, double lo) { return m[size_t((la - 33) * lamps::kMaskN) * lamps::kMaskN + size_t((lo + 118) * lamps::kMaskN)]; };
+        CHECK(at(33.50, -117.88) == 1 && at(33.505, -117.90) == 1);  // inside the boundary
+        CHECK(at(33.53, -117.88) == 0 && at(33.50, -117.80) == 0);   // outside
+        CHECK(at(33.295, -117.5) == 1 && at(33.295, -117.49) == 0);  // strip runway, ~120 m each side
+        size_t on = 0;
+        for (auto c : m) on += c;
+        CHECK(on < m.size() / 100);  // the duplicate's huge square was not taken
+        // filter: lamps on the airport and on open water go; one on land and a road lamp on near-shore water stay
+        lamps::TileMasks tm;
+        tm.airport = m;
+        tm.water.n = 4; tm.water.lat_s = 33; tm.water.lon_w = -118;
+        tm.water.cell = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0};  // west half of the north rows: water
+        std::vector<lamps::RoadLamp> v = {{33.50, -117.88, 8, 0, 0, 0, 0}, {33.90, -117.90, 8, 0, 0, 0, 0}, {33.60, -117.90, 8, 0, 0, 0, 0},
+                                          {33.60, -117.90, 3, lamps::kKindHouse, 0, 0, 1}, {33.2, -117.2, 8, 0, 0, 0, 0}};
+        auto fs = lamps::filter_lamps(v, 0, 33, -118, tm);
+        CHECK(fs.airport == 1 && fs.water == 2 && v.size() == 2);
+        tm.no_base_mesh = true;
+        fs = lamps::filter_lamps(v, 0, 33, -118, tm);
+        CHECK(v.empty() && fs.water == 2);  // ocean tile
+        // airport centres: first runway's middle; a 1302 datum wins; "off near" zones drop lamps within the radius
+        CHECK(ai.centers.count("TEST") && std::fabs(ai.centers["TEST"].lat - 33.5) < 1e-6 && std::fabs(ai.centers["TEST"].lon + 117.88) < 1e-6);
+        CHECK(ai.centers.count("STRP") && std::fabs(ai.centers["STRP"].lat - 33.295) < 1e-6);
+        scen::AirportIndex a2;
+        std::unordered_map<std::string, bool> seen2;
+        a2.add_text("1 100 0 0 DATM x\n1302 datum_lat 40.5\n1302 datum_lon -73.5\n"
+                    "100 45.00 1 0 0.25 0 2 0 09 40.000 -73.000 0 0 3 0 0 0 27 40.000 -72.960 0 0 3 0 0 0\n"
+                    "1 0 0 0 HELI h\n130 b\n111 41.0 -74.0\n111 41.0 -73.98\n113 41.02 -73.98\n", seen2);
+        CHECK(std::fabs(a2.centers["DATM"].lat - 40.5) < 1e-9 && std::fabs(a2.centers["DATM"].lon + 73.5) < 1e-9);
+        CHECK(std::fabs(a2.centers["HELI"].lat - 41.01) < 1e-9);  // boundary only
+        std::vector<lamps::RoadLamp> z = {{33.50, -117.88, 8, 0, 0, 0, 0}, {33.53, -117.88, 8, 0, 0, 0, 0}, {33.60, -117.88, 8, 0, 0, 0, 0}};
+        CHECK(lamps::filter_zones(z, 0, {{33.5, -117.88, 5000}}) == 2 && z.size() == 1 && z[0].lat == 33.60);  // 3.3 km in, 11 km out
+        CHECK(lamps::filter_zones(z, 0, {}) == 0 && z.size() == 1);
     }
 
     // --- noise equalisation: band [0.2, 0.3) chosen ~10 % of the time
@@ -260,6 +365,38 @@ int main(int argc, char** argv) {
         CHECK(!acc.finish().ok());
         acc.add(-117.5, 33.5, 50.0);
         CHECK(acc.finish().ok() && std::fabs(acc.finish().at(33.1, -117.9) - 50.0f) < 1e-3f);
+
+        // Water mask: the same pool, terrain 0 = land, 1 = terrain_Water. One water triangle covering the
+        // north-west half of the tile (corners SW, NE, NW), drawn as a range and again cross-pool.
+        Buf pool4;
+        const uint16_t lon4[3] = {0, 65535, 0}, lat4[3] = {0, 65535, 65535}, z4[3] = {0, 0, 0};
+        pool4.u32(3); pool4.u8(5);
+        const uint16_t* pl4[5] = {lon4, lat4, z4, z4, z4};
+        for (int p = 0; p < 5; ++p) { pool4.u8(0); for (int i = 0; i < 3; ++i) pool4.u16(pl4[p][i]); }
+        Buf geod4;
+        geod4.raw(atom("POOL", pool4));
+        geod4.raw(atom("SCAL", scal));
+        Buf tert; tert.str("lib/land.ter"); tert.str("terrain_Water");
+        Buf cmd4;
+        cmd4.u8(1); cmd4.u16(0);            // pool 0
+        cmd4.u8(3); cmd4.u8(0); cmd4.u8(16); cmd4.u8(25); cmd4.u16(0); cmd4.u16(3);  // land patch: same triangle, ignored
+        cmd4.u8(3); cmd4.u8(1); cmd4.u8(17); cmd4.u8(1);                            // water patch (physical)
+        cmd4.u8(24); cmd4.u8(3); for (int i = 0; i < 3; ++i) { cmd4.u16(0); cmd4.u16((uint16_t)i); }
+        Buf f4;
+        for (char c : std::string("XPLNEDSF")) f4.u8((uint8_t)c);
+        f4.u32(1);
+        f4.raw(atom("DEFN", atom("TERT", tert)));
+        f4.raw(atom("GEOD", geod4));
+        f4.raw(atom("CMDS", cmd4));
+        for (int i = 0; i < 16; ++i) f4.u8(0);
+        scen::WaterMask wm;
+        CHECK(scen::read_dsf_terrain_mem(f4.b.data(), f4.b.size(), 33, -118, 4, g, 64, 5000.0, wm, err) && wm.ok());
+        CHECK(wm.at(33.9, -117.9) == 2);                 // deep inside the water half
+        CHECK(wm.at(33.5, -117.52) == 1);                // water, next to the diagonal shore
+        CHECK(wm.at(33.1, -117.1) == 0);                 // land half
+        CHECK(std::fabs(wm.water_share() - 0.5) < 0.05);
+        // a mesh without water terrain: an all-land mask
+        CHECK(scen::read_dsf_terrain_mem(file.b.data(), file.b.size(), 33, -118, 2, g, 64, 1000.0, wm, err) && wm.water_share() == 0);
     }
     // --- regional lamp mix
     {

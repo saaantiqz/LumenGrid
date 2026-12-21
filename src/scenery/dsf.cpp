@@ -362,34 +362,202 @@ double plane16(const Pool16& p, uint32_t plane, uint32_t i) {
 }
 }  // namespace
 
+uint8_t WaterMask::at(double lat, double lon) const {
+    if (!ok()) return 0;
+    int i = (int)std::floor((lon - lon_w) * n), j = (int)std::floor((lat - lat_s) * n);
+    if (i < 0 || j < 0 || i >= n || j >= n) return 0;
+    return cell[size_t(j) * n + i];
+}
+double WaterMask::water_share() const {
+    if (!ok()) return 0;
+    size_t w = 0;
+    for (uint8_t c : cell) w += c != 0;
+    return (double)w / cell.size();
+}
+
+namespace {
+// Marks the cells whose centre lies inside triangle (a, b, c), given in lon/lat.
+void raster_tri(WaterMask& m, const LL& a, const LL& b, const LL& c) {
+    const int n = m.n;
+    auto gx = [&](double lon) { return (lon - m.lon_w) * n - 0.5; };  // cell centre i sits at gx = i
+    auto gy = [&](double lat) { return (lat - m.lat_s) * n - 0.5; };
+    double ax = gx(a.lon), ay = gy(a.lat), bx = gx(b.lon), by = gy(b.lat), cx = gx(c.lon), cy = gy(c.lat);
+    int x0 = std::max(0, (int)std::ceil(std::min({ax, bx, cx}))), x1 = std::min(n - 1, (int)std::floor(std::max({ax, bx, cx})));
+    int y0 = std::max(0, (int)std::ceil(std::min({ay, by, cy}))), y1 = std::min(n - 1, (int)std::floor(std::max({ay, by, cy})));
+    if (x0 > x1 || y0 > y1) return;
+    double area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    if (std::fabs(area) < 1e-12) return;
+    const double s = area > 0 ? 1.0 : -1.0, eps = -1e-9;
+    for (int y = y0; y <= y1; ++y)
+        for (int x = x0; x <= x1; ++x) {
+            double w0 = ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) * s;
+            double w1 = ((cx - bx) * (y - by) - (cy - by) * (x - bx)) * s;
+            double w2 = ((ax - cx) * (y - cy) - (ay - cy) * (x - cx)) * s;
+            if (w0 >= eps && w1 >= eps && w2 >= eps) m.cell[size_t(y) * n + x] = 1;
+        }
+}
+
+// Water cells further than deep_m from the nearest land cell become 2 (two-pass chamfer distance).
+void mark_deep(WaterMask& m, double deep_m) {
+    const int n = m.n;
+    const double dy = 110574.0 / n, dx = std::max(1.0, 111320.0 * std::cos((m.lat_s + 0.5) * 3.14159265358979 / 180.0) / n), dd = std::hypot(dx, dy);
+    std::vector<float> d(size_t(n) * n);
+    for (size_t k = 0; k < d.size(); ++k) d[k] = m.cell[k] ? 1e9f : 0.0f;
+    auto relax = [&](int x, int y, int ox, int oy, double w) {
+        int a = x + ox, b = y + oy;
+        if (a < 0 || b < 0 || a >= n || b >= n) return;
+        float v = d[size_t(b) * n + a] + (float)w;
+        float& here = d[size_t(y) * n + x];
+        if (v < here) here = v;
+    };
+    for (int y = 0; y < n; ++y)
+        for (int x = 0; x < n; ++x) {
+            relax(x, y, -1, 0, dx); relax(x, y, 0, -1, dy); relax(x, y, -1, -1, dd); relax(x, y, 1, -1, dd);
+        }
+    for (int y = n - 1; y >= 0; --y)
+        for (int x = n - 1; x >= 0; --x) {
+            relax(x, y, 1, 0, dx); relax(x, y, 0, 1, dy); relax(x, y, 1, 1, dd); relax(x, y, -1, 1, dd);
+        }
+    // The tile edge is not land: a water tile next to a land tile counts as deep only by its own cells.
+    for (size_t k = 0; k < d.size(); ++k)
+        if (m.cell[k] && d[k] > deep_m) m.cell[k] = 2;
+}
+}  // namespace
+
 bool read_dsf_elevation_mem(const uint8_t* data, size_t size, int lat_s, int lon_w, int n, ElevGrid& out, std::string& err) {
+    WaterMask none;
+    return read_dsf_terrain_mem(data, size, lat_s, lon_w, n, out, 0, 0, none, err);
+}
+
+bool read_dsf_terrain_mem(const uint8_t* data, size_t size, int lat_s, int lon_w, int n, ElevGrid& out, int water_n, double deep_m, WaterMask& water,
+                          std::string& err) {
     ElevAccum acc(lat_s, lon_w, n);
     out = acc.finish();
+    water = WaterMask{};
     if (size >= 6 && std::memcmp(data, "7z\xBC\xAF\x27\x1C", 6) == 0) return true;
     if (size < 12 + 16 || std::memcmp(data, "XPLNEDSF", 8) != 0) { err = "not a DSF file"; return false; }
     std::vector<Pool16> pools;
+    std::vector<std::string> terrains;
     size_t scal_i = 0;
+    Atom cmds{0, nullptr, nullptr};
     for_atoms(data + 12, data + size - 16, [&](const Atom& a) {
-        if (a.id != atom_id("GEOD")) return;
-        for_atoms(a.body, a.end, [&](const Atom& g) {
-            if (g.id == atom_id("POOL")) {
-                pools.emplace_back();
-                if (!decode_pool16(g, pools.back())) pools.back() = Pool16{};
-            } else if (g.id == atom_id("SCAL")) {
-                if (scal_i < pools.size()) {
-                    size_t k = size_t(g.end - g.body) / 4;
-                    pools[scal_i].scal.resize(k);
-                    if (k) std::memcpy(pools[scal_i].scal.data(), g.body, k * 4);
+        if (a.id == atom_id("DEFN")) {
+            for_atoms(a.body, a.end, [&](const Atom& d) {
+                if (d.id == atom_id("TERT")) terrains = string_table(d.body, d.end);
+            });
+        } else if (a.id == atom_id("GEOD")) {
+            for_atoms(a.body, a.end, [&](const Atom& g) {
+                if (g.id == atom_id("POOL")) {
+                    pools.emplace_back();
+                    if (!decode_pool16(g, pools.back())) pools.back() = Pool16{};
+                } else if (g.id == atom_id("SCAL")) {
+                    if (scal_i < pools.size()) {
+                        size_t k = size_t(g.end - g.body) / 4;
+                        pools[scal_i].scal.resize(k);
+                        if (k) std::memcpy(pools[scal_i].scal.data(), g.body, k * 4);
+                    }
+                    ++scal_i;
                 }
-                ++scal_i;
-            }
-        });
+            });
+        } else if (a.id == atom_id("CMDS")) cmds = a;
     });
     for (const Pool16& p : pools) {
         if (p.planes.size() < 5) continue;  // terrain pools: lon, lat, elevation, normal x, normal y [, s, t]
         for (uint32_t i = 0; i < p.count; ++i) acc.add(plane16(p, 0, i), plane16(p, 1, i), plane16(p, 2, i));
     }
     out = acc.finish();
+    if (water_n <= 0 || !cmds.body) return true;
+
+    // Water: walk the terrain patches and rasterize the triangles of water terrain.
+    std::vector<uint8_t> is_water(terrains.size(), 0);
+    bool any = false;
+    for (size_t i = 0; i < terrains.size(); ++i) {
+        std::string t = terrains[i];
+        for (auto& c : t) c = (char)std::tolower((unsigned char)c);
+        if (t == "terrain_water") { is_water[i] = 1; any = true; }
+    }
+    WaterMask m;
+    m.n = water_n;
+    m.lat_s = lat_s;
+    m.lon_w = lon_w;
+    m.cell.assign(size_t(water_n) * water_n, 0);
+    if (!any) { water = std::move(m); return true; }  // no water terrain in this mesh: all land
+    Reader r{cmds.body, cmds.end};
+    uint32_t pool = 0, def = 0;
+    bool in_water = false;
+    auto pt = [&](uint32_t pl, uint32_t i, LL& o) {
+        if (pl >= pools.size() || pools[pl].planes.size() < 2 || i >= pools[pl].count) return false;
+        o = {plane16(pools[pl], 0, i), plane16(pools[pl], 1, i)};
+        return true;
+    };
+    std::vector<LL> v;  // vertices of the current command
+    auto flush = [&](int mode) {  // 0 triangles, 1 strip, 2 fan
+        if (!in_water) return;
+        for (size_t k = 0; k + 2 < v.size(); k += (mode == 0 ? 3 : 1)) {
+            const LL& a = mode == 2 ? v[0] : v[k];
+            ++m.water_tris;
+            raster_tri(m, a, v[k + 1], v[k + 2]);
+        }
+    };
+    auto read16 = [&](uint32_t cnt, int mode) {
+        v.clear();
+        LL o;
+        for (uint32_t k = 0; k < cnt && r.ok; ++k) { uint16_t i = r.u16(); if (in_water && pt(pool, i, o)) v.push_back(o); }
+        if (v.size() == cnt) flush(mode);
+    };
+    auto read_cross = [&](uint32_t cnt, int mode) {
+        v.clear();
+        LL o;
+        for (uint32_t k = 0; k < cnt && r.ok; ++k) { uint16_t pl = r.u16(), i = r.u16(); if (in_water && pt(pl, i, o)) v.push_back(o); }
+        if (v.size() == cnt) flush(mode);
+    };
+    auto read_range = [&](int mode) {
+        uint16_t first = r.u16(), last = r.u16();
+        if (!in_water || last <= first) return;
+        v.clear();
+        LL o;
+        for (uint32_t i = first; i < last; ++i) if (pt(pool, i, o)) v.push_back(o);
+        if (v.size() == size_t(last - first)) flush(mode);
+    };
+    while (r.p < r.end && r.ok) {
+        uint8_t op = r.u8();
+        switch (op) {
+            case 1: pool = r.u16(); break;
+            case 2: r.skip(4); break;
+            case 3: def = r.u8(); break;
+            case 4: def = r.u16(); break;
+            case 5: def = r.u32(); break;
+            case 6: r.skip(1); break;
+            case 7: r.skip(2); break;
+            case 8: r.skip(4); break;
+            case 9: { uint8_t k = r.u8(); r.skip(size_t(k) * 2); break; }
+            case 10: r.skip(4); break;
+            case 11: { uint8_t k = r.u8(); r.skip(size_t(k) * 4); break; }
+            case 12: { r.skip(2); uint8_t k = r.u8(); r.skip(size_t(k) * 2); break; }
+            case 13: r.skip(6); break;
+            case 14: { r.skip(2); uint8_t w = r.u8(); for (int k = 0; k < w && r.ok; ++k) { uint8_t c = r.u8(); r.skip(size_t(c) * 2); } break; }
+            case 15: { r.skip(2); uint8_t k = r.u8(); r.skip(size_t(k + 1) * 2); break; }
+            case 16: in_water = def < is_water.size() && is_water[def]; break;
+            case 17: r.skip(1); in_water = def < is_water.size() && is_water[def]; break;
+            case 18: r.skip(9); in_water = def < is_water.size() && is_water[def]; break;
+            case 23: read16(r.u8(), 0); break;
+            case 24: read_cross(r.u8(), 0); break;
+            case 25: read_range(0); break;
+            case 26: read16(r.u8(), 1); break;
+            case 27: read_cross(r.u8(), 1); break;
+            case 28: read_range(1); break;
+            case 29: read16(r.u8(), 2); break;
+            case 30: read_cross(r.u8(), 2); break;
+            case 31: read_range(2); break;
+            case 32: { uint8_t k = r.u8(); r.skip(k); break; }
+            case 33: { uint16_t k = r.u16(); r.skip(k); break; }
+            case 34: { uint32_t k = r.u32(); r.skip(k); break; }
+            default: err = "unknown DSF command " + std::to_string(op); return true;  // elevation is still good; no water mask
+        }
+    }
+    if (!r.ok) { err = "truncated DSF command stream"; return true; }
+    mark_deep(m, deep_m);
+    water = std::move(m);
     return true;
 }
 
@@ -397,6 +565,13 @@ bool read_dsf_elevation_file(const std::string& path, int lat_s, int lon_w, int 
     std::vector<uint8_t> buf;
     if (!load_dsf(path, buf, err)) return false;
     return read_dsf_elevation_mem(buf.data(), buf.size(), lat_s, lon_w, n, out, err);
+}
+
+bool read_dsf_terrain_file(const std::string& path, int lat_s, int lon_w, int n, ElevGrid& elev, int water_n, double deep_m, WaterMask& water,
+                           std::string& err) {
+    std::vector<uint8_t> buf;
+    if (!load_dsf(path, buf, err)) return false;
+    return read_dsf_terrain_mem(buf.data(), buf.size(), lat_s, lon_w, n, elev, water_n, deep_m, water, err);
 }
 
 bool read_dsf_header_file(const std::string& path, DsfNet& out, std::string& err) {

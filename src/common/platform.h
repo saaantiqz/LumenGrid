@@ -23,6 +23,8 @@ struct DirEntry {
 };
 std::vector<DirEntry> list_dir(const std::string& dir);  // without "." and ".."
 void delete_file(const std::string& path);
+// Moves `from` over `to` in one step (the old file stays whole until the new one is in place).
+bool replace_file(const std::string& from, const std::string& to);
 void remove_dir(const std::string& dir);  // must be empty
 
 void lower_thread_priority();  // for background workers

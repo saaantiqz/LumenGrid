@@ -40,6 +40,9 @@ std::vector<DirEntry> list_dir(const std::string& dir) {
     return out;
 }
 void delete_file(const std::string& path) { DeleteFileA(path.c_str()); }
+bool replace_file(const std::string& from, const std::string& to) {
+    return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
 void remove_dir(const std::string& dir) { RemoveDirectoryA(dir.c_str()); }
 
 void lower_thread_priority() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
@@ -177,6 +180,7 @@ std::vector<DirEntry> list_dir(const std::string& dir) {
     return out;
 }
 void delete_file(const std::string& path) { unlink(path.c_str()); }
+bool replace_file(const std::string& from, const std::string& to) { return rename(from.c_str(), to.c_str()) == 0; }
 void remove_dir(const std::string& dir) { rmdir(dir.c_str()); }
 
 void lower_thread_priority() {

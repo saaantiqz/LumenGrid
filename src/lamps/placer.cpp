@@ -177,22 +177,23 @@ void head_offset(const LampHead& h, double fe, double fn, float angle_deg, doubl
     dn = f2n * -h.z + r2n * h.x;
 }
 
-void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, double)>& keep, std::vector<RoadLamp>& out, PlaceStats& st,
-                 const std::function<LampHead(const scen::LampRule&)>& head_of, const PlaceOptions& opt) {
-    constexpr double kDegLat = 110574.0;  // metres per degree of latitude (mid-latitude average)
-    std::vector<double> px, py, cum;
-    // Built-up test: road length per ~450 m cell. Suburban grids hold 4-6 km of road per cell, villages 2-4,
-    // open country under 1. Only built-up cells get lamps on unlit roads and house light, so the countryside
-    // between towns stays dark.
-    constexpr double kCellDeg = 1.0 / 250.0, kBuiltKm = 2.5;
-    std::unordered_map<uint64_t, float> dens;
-    auto dkey = [&](double lat, double lon) {
-        return ((uint64_t)(uint32_t)(int32_t)std::floor(lat / kCellDeg) << 32) | (uint32_t)(int32_t)std::floor(lon / kCellDeg);
-    };
+namespace {
+// Built-up test: road length per ~450 m cell. Suburban grids hold 4-6 km of road per cell, villages 2-4,
+// open country under 1. Only built-up cells get lamps on unlit roads and house light, so the countryside
+// between towns stays dark.
+constexpr double kCellDeg = 1.0 / 250.0, kBuiltKm = 2.5;
+// Lamps on lit roads where roads between towns are dark: kept within ~900 m of a cell with this much road.
+// Lower than kBuiltKm so small villages (1.5-2.5 km of road per cell) and town edges keep their street lamps.
+constexpr double kNearBuiltKm = 1.5;
+constexpr double kDegLat = 110574.0;  // metres per degree of latitude (mid-latitude average)
+inline uint64_t dkey(double lat, double lon) {
+    return ((uint64_t)(uint32_t)(int32_t)std::floor(lat / kCellDeg) << 32) | (uint32_t)(int32_t)std::floor(lon / kCellDeg);
+}
+void add_density(const scen::TileNetworks& tn, std::unordered_map<uint64_t, float>& dens) {
     for (const scen::Chain& c : tn.dsf.chains) {
         if (c.count < 2 || c.def >= tn.defs.size() || !tn.defs[c.def]) continue;
         const scen::RoadType* rt = tn.defs[c.def]->resolve(c.subtype);
-        if (!rt || !rt->cars) continue;
+        if (!rt || !rt->cars) continue;  // railways, power lines, ship routes: not roads
         const scen::LL* p = &tn.dsf.pts[c.first];
         for (uint32_t i = 1; i < c.count; ++i) {
             double kxm = 111320.0 * std::cos(p[i].lat * 3.14159265358979 / 180.0);
@@ -200,14 +201,34 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
             dens[dkey(0.5 * (p[i].lat + p[i - 1].lat), 0.5 * (p[i].lon + p[i - 1].lon))] += (float)km;
         }
     }
+}
+}  // namespace
+
+float BuiltMap::at(double lat, double lon) const {
+    auto it = km.find(dkey(lat, lon));
+    return it == km.end() ? 0.0f : it->second;
+}
+BuiltMap built_map(const std::vector<scen::TileNetworks>& nets) {
+    BuiltMap m;
+    for (const auto& tn : nets) add_density(tn, m.km);
+    return m;
+}
+
+void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, double)>& keep, std::vector<RoadLamp>& out, PlaceStats& st,
+                 const std::function<LampHead(const scen::LampRule&)>& head_of, const PlaceOptions& opt, const BuiltMap* built_in) {
+    std::vector<double> px, py, cum;
+    BuiltMap own;
+    if (!built_in) { add_density(tn, own.km); built_in = &own; }
+    const BuiltMap& bm = *built_in;
     std::unordered_set<uint64_t> mast_cells;  // junction high masts: at most one group per 800 m cell
-    auto built = [&](double lat, double lon) { auto it = dens.find(dkey(lat, lon)); return it != dens.end() && it->second >= kBuiltKm; };
-    // In or next to a built-up cell: for keeping lamps on lit roads where roads between towns are dark. The
-    // neighbours fill the sparse cells inside cities (parks, big blocks) and keep the lamps at a town's edge.
+    auto built = [&](double lat, double lon) { return bm.at(lat, lon) >= kBuiltKm; };
+    // Near a built-up area: for keeping lamps on lit roads where roads between towns are dark. The
+    // neighbours fill the sparse cells inside towns (parks, big blocks) and keep the lamps at a town's edge.
     auto near_built = [&](double lat, double lon) {
-        for (int i = -1; i <= 1; ++i)
-            for (int j = -1; j <= 1; ++j)
-                if (built(lat + i * kCellDeg, lon + j * kCellDeg)) return true;
+        if (bm.at(lat, lon) >= 1.0f) return true;  // the road's own cell already has a village's worth
+        for (int i = -2; i <= 2; ++i)
+            for (int j = -2; j <= 2; ++j)
+                if (bm.at(lat + i * kCellDeg, lon + j * kCellDeg) >= kNearBuiltKm) return true;
         return false;
     };
     for (const scen::Chain& c : tn.dsf.chains) {
@@ -402,6 +423,47 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
             }
         }
     }
+}
+
+FilterStats filter_lamps(std::vector<RoadLamp>& out, size_t from, int lat, int lon, const TileMasks& m) {
+    FilterStats fs;
+    if (from >= out.size()) return fs;
+    if (m.no_base_mesh) {  // ocean tile: only overlays (ship routes, sea lanes) put roads here
+        fs.water = out.size() - from;
+        out.resize(from);
+        return fs;
+    }
+    const bool apt = m.airport.size() == size_t(kMaskN) * kMaskN;
+    size_t w = from;
+    for (size_t r = from; r < out.size(); ++r) {
+        const RoadLamp& l = out[r];
+        if (apt) {
+            int i = (int)std::floor((l.lon - lon) * kMaskN), j = (int)std::floor((l.lat - lat) * kMaskN);
+            if (i >= 0 && j >= 0 && i < kMaskN && j < kMaskN && m.airport[size_t(j) * kMaskN + i]) { ++fs.airport; continue; }
+        }
+        uint8_t wc = m.water.at(l.lat, l.lon);
+        if (wc == 2 || (wc == 1 && (l.kind == kKindHouse || l.kind == kKindLot || l.kind == kKindMast))) { ++fs.water; continue; }
+        out[w++] = l;
+    }
+    out.resize(w);
+    return fs;
+}
+
+size_t filter_zones(std::vector<RoadLamp>& out, size_t from, const std::vector<OffZone>& zones) {
+    if (zones.empty() || from >= out.size()) return 0;
+    size_t w = from;
+    for (size_t r = from; r < out.size(); ++r) {
+        const RoadLamp& l = out[r];
+        bool in = false;
+        for (const auto& z : zones) {
+            double dx = (l.lon - z.lon) * 111320.0 * std::cos(0.5 * (l.lat + z.lat) * 0.017453292519943295), dy = (l.lat - z.lat) * 110574.0;
+            if (dx * dx + dy * dy < z.r_m * z.r_m) { in = true; break; }
+        }
+        if (!in) out[w++] = l;
+    }
+    size_t n = out.size() - w;
+    out.resize(w);
+    return n;
 }
 
 }  // namespace lg::lamps

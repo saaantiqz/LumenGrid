@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <unordered_map>
 #include <vector>
 
 namespace lg::lamps {
@@ -60,9 +61,35 @@ struct PlaceOptions {
 };
 // True where roads between towns are mostly unlit (Europe).
 bool rural_roads_dark(double lat, double lon);
+// Road density per ~450 m cell over every road network of a tile (all scenery packs together), for the
+// built-up test. Waterways and power lines are not counted.
+struct BuiltMap {
+    std::unordered_map<uint64_t, float> km;
+    float at(double lat, double lon) const;
+};
+BuiltMap built_map(const std::vector<scen::TileNetworks>& nets);
 // `keep(lat, lon)` filters lamps (e.g. by radius). Appends to `out`. `head_of` gives the model's light
-// position for a rule (or !ok: a typical height is used, at the pole).
+// position for a rule (or !ok: a typical height is used, at the pole). `built`: the tile's built-up map over
+// all its networks (built from `tn` alone if null).
 void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, double)>& keep, std::vector<RoadLamp>& out, PlaceStats& st,
-                 const std::function<LampHead(const scen::LampRule&)>& head_of = nullptr, const PlaceOptions& opt = {});
+                 const std::function<LampHead(const scen::LampRule&)>& head_of = nullptr, const PlaceOptions& opt = {}, const BuiltMap* built = nullptr);
+
+
+// Where lights never go: open water (from the base mesh) and airport ground (from apt.dat).
+constexpr int kMaskN = 512;               // mask cells per tile side (~220 m)
+constexpr double kDeepWaterM = 1000.0;    // water this far from land is open water: bridges near shore keep their lamps
+struct TileMasks {
+    scen::WaterMask water;          // empty: unknown (all land)
+    std::vector<uint8_t> airport;   // kMaskN x kMaskN, 1 = airport ground; empty: none
+    bool no_base_mesh = false;      // no base mesh covers this tile at all: open ocean
+};
+struct FilterStats { size_t water = 0, airport = 0; };
+// Drops lights in out[from..] on open water or airport ground; houses and car parks also on any water.
+FilterStats filter_lamps(std::vector<RoadLamp>& out, size_t from, int lat, int lon, const TileMasks& m);
+
+// User's "off near these airports" zones: circles around airport centres.
+struct OffZone { double lat, lon, r_m; };
+// Drops lights in out[from..] inside any zone. Returns how many.
+size_t filter_zones(std::vector<RoadLamp>& out, size_t from, const std::vector<OffZone>& zones);
 
 }  // namespace lg::lamps

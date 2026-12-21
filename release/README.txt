@@ -1,4 +1,4 @@
-LumenGrid 1.1.1
+LumenGrid 1.1.2
 Street lights for every city in X-Plane 12, from up close to the horizon.
 Built and optimized by Claude (Anthropic). Tested by saantiqz.
 
@@ -42,9 +42,11 @@ city from the air, not a small lit patch in the dark.
   streets go dark (France, UK, Germany...) and some LEDs dim (UK, Scandinavia...).
 - Late at night most traffic and about half of the house light go dark.
 - A few failing lamps flicker on and off, and a few are burned out.
-- Lamps load during X-Plane's loading screen, so a flight starts fully lit.
-  The loading screen takes a little longer the first time in a new area
-  (Windows may briefly say "Not responding": that is normal, just wait).
+- No lights on open water or on airport ground (runways, aprons): LumenGrid
+  reads the water from your base mesh (orthos too) and the airports from
+  apt.dat, and skips ship routes (e.g. simHeaven X-World ships).
+- The lamps within 40 km load during X-Plane's loading screen (at most
+  25 s more), the rest streams in while you fly and fades in.
 - Ground lights only: no sky glow or cloud lighting. Works alongside YALP,
   ToLiss Photon and other lighting add-ons.
 
@@ -86,6 +88,11 @@ IN THE SIM
 Plugins > LumenGrid:
 - Lamps: ON / OFF          turn the extra lamps on or off at any time
 - Settings and presets...  opens the settings window (below)
+- Reload settings file     reads LumenGrid_prefs.txt again (see below)
+- Make bug report          writes LumenGrid_bug_report.txt in the LumenGrid
+                           folder (versions, settings, LumenGrid's lines from
+                           Log.txt) and opens the folder. Read it, then send
+                           it with your report. Nothing is sent by itself.
 - Run benchmark            measures what LumenGrid costs on your PC (75 s,
                            hands off); the result is written to Log.txt
 - Check for updates        asks GitHub for a newer version; when there is
@@ -101,22 +108,67 @@ the settings window ("Check for a new version when X-Plane starts").
 SETTINGS WINDOW
 Changes apply on their own about a second after you stop moving a slider.
 - Brightness / dot size    25-200 %. Lower = smaller, sharper dots
-- Distance                 20-400 km, or all the way right = to the horizon
-                           (lower it if your FPS drops at cruise)
+- Lamp colour              middle = the real mix for each region; left =
+                           more old orange sodium, right = more white LED
+- Distance                 20-300 km, or all the way right = to the horizon
+                           (at most 300 km). Lights stop at this distance at
+                           any height; lower it if your FPS drops at cruise
+- FPS guard                pick a frame rate (15-120, all the way left =
+                           off). When your FPS stays below it, LumenGrid
+                           draws less far (down to 40 km) and grows back
+                           when FPS recovers. Good for VR
 - Highway traffic, House lights, Car parks and junction masts: 0-200 %
+- Dimmer at high altitude  0-70 %: lights get a bit softer as you climb
+                           (in steps at 2,000 / 4,500 / 7,000 m). Off = 0
 - Motorways / Roads between towns: Auto (dark in Europe), Lit or Dark
 - Fade near the ground     thins LumenGrid's lights below 1,500 ft so
                            runway lights stand out on final
+- Late night               00:30-05:00 local: some streets go dark or dim
+                           where towns do that. Untick to keep them all on
+- No LumenGrid lights near: airport codes, e.g. "EGLL KJFK:8" (km around
+                           the airport, 5 if left out), then press Set. For
+                           airports whose scenery has its own street lights
+The window also shows how loading is going (areas ready, lights shown) and
+how far lights are drawn right now.
 Presets: pick one with < > and press Load preset. Save your own with
 "Save current as preset": it becomes a file in LumenGrid\presets\ that you
 can share. To import one, drop the file in that folder (Open presets folder)
 and press Rescan. "Copy settings" / "Paste settings" share them as text,
-e.g. in a Discord or forum message.
+e.g. in a Discord or forum message. Presets don't change your FPS guard or
+airport list. Built in: "VR" (softer, smaller dots, 120 km, a bit less
+traffic and houses), "Classic orange sodium everywhere" and "Modern white
+LED everywhere".
+Defaults (1.1.2): brightness 80 %, traffic 70 %, house lights 70 %, roads
+between towns by region. Pick "Default" in the presets to get them back.
+
+IF THE SETTINGS WINDOW DOES NOT OPEN
+(seen on one networked visuals PC.) Log.txt shows "LumenGrid: stream:
+settings:" lines that say why; if the window can't show, a plain window
+opens instead. Either way you can use the settings file:
+  X-Plane 12/Resources/plugins/LumenGrid/LumenGrid_prefs.txt
+Edit it with a text editor (Notepad), save, then choose Plugins >
+LumenGrid > Reload settings file (or bind lumengrid/reload_settings).
+It is also read at every start. Lines (missing lines keep the default):
+  brightness 0.80      0.25 - 2
+  range_km 0           0 = to the horizon, or 20 - 299 (km)
+  traffic 0.70         0 - 2      houses 0.70      0 - 2
+  extras 1.00          0 - 2      (car parks and junction masts)
+  motorway -1          -1 auto, 1 lit, 0 dark   (between towns)
+  country -1           -1 auto, 1 lit, 0 dark   (between towns)
+  fade_low 0           1 = fade near the ground
+  lamp_color 0.00      -1 all orange ... 0 real mix ... 1 all white
+  high_alt_dim 0.00    0 - 0.7    (dimmer at high altitude)
+  late_night 1         0 = all lamps stay on all night
+  fps_target 0         0 = FPS guard off, or 15 - 120
+  off_near -           airports without LumenGrid lights, e.g. EGLL KJFK:8
 
 GIVE IT TIME TO LOAD
-LumenGrid builds the lights in the background, nearest first. After a
+When a flight starts, LumenGrid loads the lights within 40 km first (at
+most 25 s on the loading screen), then fills in the rest in the background,
+nearest first, while you fly. New areas fade in. After a
 change in the settings (or arriving in a new area) give it some time:
-- Brightness: a few seconds.
+- Brightness, lamp colour, dimmer at altitude: a few seconds.
+- Airport list: the lamps around it are placed again (up to a minute).
 - Traffic, houses, car parks, roads between towns: the lamps are placed
   again from the roads, which can take up to a minute over a big city.
   Far areas fill in last. The sim stays usable meanwhile.
@@ -125,6 +177,12 @@ Commands you can bind to a key or joystick button (Settings > Keyboard):
 - lumengrid/toggle            lamps on/off
 - lumengrid/fade_low_toggle   fade near the ground on/off
 - lumengrid/settings          open the settings window
+- lumengrid/reload_settings   read LumenGrid_prefs.txt again
+- lumengrid/brightness_up     brighter (+10 %)
+- lumengrid/brightness_down   dimmer (-10 %)
+- lumengrid/next_preset       load the next preset (name shows on screen,
+- lumengrid/previous_preset   also in VR)
+- lumengrid/bug_report        make the bug report file
 
 
 PERFORMANCE

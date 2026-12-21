@@ -5,6 +5,7 @@
 //   roads_tool <xplane_root> <lat> <lon> <radius_km> <out.png>
 #include "common/png_write.h"
 #include "lamps/placer.h"
+#include "scenery/airports.h"
 #include "scenery/scenery.h"
 
 #include <chrono>
@@ -41,6 +42,13 @@ int main(int argc, char** argv) {
     std::vector<lamps::RoadLamp> all;
     lamps::PlaceStats st;
     std::vector<std::pair<std::string, std::shared_ptr<scen::NetDef>>> cache;
+    double ta = now_ms();
+    scen::AirportIndex apts;
+    std::unordered_map<std::string, bool> seen;
+    auto apt_files = scen::apt_dat_files(packs, argv[1]);
+    for (auto& f : apt_files) apts.add_file(f, seen);
+    std::printf("airports: %zu files, %zu airports, %zu runways, %zu boundaries, %zu areas (%.0f ms)\n", apt_files.size(), apts.airports, apts.runways,
+                apts.boundaries, apts.polys.size(), now_ms() - ta);
     double dlat = r_m / ky, dlon = r_m / kx;
     for (int la = (int)std::floor(clat - dlat); la <= (int)std::floor(clat + dlat); ++la)
         for (int lo = (int)std::floor(clon - dlon); lo <= (int)std::floor(clon + dlon); ++lo) {
@@ -48,7 +56,17 @@ int main(int argc, char** argv) {
             scen::TileReport rep;
             auto nets = scen::gather_tile_networks(la, lo, packs, lib, cache, rep);
             double t2 = now_ms();
-            for (auto& n : nets) lamps::place_lamps(n, keep, all, st, nullptr, opt);
+            size_t before = all.size();
+            auto built = lamps::built_map(nets);
+            for (auto& n : nets) lamps::place_lamps(n, keep, all, st, nullptr, opt, &built);
+            lamps::TileMasks masks;
+            std::string err, base = scen::base_mesh_path(la, lo, packs);
+            scen::ElevGrid elev;
+            if (!base.empty()) scen::read_dsf_terrain_file(base, la, lo, 64, elev, lamps::kMaskN, lamps::kDeepWaterM, masks.water, err);
+            apts.mask(la, lo, lamps::kMaskN, masks.airport);
+            masks.no_base_mesh = base.empty();
+            auto fs = lamps::filter_lamps(all, before, la, lo, masks);
+            std::printf("tile %+03d%+04d: removed %zu on water, %zu on airports%s\n", la, lo, fs.water, fs.airport, masks.no_base_mesh ? " (no base mesh: ocean)" : "");
             std::printf("tile %+03d%+04d: read %.0f ms, place %.0f ms\n", la, lo, t2 - t1, now_ms() - t2);
             for (auto& l : rep.lines) std::printf("   %s\n", l.c_str());
         }

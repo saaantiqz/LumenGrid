@@ -54,10 +54,12 @@ find_package(Threads REQUIRED)
 add_library(lg_core STATIC
   src/common/png_write.cpp
   src/spike/lamp_obj.cpp
+  src/spike/stream_logic.cpp
   src/scenery/dsf.cpp
   src/scenery/unlzma.cpp
   src/scenery/netdef.cpp
   src/scenery/scenery.cpp
+  src/scenery/airports.cpp
   src/lamps/placer.cpp
 )
 target_include_directories(lg_core PUBLIC src)
@@ -102,6 +104,9 @@ add_executable(test_spike_b tests/test_spike_b.cpp)
 target_link_libraries(test_spike_b PRIVATE lg_core)
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/test_tmp")
 add_test(NAME spike_b COMMAND test_spike_b "${CMAKE_BINARY_DIR}/test_tmp")
+add_executable(test_stream tests/test_stream.cpp)
+target_link_libraries(test_stream PRIVATE lg_core)
+add_test(NAME stream COMMAND test_stream)
 add_executable(test_scenery tests/test_scenery.cpp)
 target_link_libraries(test_scenery PRIVATE lg_core)
 add_test(NAME scenery COMMAND test_scenery)

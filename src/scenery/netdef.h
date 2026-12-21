@@ -33,6 +33,7 @@ struct RoadType {
     float width = 0, center = 0;
     bool cars = false;               // has CAR_DRAPED/CAR_GRADED lanes: a real road, not a railway or power line
     uint8_t lanes = 0;               // number of CAR lanes (both directions): 4+ main road, 6+ motorway
+    bool waterway = false;           // its "cars" are ships or boats (simHeaven's ship routes): water, never lit
     std::vector<LampRule> lamps;
 };
 
@@ -40,6 +41,7 @@ struct NetDef {
     std::unordered_map<uint32_t, RoadType> types;
     std::unordered_map<uint32_t, std::vector<uint32_t>> drape_choices;  // virtual type -> real types at ground level
     size_t lamp_rules = 0;
+    size_t waterways = 0;  // road types whose vehicles are all boats
     // Real road type for a DSF subtype (virtual types resolve to their first ground-level choice).
     const RoadType* resolve(uint32_t subtype) const;
 };
@@ -47,5 +49,7 @@ struct NetDef {
 bool parse_net(const std::string& text, NetDef& out);
 bool parse_net_file(const std::string& path, NetDef& out);
 LampKind lamp_kind_for(const std::string& obj_path);
+// True for a vehicle model that is a ship or boat (by its path: ship, boat, ferry, yacht, ...).
+bool is_boat_model(const std::string& obj_path);
 
 }  // namespace lg::scen

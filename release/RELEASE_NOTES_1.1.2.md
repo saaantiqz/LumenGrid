@@ -1,0 +1,40 @@
+> [!WARNING]
+> **100% vibe coded by Claude.** Every line was written and optimized by Claude (Anthropic) from plain-English requests and screenshots. Tested in the sim by saantiqz.
+
+> [!TIP]
+> ## ⭐ Recommended: use with Bay's Lighting Mod v2
+> LumenGrid adds the street lights; Bay's Lighting Mod v2 sets how every light in X-Plane looks. LumenGrid also works on its own and with other lighting mods. Bay's mod is a separate add-on by its own author.
+>
+> **Optional:** YALP (paid add-on) for extra glow around the lights.
+
+## LumenGrid 1.1.2: tester fixes and new options
+
+Thanks to everyone who sent logs, screenshots and reports.
+
+**New**
+- **Lamp colour** slider: from old orange sodium to white LED. The middle keeps the real mix for each region.
+- **VR preset**: softer, smaller dots, 120 km, less traffic and houses. Also two new presets: all orange sodium, all white LED.
+- **Loading progress** in the settings window: how many areas are ready, how many lights are shown, and how far lights are drawn right now.
+- **No lights near chosen airports**: type airport codes (e.g. `EGLL KJFK:8`) for airports whose scenery already has its own street lights.
+- **Commands** for keys and joystick buttons: brightness up/down, next/previous preset (the name shows on screen, also in VR), bug report.
+- **Make bug report**: one file with versions, settings and LumenGrid's lines from Log.txt. Nothing is sent; you decide what to share.
+- **FPS guard**: pick a frame rate. If you stay below it, LumenGrid draws less far (down to 40 km) and grows back when FPS recovers. Off by default.
+- **Dimmer at high altitude**: lights get softer as you climb, so cities don't look like a glowing carpet from cruise. Off by default.
+- **Late-night switch-off** can now be turned off (on by default as before).
+
+**Fixed**
+- **Settings window not opening** on some setups (seen on a networked visuals PC): the window now opens on the monitor you clicked from, is moved back on screen if it ever ends up off it, and every step is written to Log.txt. If it still can't show, a plain window opens instead. New: Plugins → LumenGrid → **Reload settings file** (and the command `lumengrid/reload_settings`) to use `LumenGrid_prefs.txt` directly; README.txt explains the lines.
+- **Distance slider ignored at altitude**: lights now stop at your distance at any height (before, big far blocks were drawn whole, up to ~100 km past it, and settings under 50 km didn't work). Scenery is loaded only 15 km past your distance. The maximum is now 300 km (was 650 km), which also means far less loading at cruise.
+- **Very long loading at big airports (EDDF, EDDS)**: the loading screen now waits only for the lights within 40 km, at most 25 s; the rest streams in while you fly. LumenGrid no longer freezes the sim when X-Plane loads more scenery during a flight. Tiles are read by two threads instead of one.
+- **Street lights on open water**: simHeaven X-World ship routes were read as roads (ships drive on them like cars). They are skipped now. Also no lights on open water from your base mesh (orthos included) or on tiles with no land at all.
+- **Lights popping in block by block at altitude**: new areas fade in over about 1.5 s, scenery is read ahead along your flight path, and the faster loading above helps too.
+- **Fewer lights in European towns**: the "dark between towns" rule only looked at one scenery pack at a time, so towns split across packs (e.g. simHeaven roads + Global Scenery) looked like countryside. Villages and town edges keep their lamps now (about +19 % lights around Frankfurt, all of it in towns).
+- **No street lights on airport ground**: runways, aprons and the airport area from apt.dat (your custom airports first) stay free of LumenGrid lights.
+- **Softer defaults**: brightness 80 %, traffic 70 %, house lights 70 %. Your saved settings are kept; pick the "Default" preset to get the new ones.
+- Settings file: written safely (no half-written file after a crash), broken values ignored.
+
+**Benchmark** (Los Angeles at night, 2,000 m, built-in benchmark): BENCH_PLACEHOLDER
+
+**Install:** replace the old `LumenGrid` folder in `X-Plane 12/Resources/plugins/` with the new one.
+
+Built and optimized by Claude (Anthropic), tested by saantiqz.

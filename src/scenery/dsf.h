@@ -60,11 +60,29 @@ private:
     size_t samples_ = 0;
 };
 
+// Open water of one tile from its base mesh: cells whose centre lies in a triangle of X-Plane's water terrain
+// (terrain_Water), and "deep" cells: water further than `deep_m` from any land cell (open sea, wide lakes).
+// Lamps are never placed on deep water; bridges near the shore keep theirs.
+struct WaterMask {
+    int n = 0;
+    double lat_s = 0, lon_w = 0;
+    std::vector<uint8_t> cell;  // 0 land, 1 water near land, 2 deep water
+    size_t water_tris = 0;
+    bool ok() const { return n > 0; }
+    uint8_t at(double lat, double lon) const;
+    double water_share() const;
+};
+
 // Terrain elevation from a base-mesh DSF: its 16-bit terrain point pools (POOL/SCAL with >= 5 planes:
 // lon, lat, elevation, normal...). Vertices with the "take from raster" marker (-32768) are skipped.
 // A 7-Zip compressed file yields an empty grid (not an error).
 bool read_dsf_elevation_file(const std::string& path, int lat_s, int lon_w, int n, ElevGrid& out, std::string& err);
 bool read_dsf_elevation_mem(const uint8_t* data, size_t size, int lat_s, int lon_w, int n, ElevGrid& out, std::string& err);
+// Elevation and water in one pass over the base mesh (one decompression). water_n = 0: no water mask.
+bool read_dsf_terrain_file(const std::string& path, int lat_s, int lon_w, int n, ElevGrid& elev, int water_n, double deep_m, WaterMask& water,
+                           std::string& err);
+bool read_dsf_terrain_mem(const uint8_t* data, size_t size, int lat_s, int lon_w, int n, ElevGrid& elev, int water_n, double deep_m, WaterMask& water,
+                          std::string& err);
 
 bool read_dsf_mem(const uint8_t* data, size_t size, DsfNet& out, std::string& err);
 bool read_dsf_file(const std::string& path, DsfNet& out, std::string& err);

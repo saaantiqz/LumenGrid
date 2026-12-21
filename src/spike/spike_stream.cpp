@@ -33,8 +33,10 @@
 #include "common/platform.h"
 #include "common/xp_orient.h"
 #include "lamps/placer.h"
+#include "scenery/airports.h"
 #include "scenery/scenery.h"
 #include "spike/lamp_obj.h"
+#include "spike/stream_logic.h"
 
 
 #include <algorithm>
@@ -44,6 +46,8 @@
 #include <cstdio>
 #include <cctype>
 #include <cstring>
+#include <cstdlib>
+#include <ctime>
 #include <deque>
 #include <map>
 #include <memory>
@@ -56,6 +60,14 @@
 
 using namespace lg;
 using geo::Vec3;
+using spike::Settings;
+using spike::Radii;
+using spike::radii_for;
+using spike::ground_dist;
+using spike::tile_near_from;
+using spike::settings_to_text;
+using spike::settings_from_text;
+using namespace spike;  // distance constants (stream_logic.h)
 
 namespace {
 
@@ -94,7 +106,6 @@ inline float premerge_for(int depth, double size_m) { return depth == kTreeDepth
 constexpr float kXpLampLodM = 750.0f;
 constexpr double kHyst = 0.06;
 constexpr double kProbeM = 60000.0;                // tiles this close are measured with terrain probes
-constexpr double kMinRadiusM = 50000.0, kMaxRadiusM = 650000.0;
 constexpr int kElevN = 256;                        // DSF terrain grid per tile (~400 m)
 constexpr int kMaxInFlight = 6;
 // Dusk switch-on: photocells turn lamps on one by one around sunset. Published value = share of switch-on
@@ -105,16 +116,12 @@ constexpr const char* kFlickerDataref = "lumengrid/flicker";  // 0..1 sawtooth d
 constexpr double kNightStartH = 0.5, kNightEndH = 5.0;              // local time
 constexpr double kFlickerCycleS = 40.0;
 std::atomic<float> g_cd_scale{1.0f};  // light size option, read by the workers when writing light files
+std::atomic<float> g_color{0.0f};     // lamp colour option (-1 orange .. 1 white), read by the workers too
 constexpr double kDuskStartDeg = 1.5, kDuskFullDeg = -3.0;  // sun elevation: first lamps on, all on
 
 // ---- small helpers ------------------------------------------------------------------------------
 double qpc_us() { return plat::now_us(); }
 inline uint64_t key2(int i, int j) { return ((uint64_t)(uint32_t)(i + (1 << 20)) << 32) | (uint32_t)(j + (1 << 20)); }
-// Horizontal metres between two lat/lon points (equirectangular at their mean latitude: fine below ~500 km).
-double ground_dist(double la1, double lo1, double la2, double lo2) {
-    double dx = (lo2 - lo1) * 111320.0 * std::cos(0.5 * (la1 + la2) * geo::kDeg), dy = (la2 - la1) * 110574.0;
-    return std::sqrt(dx * dx + dy * dy);
-}
 
 // ---- tiles and cells ----------------------------------------------------------------------------
 using Lights = std::vector<spike::LodLight>;
@@ -136,6 +143,8 @@ struct TileWork {
     double read_ms = 0, build_ms = 0;
     bool probe = false;
     lamps::PlaceOptions opt;  // which lights to place (menu), fixed when the tile is read
+    std::vector<lamps::OffZone> zones;  // user's "off near these airports" circles touching this tile
+    int max_depth = kTreeDepth;  // far tiles keep only the coarse levels (a far view never needs street detail)
     double lat0 = 0, lon0 = 0, dlat = 0, dlon = 0;  // probe lattice
     std::vector<std::pair<int, int>> keys;
     std::unordered_map<uint64_t, uint32_t> index;
@@ -170,6 +179,10 @@ struct Cell {
     uint32_t ver_all = 0, ver_flick = 0;  // which dusk/night and flicker values its instance has been given
     uint16_t wg[kNumBands] = {};          // light-file generation of each band's file (brightness changes)
     bool stale[kNumBands] = {};           // loaded object is from an older generation: shown until the new one is in
+    uint8_t fade_step = 255;              // fade-in step (0..kFadeSteps), 255: not fading
+    double fade_t0 = 0;
+    bool dying = false;      // its tile was replaced or unloaded: freed a slice per frame, never shown again
+    bool must_show = false;  // its instance was taken down for a brightness swap: shown again at once
 };
 std::vector<Cell> g_cells;
 std::vector<int> g_free_cells;
@@ -180,6 +193,10 @@ struct Tile {
     int lat = 0, lon = 0;
     uint32_t gen = 0;
     int state = T_QUEUED;
+    int depth = kTreeDepth;      // finest tree level built
+    std::shared_ptr<Tile> repl;  // the same tile being read again (new options, or finer levels): shown when ready
+    double repl_t0 = 0;
+    bool fresh = false;          // just swapped in: its first lights replace others, so they don't fade in
     double near_m = 0;
     std::shared_ptr<TileWork> work;
     Node root;
@@ -190,7 +207,7 @@ std::map<std::pair<int, int>, Tile> g_tiles;
 uint32_t g_tile_gen = 0;
 
 // ---- worker threads -----------------------------------------------------------------------------
-enum JobType { J_READ, J_BUILD, J_WRITE, J_DELETE_DIR };
+enum JobType { J_READ, J_BUILD, J_WRITE, J_DELETE_DIR, J_FREE };
 struct Job {
     JobType type;
     double prio = 0;  // smaller first
@@ -203,6 +220,7 @@ struct Job {
     lamps::NightPolicy night{};
     std::string path;
     uint16_t wgen = 0;  // WRITE: light-file generation
+    std::shared_ptr<const void> trash;  // FREE: big data to let go of on a worker, not on X-Plane's main thread
     // results
     bool ok = false;
     uint32_t count = 0, flick = 0;
@@ -218,12 +236,14 @@ std::atomic<int> g_jobs_running{0};
 // Scenery context, owned by worker 0 (the only one that reads scenery).
 std::vector<std::string> g_packs;
 scen::Library g_lib;
-std::vector<std::pair<std::string, std::shared_ptr<scen::NetDef>>> g_net_cache;
+thread_local std::vector<std::pair<std::string, std::shared_ptr<scen::NetDef>>> t_net_cache;  // per reader thread
 std::string g_xp_root, g_dir, g_gen_dir, g_rel_gen;
 std::atomic<bool> g_scenery_ready{false};
 std::string g_pack_note;
 std::mutex g_head_mx;
 std::unordered_map<std::string, lamps::LampHead> g_head_cache;  // model file -> light position
+scen::AirportIndex g_airports;                                 // written once by worker 0, then read-only
+std::atomic<bool> g_airports_ready{false};
 
 void push_job(Job j) {
     std::lock_guard<std::mutex> lk(g_mx);
@@ -235,7 +255,7 @@ void job_read(Job& j) {
     TileWork& w = *j.work;
     double t0 = qpc_us();
     scen::TileReport rep;
-    auto nets = scen::gather_tile_networks(w.lat, w.lon, g_packs, g_lib, g_net_cache, rep);
+    auto nets = scen::gather_tile_networks(w.lat, w.lon, g_packs, g_lib, t_net_cache, rep);
     auto keep = [&](double la, double lo) { return la >= w.lat && la < w.lat + 1 && lo >= w.lon && lo < w.lon + 1; };
     // Light position of each lamp rule's model (and its OBJECT_ALT alternatives, averaged), as X-Plane resolves
     // it here: so our lamps sit on X-Plane's lamp heads, not at the pole foot.
@@ -268,11 +288,22 @@ void job_read(Job& j) {
         if (n) { sum.x /= n; sum.y /= n; sum.z /= n; sum.ok = true; }
         return heads[&r] = sum;
     };
-    for (auto& n : nets) lamps::place_lamps(n, keep, w.lamps, w.st, head_of, w.opt);
+    auto built = lamps::built_map(nets);  // built-up areas over all packs together (towns split across packs)
+    for (auto& n : nets) lamps::place_lamps(n, keep, w.lamps, w.st, head_of, w.opt, &built);
     w.report = std::move(rep.lines);
     if (!w.lamps.empty()) {
+        // Base mesh: ground height and open water, in one read. No base mesh at all: open ocean.
+        lamps::TileMasks masks;
         std::string base = scen::base_mesh_path(w.lat, w.lon, g_packs), err;
-        if (!base.empty()) scen::read_dsf_elevation_file(base, w.lat, w.lon, kElevN, w.elev, err);
+        masks.no_base_mesh = base.empty();
+        if (!base.empty()) scen::read_dsf_terrain_file(base, w.lat, w.lon, kElevN, w.elev, lamps::kMaskN, lamps::kDeepWaterM, masks.water, err);
+        if (g_airports_ready) g_airports.mask(w.lat, w.lon, lamps::kMaskN, masks.airport);
+        auto fs = lamps::filter_lamps(w.lamps, 0, w.lat, w.lon, masks);
+        if (fs.water || fs.airport || masks.no_base_mesh)
+            w.report.push_back("removed " + std::to_string(fs.water) + " lights on open water, " + std::to_string(fs.airport) + " on airport ground" +
+                               (masks.no_base_mesh ? " (no base mesh: ocean tile)" : "") + (err.empty() ? "" : " [mesh: " + err + "]"));
+        if (size_t zn = lamps::filter_zones(w.lamps, 0, w.zones))
+            w.report.push_back("removed " + std::to_string(zn) + " lights near airports on the user's \"off near\" list");
         if (w.probe) {  // lattice corners for terrain probes on the main thread
             const double kx = 111320.0 * std::cos((w.lat + 0.5) * geo::kDeg), ky = 110574.0;
             w.lat0 = w.lat;
@@ -343,7 +374,7 @@ void job_build(Job& j) {
         const auto& l = w.lamps[i];
         int ix = std::clamp((int)((l.lon - w.lon) * N), 0, N - 1), iy = std::clamp((int)((l.lat - w.lat) * N), 0, N - 1);
         double hh = ground[i] + l.head_m;
-        for (int d = kTreeDepth; d >= 0; --d) {
+        for (int d = w.max_depth; d >= 0; --d) {
             int sh = kTreeDepth - d;
             Acc& a = lvl[d][((uint32_t)(iy >> sh) << 16) | (uint32_t)(ix >> sh)];
             a.la += l.lat; a.lo += l.lon; a.h += hh; a.idx.push_back(i);
@@ -358,7 +389,7 @@ void job_build(Job& j) {
     const double kx = 111320.0 * std::cos((w.lat + 0.5) * geo::kDeg);
     std::vector<std::map<uint32_t, int>> pos(kTreeDepth + 1);
     char name[48];
-    for (int d = 0; d <= kTreeDepth; ++d) {
+    for (int d = 0; d <= w.max_depth; ++d) {
         const double deg = 1.0 / (1 << d);
         for (auto& [key, a] : lvl[d]) {
             int ix = int(key & 0xFFFF), iy = int(key >> 16);
@@ -398,6 +429,10 @@ void job_write(Job& j) {
         for (const auto& l : in) if (!l.far_only) merged.push_back(l);
         use = &merged;
     }
+    // Lamp colour option: street lamps only (traffic and windows keep their colours).
+    if (const float cs = g_color.load(); cs != 0)
+        for (auto& l : merged)
+            if (l.cls == 0) { float c[3] = {l.r, l.g, l.b}; spike::shift_color(c, cs); l.r = c[0]; l.g = c[1]; l.b = c[2]; }
     std::vector<spike::LodLevel> one = {{j.lod_near, 1000000, *use}};
     spike::LightFx fx;
     fx.dusk_dataref = kDuskDataref;
@@ -437,8 +472,24 @@ void worker_main(int id) {
         g_pack_note = hide ? "WARNING: the old LumenGrid_hide_default_streetlights pack is still installed: X-Plane's near street lamps and their road "
                              "light are hidden. Remove it (tools/install_hide_pack.ps1 -Remove) and restart X-Plane."
                            : "X-Plane draws street lamps (and their road light) up close; LumenGrid takes over where they fade.";
+        // Airport ground (apt.dat): ~1-2 s, before the first tile so every tile gets the same mask.
+        double ta = qpc_us();
+        std::unordered_map<std::string, bool> seen;
+        auto files = scen::apt_dat_files(g_packs, g_xp_root);
+        for (auto& f : files) g_airports.add_file(f, seen);
+        g_airports_ready = true;
+        log("stream: airports: %zu apt.dat files, %zu airports, %zu areas kept free of street lights (%.1f s)", files.size(), g_airports.airports,
+            g_airports.polys.size(), (qpc_us() - ta) / 1e6);
         g_scenery_ready = true;
+        g_cv.notify_all();  // wake the second reader
     }
+    // Worker 0: anything. Worker 2: a second scenery reader (reads and builds), so tiles stream about twice as
+    // fast at cruise. Worker 1: file writes and deletes only, so new lamps never wait behind a tile read.
+    auto takes = [id](const Job& x) {
+        if (id == 0) return true;
+        if (id == 2) return g_scenery_ready.load() && (x.type == J_READ || x.type == J_BUILD);
+        return x.type == J_WRITE || x.type == J_DELETE_DIR || x.type == J_FREE;
+    };
     for (;;) {
         Job j;
         {
@@ -446,13 +497,13 @@ void worker_main(int id) {
             g_cv.wait(lk, [&] {
                 if (g_quit) return true;
                 for (auto& x : g_jobs)
-                    if (id == 0 || x.type == J_WRITE || x.type == J_DELETE_DIR) return true;
+                    if (takes(x)) return true;
                 return false;
             });
             if (g_quit) return;
             int best = -1;
             for (int i = 0; i < (int)g_jobs.size(); ++i) {
-                if (id != 0 && g_jobs[i].type != J_WRITE && g_jobs[i].type != J_DELETE_DIR) continue;
+                if (!takes(g_jobs[i])) continue;
                 if (best < 0 || g_jobs[i].prio < g_jobs[best].prio) best = i;
             }
             j = std::move(g_jobs[best]);
@@ -464,7 +515,9 @@ void worker_main(int id) {
             case J_BUILD: job_build(j); break;
             case J_WRITE: job_write(j); break;
             case J_DELETE_DIR: delete_dir(j.path); j.ok = true; break;
+            case J_FREE: j.trash.reset(); break;
         }
+        if (j.type == J_FREE) { std::lock_guard<std::mutex> lk(g_mx); --g_jobs_running; continue; }
         std::lock_guard<std::mutex> lk(g_mx);
         --g_jobs_running;
         g_done.push_back(std::move(j));
@@ -475,6 +528,9 @@ void worker_main(int id) {
 XPLMProbeRef g_probe = nullptr;
 XPLMFlightLoopID g_loop = nullptr;
 XPLMDataRef dr_px, dr_py, dr_pz;  // aircraft local position (the view is not placed yet while X-Plane loads)
+XPLMDataRef dr_avx = nullptr, dr_avy = nullptr, dr_avz = nullptr;  // aircraft velocity, m/s
+double g_last_lat = 0, g_last_lon = 0;  // camera at the last frame (to tell a jump from a scenery shift)
+bool g_have_last = false;
 double g_cx = 0, g_cy = 0, g_cz = 0;  // where lamps are chosen from: the camera, or the aircraft during preload
 bool g_preload_pending = false;
 double g_pre_lat = 0, g_pre_lon = 0, g_pre_t = -1e18;  // where and when the last preload ran
@@ -497,10 +553,16 @@ double g_ref_x = NAN, g_ref_y = 0, g_ref_z = 0;
 double g_last_tile_update = 0;
 lamps::PlaceOptions g_opt;  // menu: which lights to place
 int g_range_km = 0;         // settings: how far out lamps are shown (0: to the horizon)
-int g_reload_n = 0;          // bumped when the options change: tiles are read again into new folders
+Settings g_set;             // the user's settings (window, prefs file, presets)
+FpsGuard g_guard;           // settings: FPS guard (shortens the distance while the frame rate is low)
+std::vector<lamps::OffZone> g_zones;  // settings: "off near these airports", resolved from apt.dat
+int g_alt_level = 0;        // high-altitude dimming level now in the light files (0-3)
+float g_alt_factor = 1.0f;  // its brightness factor
+int eff_range_km() { return spike::guarded_range_km(g_range_km, g_guard.limit_km); }
 uint32_t g_frame = 0;
 int g_loads_pending = 0, g_loads_failed = 0;
 bool g_sync_load = false;
+double g_sync_deadline = 1e300;  // preload: no new synchronous loads after this time
 int g_pose_budget = 0;  // pose precomputes left this frame  // preload while X-Plane loads: objects load at once, not in the background
 size_t g_loads_done = 0, g_unloads = 0, g_writes_done = 0, g_swaps = 0, g_tiles_built = 0, g_unload_cursor = 0;
 double g_probe_ms = 0;
@@ -516,11 +578,17 @@ void band_suffix(char* out, size_t n, int band, uint16_t wg) {
 struct LoadReq { double prio; int cell; int band; };
 std::vector<LoadReq> g_load_reqs;
 
+// Big data let go of on a worker (freeing a tile's tens of thousands of light lists on X-Plane's main thread
+// took up to ~2 s when many tiles went at once, e.g. after a jump).
+std::vector<std::shared_ptr<const void>> g_trash;
+std::vector<int> g_dying;    // cells of replaced or unloaded tiles, freed a slice per frame
+bool g_purge_writes = false;  // drop queued light-file writes of dying cells
 void free_cell(int ci) {
     Cell& c = g_cells[ci];
     if (c.inst) { XPLMDestroyInstance(c.inst); c.inst = nullptr; }
     for (auto& o : c.obj)
         if (o) { XPLMUnloadObject(o); o = nullptr; ++g_unloads; }
+    if (c.src) g_trash.push_back(std::move(c.src));
     c = Cell{};
     c.gen = g_cells[ci].gen + 1;
     g_free_cells.push_back(ci);
@@ -555,7 +623,7 @@ void loaded_cb(XPLMObjectRef obj, void* ref) {
             else { c.obj[b] = obj; c.stale[b] = true; }
         } else {
             if (c.obj[b]) {  // swap in place of the older brightness
-                if (c.cur == b && c.inst) { XPLMDestroyInstance(c.inst); c.inst = nullptr; c.cur = -1; }
+                if (c.cur == b && c.inst) { XPLMDestroyInstance(c.inst); c.inst = nullptr; c.cur = -1; c.must_show = true; }
                 XPLMUnloadObject(c.obj[b]);
             }
             c.obj[b] = obj;
@@ -692,34 +760,83 @@ void deactivate(Node& n) {
     for (Node& k : n.kids) deactivate(k);
 }
 
-void walk(Node& n, double cx, double cy, double cz) {
-    Cell& c = g_cells[n.cell];
-    if (n.kids.empty()) { c.tgt = show_band(c); return; }
+// Creating and taking down instances is X-Plane's slow part (a big detail switch made thousands in one frame,
+// and frames of 0.1-3 s when X-Plane was busy loading scenery). Each frame may make kSwitchesPerFrame changes;
+// the rest wait a frame and keep showing what they show, so nothing goes dark or doubles meanwhile.
+constexpr int kSwitchesPerFrame = 48;
+constexpr double kWalkBudgetUs = 4000.0;
+int g_switch_budget = 0;
+int gate_band(Cell& c, int sb, bool force) {
+    if (sb == c.cur || sb < 0 || force || g_sync_load || c.must_show) return sb;
+    if (g_switch_budget > 0) { --g_switch_budget; return sb; }
+    return c.cur >= 0 && c.obj[c.cur] ? c.cur : -1;
+}
+// Whether a node wants its children shown instead of itself (with hysteresis on the side it is on).
+bool wants_sub(const Node& n, const Cell& c) {
     const double split = kSplitK * c.size_m;
-    if (c.near_m < split * 1.3 || n.sub)
+    // A big piece reaching past the drawn distance would show all of its lights, up to its whole size beyond it
+    // (1.1.1: lights ~100 km past a 50 km setting at altitude). It splits, so the pieces past the edge show nothing.
+    const bool edge = c.near_m <= g_vis_radius && c.near_m + 1.5 * c.size_m > g_vis_radius && c.size_m > 0.04 * g_vis_radius;
+    return edge || (n.sub ? c.near_m < split * (1 + kHyst) : c.near_m < split * (1 - kHyst));
+}
+
+// force: the parent just handed over to this node this frame, so it must show what it can now.
+void walk(Node& n, double cx, double cy, double cz, bool force = false) {
+    Cell& c = g_cells[n.cell];
+    if (n.kids.empty()) { c.tgt = gate_band(c, show_band(c), force); return; }
+    const double split = kSplitK * c.size_m;
+    const bool want_sub = wants_sub(n, c);
+    if (c.near_m < split * 1.3 || n.sub || want_sub)
         for (Node& k : n.kids) visit(k.cell, cx, cy, cz);  // prefetch the next level
-    bool want_sub = n.sub ? c.near_m < split * (1 + kHyst) : c.near_m < split * (1 - kHyst);
+    bool switched = false;
     if (want_sub != n.sub) {
         bool ready = true;
         if (want_sub) {
-            for (Node& k : n.kids)
-                if (show_band(g_cells[k.cell]) < 0) { ready = false; break; }
+            for (Node& k : n.kids) {
+                const Cell& kc = g_cells[k.cell];
+                if (show_band(kc) < 0 && kc.near_m <= g_vis_radius) { ready = false; break; }  // past the edge: shows nothing anyway
+            }
         } else ready = show_band(c) >= 0;
-        if (ready) n.sub = want_sub;
+        if (ready && (g_sync_load || g_switch_budget > 0)) {
+            n.sub = want_sub;
+            switched = true;
+            g_switch_budget -= want_sub ? (int)n.kids.size() : 1;
+        }
     }
     if (n.sub) n.kids_live = true;
     if (n.sub) {
         c.tgt = -1;
-        for (Node& k : n.kids) walk(k, cx, cy, cz);
+        for (Node& k : n.kids) walk(k, cx, cy, cz, force || switched);
     } else {
-        c.tgt = show_band(c);
+        c.tgt = (switched || force) ? show_band(c) : gate_band(c, show_band(c), false);
         for (Node& k : n.kids) deactivate(k);
     }
 }
 
-void apply(Node& n) {
+// A replacement tile can take over once everything it would show is loaded (or is past the drawn distance).
+bool cut_ready(const Node& n) {
+    const Cell& c = g_cells[n.cell];
+    if (n.sub) {
+        for (const Node& k : n.kids)
+            if (!cut_ready(k)) return false;
+        return true;
+    }
+    if (c.near_m > g_vis_radius) return true;
+    if (show_band(c) < 0) return false;
+    return n.kids.empty() || !wants_sub(n, c);
+}
+
+// Fade-in: lights that appear where nothing was shown (a new tile or block, not a switch between levels of
+// detail) come on in kFadeSteps quarters over kFadeS instead of all at once. Per-instance dusk values only:
+// no extra objects, at most kFadeSets instance updates per frame.
+constexpr int kFadeSteps = 4, kFadeSets = 48;
+constexpr double kFadeS = 1.6;
+std::vector<int> g_fading;
+
+void apply(Node& n, bool covered = false) {
     Cell& c = g_cells[n.cell];
     int tgt = g_on ? c.tgt : -1;
+    const bool was = c.cur >= 0, kids_were = n.kids_live;
     if (tgt != c.cur) {
         if (c.inst) { XPLMDestroyInstance(c.inst); c.inst = nullptr; }
         c.cur = tgt;
@@ -727,35 +844,47 @@ void apply(Node& n) {
             if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
             const char* drefs[] = {kDuskDataref, kNightDataref, kFlickerDataref, nullptr};
             c.inst = XPLMCreateInstance(c.obj[c.cur], drefs);
+            c.must_show = false;
             XPLMInstanceSetAutoShift(c.inst);
-            XPLMInstanceSetPositionDouble(c.inst, &c.pose, g_fx);
+            const bool fade = !was && !covered && !kids_were && !g_sync_load && g_fx[0] > 0;
+            float fx[3] = {fade ? 0.0f : g_fx[0], g_fx[1], g_fx[2]};
+            c.fade_step = fade ? 0 : 255;
+            if (fade) { c.fade_t0 = qpc_us(); g_fading.push_back(n.cell); }
+            XPLMInstanceSetPositionDouble(c.inst, &c.pose, fx);
             c.ver_all = g_ver_all;
             c.ver_flick = g_ver_flick;
         }
         ++g_swaps;
     }
     if (n.sub || n.kids_live) {  // one more pass after a merge, to take the children's instances away
-        for (Node& k : n.kids) apply(k);
+        for (Node& k : n.kids) apply(k, covered || was);
         n.kids_live = n.sub;
     }
 }
 
+bool try_swap(Tile& t);
 void select_lamps() {
     double t_sel0 = qpc_us();
     double cx = g_cx, cy = g_cy, cz = g_cz;
     g_load_reqs.clear();
     g_pose_budget = 150;
+    g_switch_budget = g_sync_load ? (1 << 30) : kSwitchesPerFrame;
+    int swaps_left = g_sync_load ? (1 << 30) : 1;  // tile replacements taking over: one per frame
     for (auto& [k, t] : g_tiles) {
+        if (!g_sync_load && qpc_us() - t_sel0 > kWalkBudgetUs) g_switch_budget = 0;  // over time: all keep what they show
+        if (t.repl && swaps_left > 0 && try_swap(t)) --swaps_left;
         if (t.state != T_READY || t.root.cell < 0) continue;
         visit(t.root.cell, cx, cy, cz);
-        walk(t.root, cx, cy, cz);
-        apply(t.root);
+        walk(t.root, cx, cy, cz, t.fresh);  // just swapped in: shows everything it has now, whatever the budget
+        apply(t.root, t.fresh);
+        t.fresh = false;
     }
     double t_walk = qpc_us();
     step_time(S_WALK, t_walk - t_sel0);
     std::sort(g_load_reqs.begin(), g_load_reqs.end(), [](const LoadReq& a, const LoadReq& b) { return a.prio < b.prio; });
     for (const LoadReq& r : g_load_reqs) {
         if (g_loads_pending >= kMaxInFlight) break;
+        if (g_sync_load && qpc_us() > g_sync_deadline) break;  // preload: never past its time limit, even mid-pass
         Cell& c = g_cells[r.cell];
         if ((c.obj[r.band] && !c.stale[r.band]) || c.loading[r.band]) continue;
         c.loading[r.band] = true;
@@ -792,75 +921,167 @@ void destroy_all_instances() {
         if (c.inst) { XPLMDestroyInstance(c.inst); c.inst = nullptr; c.cur = -1; }
 }
 
-void free_node(Node& n) {
-    if (n.cell >= 0) free_cell(n.cell);
-    for (Node& k : n.kids) free_node(k);
-    n = Node{};
+// A tile going away (unloaded, or replaced by a new read): its shown lights go at once; its cells are freed a
+// slice per frame (reap_cells) and its tree on a worker.
+void retire_node(Node& root) {
+    if (root.cell < 0 && root.kids.empty()) return;
+    std::vector<Node*> st{&root};
+    while (!st.empty()) {
+        Node* n = st.back();
+        st.pop_back();
+        if (n->cell >= 0) {
+            Cell& c = g_cells[n->cell];
+            if (c.inst) { XPLMDestroyInstance(c.inst); c.inst = nullptr; }
+            c.cur = c.tgt = -1;
+            c.dying = true;
+            g_dying.push_back(n->cell);
+        }
+        for (Node& k : n->kids) st.push_back(&k);
+    }
+    g_trash.push_back(std::make_shared<Node>(std::move(root)));
+    root = Node{};
+    g_purge_writes = true;
+}
+void reap_cells() {
+    const double t0 = qpc_us();
+    if (g_purge_writes) {
+        g_purge_writes = false;
+        std::lock_guard<std::mutex> lk(g_mx);
+        g_jobs.erase(std::remove_if(g_jobs.begin(), g_jobs.end(),
+                                    [](const Job& j) {
+                                        return j.type == J_WRITE && j.cell >= 0 && j.cell < (int)g_cells.size() && g_cells[j.cell].dying &&
+                                               g_cells[j.cell].gen == j.gen;
+                                    }),
+                     g_jobs.end());
+    }
+    int n = 0;
+    while (!g_dying.empty()) {
+        if ((++n & 31) == 0 && !g_sync_load && qpc_us() - t0 > 700.0) break;
+        int ci = g_dying.back();
+        g_dying.pop_back();
+        if (g_cells[ci].alive && g_cells[ci].dying) free_cell(ci);
+    }
+    if (!g_trash.empty() && (g_trash.size() > 4096 || g_dying.empty())) {
+        Job j;
+        j.type = J_FREE;
+        j.prio = 1e13;
+        j.trash = std::make_shared<std::vector<std::shared_ptr<const void>>>(std::move(g_trash));
+        g_trash.clear();
+        push_job(std::move(j));
+    }
 }
 
 // ---- tiles: which ones, and their build pipeline ------------------------------------------------
-double tile_near(int lat, int lon) {
-    double la = std::clamp(g_cam_lat, (double)lat, lat + 1.0), lo = std::clamp(g_cam_lon, (double)lon, lon + 1.0);
-    return ground_dist(g_cam_lat, g_cam_lon, la, lo);
+double g_ahead_lat = 0, g_ahead_lon = 0;  // where the aircraft will be in kAheadS (read-ahead centre)
+bool g_ahead_ok = false;
+double g_preload_cap_m = 0;  // > 0 while preloading: only tiles this close
+double tile_near(int lat, int lon) { return tile_near_from(g_cam_lat, g_cam_lon, lat, lon); }
+// Distance used to pick and keep tiles: from the camera, or from the read-ahead point (counted a bit further).
+double tile_need(int lat, int lon) {
+    double d = tile_near(lat, lon);
+    if (g_ahead_ok) d = std::min(d, tile_near_from(g_ahead_lat, g_ahead_lon, lat, lon) + 10000.0);
+    return d;
 }
 
-void abort_setup(Tile& t);
+
+// "Off near these airports": ICAO codes from the settings, placed with apt.dat's airport reference points.
+bool g_zones_resolved = false;
+void resolve_zones() {
+    g_zones.clear();
+    g_zones_resolved = g_airports_ready;
+    if (!g_zones_resolved) return;
+    std::string missing;
+    for (const auto& o : spike::parse_off_near(g_set.off_near)) {
+        auto it = g_airports.centers.find(o.icao);
+        if (it == g_airports.centers.end()) { missing += " " + o.icao; continue; }
+        g_zones.push_back({it->second.lat, it->second.lon, o.km * 1000.0});
+    }
+    if (!g_set.off_near.empty())
+        log("stream: off near airports \"%s\": %zu areas without LumenGrid lights%s%s", g_set.off_near.c_str(), g_zones.size(),
+            missing.empty() ? "" : "; not found in any apt.dat:", missing.c_str());
+}
+
+// Far tiles are built with the coarse levels only (pieces of ~7 km and up): seen from 80 km and more, finer pieces
+// are never shown, and they were most of the RAM (2.5 GB at cruise over Europe) and of the build and write work.
+// When the camera (or the read-ahead point) comes within kDeepenM, the tile is read again with every level and
+// swapped in when ready; the coarse one shows meanwhile.
+constexpr int kFarDepth = 4;
+constexpr double kDeepM = 80000.0, kDeepenM = 60000.0;
+double near3(double horiz_m) { return std::hypot(horiz_m, std::max(0.0, g_cam_alt)); }
+int depth_for(double horiz_m) { return near3(horiz_m) < kDeepM ? kTreeDepth : kFarDepth; }
+uint32_t g_dir_seq = 0;
+Tile make_tile(int la, int lon, double d, int depth) {
+    Tile t;
+    t.lat = la;
+    t.lon = lon;
+    t.gen = ++g_tile_gen;
+    t.near_m = d;
+    t.depth = depth;
+    char dir[48];
+    std::snprintf(dir, sizeof dir, "t%+03d%+04d_%u", la, lon, ++g_dir_seq);  // own folder: a late delete never hits a newer read
+    t.dir = dir;
+    t.work = std::make_shared<TileWork>();
+    t.work->lat = la;
+    t.work->lon = lon;
+    t.work->probe = d < kProbeM && depth == kTreeDepth;
+    t.work->opt = g_opt;
+    t.work->max_depth = depth;
+    for (const auto& z : g_zones)
+        if (tile_near_from(z.lat, z.lon, la, lon) < z.r_m) t.work->zones.push_back(z);
+    t.state = T_READING;
+    Job j;
+    j.type = J_READ;
+    j.prio = d;
+    j.lat = la;
+    j.lon = lon;
+    j.gen = t.gen;
+    j.work = t.work;
+    push_job(std::move(j));
+    return t;
+}
+void retire_tile(Tile& t);
+
 void update_tiles() {
-    // Horizon distance from the camera height, plus 30 km so lamps just below the horizon still show.
-    // Tiles are read and built ahead of that (a quarter of the horizon further, at least 40 km), so at cruise
-    // the far city blocks are ready before they come into view instead of appearing one by one.
-    const double horizon = std::sqrt(2.0 * 6371000.0 * std::max(g_cam_alt, 50.0));
-    g_vis_radius = std::clamp(horizon + 30000.0, kMinRadiusM, kMaxRadiusM);
-    if (g_range_km > 0) g_vis_radius = std::max(kMinRadiusM, std::min(g_vis_radius, g_range_km * 1000.0));  // user distance limit
-    g_radius = std::clamp(g_vis_radius + std::max(40000.0, 0.25 * horizon), kMinRadiusM, kMaxRadiusM);
-    double dlat = g_radius / 110574.0, dlon = g_radius / (111320.0 * std::max(0.05, std::cos(g_cam_lat * geo::kDeg)));
+    if (!g_zones_resolved && g_airports_ready) resolve_zones();
+    // Horizon distance from the camera height, plus 30 km so lamps just below the horizon still show; or the
+    // user's distance. Tiles are read a fixed margin further (and ahead along the track), so the far blocks are
+    // ready before they come into view, without reading hundreds of km of scenery nobody sees.
+    Radii rr = radii_for(g_cam_alt, eff_range_km());
+    const double keep_m = rr.load + 60000.0;  // tiles are unloaded only well past the full loading distance
+    if (g_preload_cap_m > 0) { rr.vis = std::min(rr.vis, g_preload_cap_m); rr.load = std::min(rr.load, g_preload_cap_m); }
+    if (std::fabs(rr.vis - g_vis_radius) > 5000.0 || std::fabs(rr.load - g_radius) > 5000.0)
+        log("stream: drawing lights to %.0f km, loading scenery to %.0f km (camera %.0f m%s)", rr.vis / 1000, rr.load / 1000, g_cam_alt,
+            g_guard.limit_km > 0 ? ", shortened by the FPS guard" : g_range_km > 0 ? ", distance set in settings" : "");
+    g_vis_radius = rr.vis;
+    g_radius = rr.load;
+    // Poles: tiles stop at 89 N / -90 S; near them every longitude is close, so the whole ring is scanned.
+    double coslat = std::max(0.02, std::cos(std::min(89.0, std::fabs(g_cam_lat)) * geo::kDeg));
+    double reach = g_radius + (g_ahead_ok ? kAheadMaxM : 0.0);
+    double dlat = reach / 110574.0, dlon = std::min(180.0, reach / (111320.0 * coslat));
     for (int la = (int)std::floor(g_cam_lat - dlat); la <= (int)std::floor(g_cam_lat + dlat); ++la)
         for (int lo = (int)std::floor(g_cam_lon - dlon); lo <= (int)std::floor(g_cam_lon + dlon); ++lo) {
             if (la < -90 || la > 89) continue;
             int lon = ((lo + 180) % 360 + 360) % 360 - 180;
-            double d = tile_near(la, lon);
+            double d = tile_need(la, lon);
             if (d > g_radius) continue;
             auto key = std::make_pair(la, lon);
             if (g_tiles.count(key)) continue;
-            Tile t;
-            t.lat = la;
-            t.lon = lon;
-            t.gen = ++g_tile_gen;
-            t.near_m = d;
-            char dir[32];
-            if (g_reload_n) std::snprintf(dir, sizeof dir, "t%+03d%+04d_r%d", la, lon, g_reload_n);
-            else std::snprintf(dir, sizeof dir, "t%+03d%+04d", la, lon);
-            t.dir = dir;
-            t.work = std::make_shared<TileWork>();
-            t.work->lat = la;
-            t.work->lon = lon;
-            t.work->probe = d < kProbeM;
-            t.work->opt = g_opt;
-            t.state = T_READING;
-            Job j;
-            j.type = J_READ;
-            j.prio = d;
-            j.lat = la;
-            j.lon = lon;
-            j.gen = t.gen;
-            j.work = t.work;
-            push_job(std::move(j));
-            g_tiles.emplace(key, std::move(t));
+            g_tiles.emplace(key, make_tile(la, lon, d, depth_for(d)));
         }
+    // Coarse tiles coming near: read again with every level (shown when ready).
+    for (auto& [k, t] : g_tiles) {
+        if (t.state != T_READY || t.depth >= kTreeDepth || t.repl) continue;
+        double d = tile_need(t.lat, t.lon);
+        if (near3(d) >= kDeepenM) continue;
+        t.repl = std::make_shared<Tile>(make_tile(t.lat, t.lon, d, kTreeDepth));
+        t.repl_t0 = qpc_us();
+    }
     // Unload tiles well past the radius.
     for (auto it = g_tiles.begin(); it != g_tiles.end();) {
         Tile& t = it->second;
         t.near_m = tile_near(t.lat, t.lon);
-        if (t.near_m < g_radius + 60000.0) { ++it; continue; }
-        abort_setup(t);
-        free_node(t.root);
-        if (t.state == T_READY || t.state == T_SETUP) {
-            Job j;
-            j.type = J_DELETE_DIR;
-            j.prio = 1e12;
-            j.path = g_gen_dir + t.dir;
-            push_job(std::move(j));
-        }
+        if (tile_need(t.lat, t.lon) < keep_m) { ++it; continue; }
+        retire_tile(t);
         log("stream: tile %+03d%+04d unloaded (%.0f km away)", t.lat, t.lon, t.near_m / 1000);
         it = g_tiles.erase(it);
     }
@@ -906,38 +1127,79 @@ bool finish_tile_build(Tile& t, double budget_us) {
     t.cells = w.cells.size();
     t.state = T_READY;
     ++g_tiles_built;
-    log("stream: tile %+03d%+04d ready: %zu lamps, %zu road km, read %.0f ms + build %.0f ms, %zu cells, ground %s (%zu DSF terrain points), lamp mix: %s%s", t.lat, t.lon,
-        t.lamps, (size_t)w.st.road_km, w.read_ms, w.build_ms, t.cells, w.keys.empty() ? "from DSF mesh" : "probed", w.elev.samples,
+    log("stream: tile %+03d%+04d ready: %zu lamps, %zu road km, read %.0f ms + build %.0f ms, %zu cells (%s), ground %s (%zu DSF terrain points), lamp mix: %s%s", t.lat, t.lon,
+        t.lamps, (size_t)w.st.road_km, w.read_ms, w.build_ms, t.cells, t.depth < kTreeDepth ? "far: coarse levels" : "all levels", w.keys.empty() ? "from DSF mesh" : "probed", w.elev.samples,
         lamps::region_mix(t.lat + 0.5, t.lon + 0.5).name, w.elev.ok() || !w.keys.empty() ? "" : " - NO ground height source: lamps at sea level");
-    t.work.reset();
+    g_trash.push_back(std::move(t.work));
     return true;
 }
 
-// Frees the cells a tile in setup has made so far (the tree is not built yet, so free_node cannot).
+// The cells a tile in setup has made so far (the tree is not built yet, so retire_node cannot reach them).
 void abort_setup(Tile& t) {
     if (t.state != T_SETUP || !t.work) return;
-    for (size_t i = 0; i < t.work->setup_i && i < t.work->cell_of.size(); ++i)
-        if (t.work->cell_of[i] >= 0) free_cell(t.work->cell_of[i]);
+    for (size_t i = 0; i < t.work->setup_i && i < t.work->cell_of.size(); ++i) {
+        int ci = t.work->cell_of[i];
+        if (ci < 0 || g_cells[ci].dying) continue;
+        g_cells[ci].dying = true;
+        g_dying.push_back(ci);
+    }
+    t.work->cell_of.clear();
+    t.work->setup_i = 0;
+    g_purge_writes = true;
+}
+void retire_tile(Tile& t) {
+    if (t.repl) { retire_tile(*t.repl); t.repl.reset(); }
+    abort_setup(t);
+    retire_node(t.root);
+    if (t.state == T_READY || t.state == T_SETUP) {
+        Job j;
+        j.type = J_DELETE_DIR;
+        j.prio = 1e12;
+        j.path = g_gen_dir + t.dir;
+        push_job(std::move(j));
+    }
+    if (t.work) g_trash.push_back(std::move(t.work));
+    t.state = T_EMPTY;
 }
 
-// Options changed: drop every tile and read them again (new folder names, so a late delete of an old folder
-// can never hit the new files). Lights come back nearest first within a few seconds.
+// Options changed: every tile is read again in the background, and keeps showing its old lights until its new
+// ones are loaded, then swaps (1.1.1: everything went dark and came back over minutes, area by area).
 void reload_all_tiles() {
-    for (auto& [k, t] : g_tiles) {
-        abort_setup(t);
-        free_node(t.root);
-        if (t.state == T_READY || t.state == T_SETUP) {
-            Job j;
-            j.type = J_DELETE_DIR;
-            j.prio = 1e12;
-            j.path = g_gen_dir + t.dir;
-            push_job(std::move(j));
+    int n = 0;
+    for (auto it = g_tiles.begin(); it != g_tiles.end();) {
+        Tile& t = it->second;
+        if (t.state == T_READY || t.state == T_EMPTY) {
+            if (t.repl) { retire_tile(*t.repl); t.repl.reset(); }
+            double d = tile_need(t.lat, t.lon);
+            t.repl = std::make_shared<Tile>(make_tile(t.lat, t.lon, d, t.depth));
+            t.repl_t0 = qpc_us();
+            ++n;
+            ++it;
+        } else {  // still being read: start over
+            retire_tile(t);
+            it = g_tiles.erase(it);
         }
     }
-    g_tiles.clear();
-    ++g_reload_n;
     g_last_tile_update = 0;
-    log("stream: light options changed - reloading lamps");
+    log("stream: light options changed - placing lamps again in %d areas; each keeps its old lights until the new ones are ready", n);
+}
+
+// A replacement takes over once all it would show is loaded (or after 60 s), in the same frame the old
+// tile's lights go: no gap, no double lights.
+bool try_swap(Tile& t) {
+    Tile& r = *t.repl;
+    bool go = r.state == T_EMPTY;
+    if (r.state == T_READY && r.root.cell >= 0) {
+        visit(r.root.cell, g_cx, g_cy, g_cz);
+        walk(r.root, g_cx, g_cy, g_cz);  // decides and loads what it would show; nothing is shown yet
+        go = cut_ready(r.root) || qpc_us() - t.repl_t0 > 60e6;
+    }
+    if (!go) return false;
+    std::shared_ptr<Tile> keep = std::move(t.repl);
+    retire_tile(t);
+    t = std::move(*keep);
+    t.fresh = true;
+    return true;
 }
 
 // Brightness changed: the lamps stay where they are, only their light files are written again. Each band
@@ -954,9 +1216,20 @@ void refresh_light_files() {
     log("stream: brightness changed - rewriting light files (generation %u)", (unsigned)g_wgen);
 }
 
+// Every tile, replacements being read included.
+std::vector<Tile*> all_tiles() {
+    std::vector<Tile*> v;
+    v.reserve(g_tiles.size() + 8);
+    for (auto& [k, t] : g_tiles) {
+        v.push_back(&t);
+        if (t.repl) v.push_back(t.repl.get());
+    }
+    return v;
+}
 void setup_tiles() {
     double t0 = qpc_us(), budget = g_sync_load ? 1e9 : 1000.0;
-    for (auto& [k, t] : g_tiles) {
+    for (Tile* tp : all_tiles()) {
+        Tile& t = *tp;
         if (t.state != T_SETUP) continue;
         double left = budget - (qpc_us() - t0);
         if (left <= 0 || !finish_tile_build(t, left)) break;
@@ -982,14 +1255,19 @@ void process_done() {
         }
         if (j.type == J_DELETE_DIR) continue;
         auto it = g_tiles.find({j.lat, j.lon});
-        if (it == g_tiles.end() || it->second.gen != j.gen) continue;  // tile unloaded meanwhile
-        Tile& t = it->second;
+        if (it == g_tiles.end()) continue;  // tile unloaded meanwhile
+        Tile* tp = &it->second;
+        if (tp->gen != j.gen) {
+            if (tp->repl && tp->repl->gen == j.gen) tp = tp->repl.get();
+            else continue;  // replaced or unloaded meanwhile
+        }
+        Tile& t = *tp;
         if (j.type == J_READ) {
             TileWork& w = *t.work;
             t.lamps = w.lamps.size();
             if (w.lamps.empty()) {
                 t.state = T_EMPTY;
-                t.work.reset();
+                g_trash.push_back(std::move(t.work));
                 continue;
             }
             t.state = w.keys.empty() ? T_BUILDING : T_PROBE;
@@ -1008,21 +1286,37 @@ void process_done() {
             t.state = T_SETUP;
         }
     }
+    if (!done.empty()) {  // finished jobs can hold the last reference to big data: let a worker drop them
+        Job f;
+        f.type = J_FREE;
+        f.prio = 1e13;
+        f.trash = std::make_shared<std::vector<Job>>(std::move(done));
+        push_job(std::move(f));
+    }
 }
 
 // Terrain probes for near tiles, 2 ms per frame in total.
+double g_probe_pause_until = 0;
 void probe_tiles() {
     double t0 = qpc_us();
+    if (!g_sync_load && t0 < g_probe_pause_until) return;
     XPLMProbeInfo_t info;
     info.structSize = sizeof info;
-    for (auto& [k, t] : g_tiles) {
+    bool slow = false;
+    for (Tile* tp : all_tiles()) {
+        Tile& t = *tp;
+        if (slow) break;
         if (t.state != T_PROBE) continue;
         TileWork& w = *t.work;
         while (w.probed < w.keys.size()) {
             auto [i, jj] = w.keys[w.probed];
             double x, y, z;
             XPLMWorldToLocal(w.lat0 + i * w.dlat, w.lon0 + jj * w.dlon, 0, &x, &y, &z);
-            if (XPLMProbeTerrainXYZ(g_probe, (float)x, (float)y, (float)z, &info) == xplm_ProbeHitTerrain) {
+            const double p0 = qpc_us();
+            const bool hit = XPLMProbeTerrainXYZ(g_probe, (float)x, (float)y, (float)z, &info) == xplm_ProbeHitTerrain;
+            // X-Plane busy paging its terrain: a probe then takes 20 ms to 0.5 s. Wait 2 s instead of stalling.
+            if (!g_sync_load && qpc_us() - p0 > 20000.0) { slow = true; g_probe_pause_until = qpc_us() + 2e6; }
+            if (hit) {
                 double la, lo, alt;
                 XPLMLocalToWorld(info.locationX, info.locationY, info.locationZ, &la, &lo, &alt);
                 w.lat_h[w.probed] = (float)alt;
@@ -1030,7 +1324,7 @@ void probe_tiles() {
             ++w.probed;
             // X-Plane's probe is usually ~3 us but can take a millisecond or more (terrain still paging in):
             // check the clock every 8 probes, and leave sooner while the sim is flying than while it is loading.
-            if ((w.probed & 7) == 0 && qpc_us() - t0 > (g_sync_load ? 50000.0 : 1000.0)) break;
+            if (slow || ((w.probed & 7) == 0 && qpc_us() - t0 > (g_sync_load ? 50000.0 : 1000.0))) break;
         }
         if (w.probed >= w.keys.size()) {
             t.state = T_BUILDING;
@@ -1143,13 +1437,32 @@ void bench_frame(const Sample& s, double now) {
 size_t g_fx_cursor = 0;
 void push_fx(bool flicker_only) { ++(flicker_only ? g_ver_flick : g_ver_all); }
 
+void tick_fades() {
+    if (g_fading.empty()) return;
+    const double now = qpc_us(), step_us = kFadeS * 1e6 / kFadeSteps;
+    int sets = 0;
+    for (size_t i = 0; i < g_fading.size();) {
+        Cell& c = g_cells[g_fading[i]];
+        if (!c.alive || !c.inst || c.cur < 0 || c.fade_step > kFadeSteps) { g_fading[i] = g_fading.back(); g_fading.pop_back(); continue; }
+        int step = std::min(kFadeSteps, (int)((now - c.fade_t0) / step_us) + 1);
+        if (step > c.fade_step && sets < kFadeSets) {
+            c.fade_step = (uint8_t)step;
+            float fx[3] = {g_fx[0] * step / kFadeSteps, g_fx[1], g_fx[2]};
+            XPLMInstanceSetPositionDouble(c.inst, &c.pose, fx);
+            ++sets;
+            if (step == kFadeSteps) { c.fade_step = 255; c.ver_all = g_ver_all; c.ver_flick = g_ver_flick; g_fading[i] = g_fading.back(); g_fading.pop_back(); continue; }
+        }
+        ++i;
+    }
+}
+
 void pace_fx() {
     if (g_cells.empty()) return;
     const int max_sets = g_sync_load ? 1 << 30 : 40;  // ~40 instance updates per frame: about 0.2-0.4 ms
     int sets = 0;
     for (size_t n = 0, N = std::min<size_t>(g_cells.size(), g_sync_load ? g_cells.size() : 8192); n < N && sets < max_sets; ++n) {
         Cell& c = g_cells[g_fx_cursor++ % g_cells.size()];
-        if (!c.alive || !c.inst || c.cur < 0) continue;
+        if (!c.alive || !c.inst || c.cur < 0 || c.fade_step != 255) continue;  // fading in: tick_fades sets it
         if (c.ver_all == g_ver_all && (c.ver_flick == g_ver_flick || !c.flick[c.cur])) continue;
         if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
         XPLMInstanceSetPositionDouble(c.inst, &c.pose, g_fx);
@@ -1179,9 +1492,10 @@ void update_dusk() {
 
 // Late night and failing-lamp cycles. Values change in steps, and instances are only told on a change:
 // night twice a day (all instances), flicker every 2 s (only instances whose object holds a flickering lamp).
+bool g_late_night = true;  // settings: part-night switch-off and dimming
 void update_night_and_flicker() {
     double h = XPLMGetDataf(dr_local_time) / 3600.0;
-    float night = (h >= kNightStartH && h < kNightEndH) ? 1.0f : 0.0f;
+    float night = (g_late_night && h >= kNightStartH && h < kNightEndH) ? 1.0f : 0.0f;
     if (night != g_fx[1]) {
         log("stream: %s (local %.2f h)", night > 0 ? "late night: part-night lamps off, LED lamps dimmed where that is the practice" : "late night over", h);
         g_fx[1] = night;
@@ -1192,6 +1506,43 @@ void update_night_and_flicker() {
     if (v != g_fx[2]) {
         g_fx[2] = v;
         push_fx(true);
+    }
+}
+
+// ---- high-altitude dimming and the FPS guard (settings) ----------------------------------------------
+std::vector<float> g_guard_ms;  // frame times since the last check
+double g_comfort_t = 0, g_guard_fps = 0;
+void update_comfort(float frame_ms, double now) {
+    if (frame_ms > 0 && g_guard_ms.size() < 4096) g_guard_ms.push_back(frame_ms);
+    if (now - g_comfort_t < 1e6) return;
+    const double dt = g_comfort_t > 0 ? (now - g_comfort_t) / 1e6 : 0;
+    g_comfort_t = now;
+    // High-altitude dimming: 4 levels; a change rewrites the light files in the background (nothing goes dark).
+    if (!g_sync_load) {
+        int lv = spike::alt_dim_level(g_cam_alt, g_alt_level);
+        float f = spike::alt_dim_factor(lv, g_set.alt_dim);
+        g_alt_level = lv;
+        if (std::fabs(f - g_alt_factor) > 1e-3f) {
+            log("stream: high-altitude dimming: camera at %.0f m, brightness x%.2f", g_cam_alt, f);
+            g_alt_factor = f;
+            g_cd_scale = g_set.bright * f;
+            refresh_light_files();
+        }
+    }
+    // FPS guard: the typical frame rate over the last second (median: one hitch does not count).
+    std::vector<float> ms;
+    ms.swap(g_guard_ms);
+    if (g_set.fps_target <= 0) {
+        if (g_guard.update(0, 0, 0, 0)) { log("stream: FPS guard off: full distance again"); g_last_tile_update = 0; }
+        return;
+    }
+    if (g_sync_load || g_bench.running || dt <= 0 || dt > 3 || ms.size() < 5) return;  // loading, benchmark, or a stall
+    std::nth_element(ms.begin(), ms.begin() + ms.size() / 2, ms.end());
+    g_guard_fps = 1000.0 / std::max(0.1f, ms[ms.size() / 2]);
+    if (g_guard.update(g_set.fps_target, g_guard_fps, dt, g_vis_radius / 1000.0)) {
+        if (g_guard.limit_km > 0) log("stream: FPS guard: %.0f FPS (target %d): drawing lights to %.0f km", g_guard_fps, g_set.fps_target, g_guard.limit_km);
+        else log("stream: FPS guard: %.0f FPS (target %d): no limit any more", g_guard_fps, g_set.fps_target);
+        g_last_tile_update = 0;
     }
 }
 
@@ -1240,6 +1591,18 @@ float loop_cb(float, float, int, void*) {
         if ((vx - px) * (vx - px) + (vy - py) * (vy - py) + (vz - pz) * (vz - pz) > 50000.0 * 50000.0) { vx = px; vy = py; vz = pz; }
         g_cx = vx; g_cy = vy; g_cz = vz;
         XPLMLocalToWorld(vx, vy, vz, &g_cam_lat, &g_cam_lon, &g_cam_alt);
+        g_last_lat = g_cam_lat; g_last_lon = g_cam_lon; g_have_last = true;
+        // Read ahead: where the aircraft will be in 90 s (at most 40 km), when it is moving faster than 40 m/s.
+        g_ahead_ok = false;
+        if (dr_avx && dr_avy && dr_avz) {
+            double ax = XPLMGetDataf(dr_avx), ay = XPLMGetDataf(dr_avy), az = XPLMGetDataf(dr_avz);
+            double sp = std::sqrt(ax * ax + az * az);
+            if (sp > 40.0 && sp < 2000.0) {
+                double k = std::min(kAheadS, kAheadMaxM / sp), alt;
+                XPLMLocalToWorld(px + ax * k, py + ay * k, pz + az * k, &g_ahead_lat, &g_ahead_lon, &alt);
+                g_ahead_ok = std::isfinite(g_ahead_lat) && std::isfinite(g_ahead_lon);
+            }
+        }
         check_origin();
         double a = qpc_us();
         if (t_start - g_last_tile_update > 1e6) {
@@ -1252,10 +1615,13 @@ float loop_cb(float, float, int, void*) {
         update_dusk();
         update_night_and_flicker();
         pace_fx();
+        tick_fades();
         a = qpc_us(); step_time(S_DONE, a - b);
         probe_tiles();
         b = qpc_us(); step_time(S_PROBE, b - a);
         select_lamps();
+        reap_cells();
+        update_comfort(s.frame_ms, t_start);
     }
     settings_tick();
     update_tick();
@@ -1301,56 +1667,13 @@ float loop_cb(float, float, int, void*) {
 // Everything the user can tune. Lights are placed and written by background workers, so changes to what
 // is placed (amounts, roads between towns) or to the brightness reload the lamps; distance and the ground
 // fade act at once.
-struct Settings {
-    lamps::PlaceOptions opt;
-    float bright = 1.0f;  // 0.25-2: intensity, which is also the dot size in X-Plane
-    int range_km = 0;     // 0: to the horizon
-    bool fade = false;
-};
-Settings g_set;
 bool g_update_check = true;  // look on GitHub for a newer version at start (Settings window; not part of presets)
 std::string g_skip_ver;      // "Skip this version" in the update notice
 
-enum { M_ON = 1, M_OFF, M_BENCH, M_ABOUT, M_SETTINGS, M_UPDATE };
-XPLMCommandRef g_cmd_toggle = nullptr, g_cmd_fade = nullptr, g_cmd_settings = nullptr;
+enum { M_ON = 1, M_OFF, M_BENCH, M_ABOUT, M_SETTINGS, M_UPDATE, M_RELOAD, M_REPORT };
+XPLMCommandRef g_cmd_toggle = nullptr, g_cmd_fade = nullptr, g_cmd_settings = nullptr, g_cmd_reload = nullptr;
+XPLMCommandRef g_cmd_bright_up = nullptr, g_cmd_bright_down = nullptr, g_cmd_next_preset = nullptr, g_cmd_prev_preset = nullptr, g_cmd_report = nullptr;
 
-std::string settings_to_text(const Settings& s, const std::string& name) {
-    char b[512];
-    std::snprintf(b, sizeof b,
-                  "LumenGrid preset: %s\nbrightness %.2f\nrange_km %d\ntraffic %.2f\nhouses %.2f\nextras %.2f\nmotorway %d\ncountry %d\nfade_low %d\n",
-                  name.c_str(), s.bright, s.range_km, s.opt.traffic, s.opt.houses, s.opt.extras, s.opt.motorway, s.opt.country, s.fade ? 1 : 0);
-    return b;
-}
-// Tolerant reader: unknown or missing lines keep their defaults, values are clamped. Returns false when
-// nothing in the text looks like LumenGrid settings.
-bool settings_from_text(const std::string& text, Settings& out) {
-    Settings s = out;
-    int got = 0;
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t e = text.find('\n', pos);
-        std::string line = text.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
-        pos = e == std::string::npos ? text.size() : e + 1;
-        char key[32];
-        float v;
-        if (std::sscanf(line.c_str(), " %31s %f", key, &v) != 2) continue;
-        std::string k = key;
-        ++got;
-        if (k == "brightness") s.bright = std::clamp(v, 0.25f, 2.0f);
-        else if (k == "size") s.bright = v < 0.5f ? 0.5f : v < 1.5f ? 1.0f : 1.6f;  // 1.1.1 test builds: 0/1/2
-        else if (k == "range_km") s.range_km = std::clamp((int)std::lround(v), 0, 650);
-        else if (k == "traffic") s.opt.traffic = std::clamp(v, 0.0f, 2.0f);
-        else if (k == "houses") s.opt.houses = std::clamp(v, 0.0f, 2.0f);
-        else if (k == "extras") s.opt.extras = std::clamp(v, 0.0f, 2.0f);
-        else if (k == "motorway") s.opt.motorway = (int8_t)std::clamp((int)std::lround(v), -1, 1);
-        else if (k == "country") s.opt.country = (int8_t)std::clamp((int)std::lround(v), -1, 1);
-        else if (k == "fade_low") s.fade = v != 0;
-        else --got;
-    }
-    if (!got) return false;
-    out = s;
-    return true;
-}
 
 std::string prefs_path() { return g_dir + "LumenGrid_prefs.txt"; }
 std::string presets_dir() { return g_dir + "presets" + plat::kSep; }
@@ -1363,20 +1686,28 @@ bool read_file(const std::string& path, std::string& out) {
     out.assign(buf, n);
     return true;
 }
+// Written to a temporary file first, then moved over the old one: a crash or full disk mid-write never leaves
+// a half-written settings file.
 bool write_file(const std::string& path, const std::string& text) {
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return false;
-    std::fwrite(text.data(), 1, text.size(), f);
-    return std::fclose(f) == 0;
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) { log("stream: cannot write %s", path.c_str()); return false; }
+    bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    ok = (std::fclose(f) == 0) && ok;
+    if (ok) ok = plat::replace_file(tmp, path);
+    if (!ok) { plat::delete_file(tmp); log("stream: cannot write %s", path.c_str()); }
+    return ok;
 }
 void save_prefs() {
-    write_file(prefs_path(), settings_to_text(g_set, "current") + "update_check " + (g_update_check ? "1" : "0") + "\nskip_version " +
+    write_file(prefs_path(), settings_to_text(g_set, "current", true) + "update_check " + (g_update_check ? "1" : "0") + "\nskip_version " +
                                  (g_skip_ver.empty() ? "-" : g_skip_ver) + "\n");
 }
 void load_prefs() {
     std::string t;
-    if (read_file(prefs_path(), t)) {
-        settings_from_text(t, g_set);
+    if (read_file(prefs_path(), t) || read_file(prefs_path() + ".tmp", t)) {
+        if (!settings_from_text(t, g_set)) log("stream: %s has no settings in it; using the defaults", prefs_path().c_str());
+        else log("stream: settings from %s: brightness %.2f, distance %s, traffic %.2f, houses %.2f, extras %.2f", prefs_path().c_str(), g_set.bright,
+                 g_set.range_km ? (std::to_string(g_set.range_km) + " km").c_str() : "horizon", g_set.opt.traffic, g_set.opt.houses, g_set.opt.extras);
         size_t p = t.find("update_check ");
         if (p != std::string::npos) g_update_check = t.compare(p + 13, 1, "0") != 0;
         p = t.find("skip_version ");
@@ -1389,27 +1720,37 @@ void load_prefs() {
     g_fade_low = g_set.fade;
     g_opt = g_set.opt;
     g_cd_scale = g_set.bright;
+    g_color = g_set.color;
+    g_late_night = g_set.late_night;
     g_range_km = g_set.range_km;
+    log("stream: settings: lamp colour %+.0f%%, high-altitude dimming %.0f%%, late-night switch-off %s, FPS guard %s, off near airports: %s",
+        g_set.color * 100, g_set.alt_dim * 100, g_set.late_night ? "on" : "off",
+        g_set.fps_target ? (std::to_string(g_set.fps_target) + " FPS").c_str() : "off", g_set.off_near.empty() ? "none" : g_set.off_near.c_str());
 }
 
 void sync_settings_ui();
 void apply_settings(const Settings& s) {
-    const bool reload = !(s.opt == g_set.opt) || std::fabs(s.bright - g_set.bright) > 1e-3f;
+    const bool placed = !(s.opt == g_opt) || s.off_near != g_set.off_near;  // what is placed: read the roads again
+    const bool rewrite = std::fabs(s.bright - g_set.bright) > 1e-3f || std::fabs(s.color - g_set.color) > 1e-3f ||
+                         std::fabs(s.alt_dim - g_set.alt_dim) > 1e-3f;  // only how lights look: rewrite the files in place
     g_set = s;
     g_fade_low = s.fade;
     g_range_km = s.range_km;
+    g_late_night = s.late_night;
     g_last_tile_update = 0;  // new distance takes effect on the next frame
-    if (reload) {
-        const bool placed = !(s.opt == g_opt);
+    g_alt_factor = spike::alt_dim_factor(g_alt_level, s.alt_dim);
+    g_cd_scale = s.bright * g_alt_factor;
+    g_color = s.color;
+    if (placed) {
         g_opt = s.opt;
-        g_cd_scale = s.bright;
-        if (placed) reload_all_tiles();  // what is placed changed: read the roads again
-        else refresh_light_files();      // brightness only: rewrite and swap in place, nothing goes dark
-    }
+        resolve_zones();
+        reload_all_tiles();
+    } else if (rewrite) refresh_light_files();  // nothing goes dark: each band swaps when its new file is loaded
     save_prefs();
-    log("stream: settings: brightness %.0f%%, distance %s%d km, traffic %.0f%%, houses %.0f%%, car parks %.0f%%, motorways %d, roads %d, fade %d",
+    log("stream: settings: brightness %.0f%%, distance %s%d km, traffic %.0f%%, houses %.0f%%, car parks %.0f%%, motorways %d, roads %d, fade %d, "
+        "colour %+.0f%%, altitude dimming %.0f%%, late night %d, FPS guard %d, off near \"%s\"",
         s.bright * 100, s.range_km ? "" : "horizon ", s.range_km, s.opt.traffic * 100, s.opt.houses * 100, s.opt.extras * 100, s.opt.motorway,
-        s.opt.country, s.fade ? 1 : 0);
+        s.opt.country, s.fade ? 1 : 0, s.color * 100, s.alt_dim * 100, s.late_night ? 1 : 0, s.fps_target, s.off_near.c_str());
 }
 void set_fade(bool on) {
     Settings s = g_set;
@@ -1432,6 +1773,11 @@ void scan_presets() {
     { Settings s = d; s.range_km = 100; s.opt.traffic = 0.5f; s.opt.houses = 0.5f; s.opt.extras = 0.5f; g_presets.push_back({"Performance", s}); }
     { Settings s = d; s.range_km = 50; s.opt.traffic = 0; s.opt.houses = 0; s.opt.extras = 0; g_presets.push_back({"Low-end PC", s}); }
     { Settings s = d; s.bright = 1.5f; s.opt.traffic = 1.5f; s.opt.houses = 1.5f; s.opt.extras = 1.5f; g_presets.push_back({"Bright busy city", s}); }
+    // VR: headsets show lights larger and brighter, and need the frame rate most.
+    { Settings s = d; s.bright = 0.6f; s.range_km = 120; s.opt.traffic = 0.5f; s.opt.houses = 0.5f; s.opt.extras = 0.6f; s.alt_dim = 0.3f;
+      g_presets.push_back({"VR (softer, lighter on the PC)", s}); }
+    { Settings s = d; s.color = -1.0f; g_presets.push_back({"Classic orange sodium everywhere", s}); }
+    { Settings s = d; s.color = 1.0f; g_presets.push_back({"Modern white LED everywhere", s}); }
     plat::make_dir(presets_dir());
     std::vector<Preset> user;
     for (const auto& e : plat::list_dir(presets_dir())) {
@@ -1454,13 +1800,27 @@ bool clipboard_get(std::string& out) { return plat::clipboard_get(out); }
 XPWidgetID g_swin = nullptr, g_status = nullptr, g_preset_name = nullptr, g_save_name = nullptr;
 XPWidgetID g_sl_bright, g_sl_range, g_sl_traffic, g_sl_houses, g_sl_extras, g_v_bright, g_v_range, g_v_traffic, g_v_houses, g_v_extras;
 XPWidgetID g_cb_update = nullptr;
+XPWidgetID g_sl_color, g_v_color, g_sl_fps, g_v_fps, g_sl_altdim, g_v_altdim, g_cb_night, g_tf_off, g_bt_off, g_bt_report, g_progress, g_progress2;
 XPWidgetID g_rb_mw[3], g_rb_cr[3], g_cb_fade, g_bt_apply, g_bt_prev, g_bt_next, g_bt_load, g_bt_save, g_bt_copy, g_bt_paste, g_bt_folder, g_bt_rescan;
 Settings g_ui;  // what the window shows; applied on its own ~1 s after the last change (distance and fade at once)
 double g_ui_changed_at = 0;
-constexpr int kRangeHorizon = 400;  // slider end: "to the horizon"
+constexpr int kRangeHorizon = kRangeMaxKm;  // slider end: "to the horizon"
 
 void set_status(const char* msg) { if (g_status) XPSetWidgetDescriptor(g_status, msg); }
-bool ui_pending() { return !(g_ui.opt == g_set.opt) || std::fabs(g_ui.bright - g_set.bright) > 1e-3f; }
+bool ui_pending() {
+    return !(g_ui.opt == g_set.opt) || std::fabs(g_ui.bright - g_set.bright) > 1e-3f || std::fabs(g_ui.color - g_set.color) > 1e-3f ||
+           std::fabs(g_ui.alt_dim - g_set.alt_dim) > 1e-3f;
+}
+// The settings as the window shows them: the slider values that wait to be applied, the rest as applied.
+Settings ui_settings() {
+    Settings s = g_set;
+    s.opt = g_ui.opt;
+    s.bright = g_ui.bright;
+    s.color = g_ui.color;
+    s.alt_dim = g_ui.alt_dim;
+    return s;
+}
+void make_bug_report();
 void ui_values() {
     char b[64];
     std::snprintf(b, sizeof b, "%.0f %%", g_ui.bright * 100); XPSetWidgetDescriptor(g_v_bright, b);
@@ -1469,6 +1829,13 @@ void ui_values() {
     std::snprintf(b, sizeof b, "%.0f %%", g_ui.opt.traffic * 100); XPSetWidgetDescriptor(g_v_traffic, b);
     std::snprintf(b, sizeof b, "%.0f %%", g_ui.opt.houses * 100); XPSetWidgetDescriptor(g_v_houses, b);
     std::snprintf(b, sizeof b, "%.0f %%", g_ui.opt.extras * 100); XPSetWidgetDescriptor(g_v_extras, b);
+    if (std::fabs(g_ui.color) < 0.025f) std::snprintf(b, sizeof b, "real mix");
+    else std::snprintf(b, sizeof b, "%s %.0f%%", g_ui.color < 0 ? "orange" : "white", std::fabs(g_ui.color) * 100);
+    XPSetWidgetDescriptor(g_v_color, b);
+    if (g_set.fps_target) std::snprintf(b, sizeof b, "%d FPS", g_set.fps_target); else std::snprintf(b, sizeof b, "off");
+    XPSetWidgetDescriptor(g_v_fps, b);
+    if (g_ui.alt_dim > 0.005f) std::snprintf(b, sizeof b, "-%.0f %%", g_ui.alt_dim * 100); else std::snprintf(b, sizeof b, "off");
+    XPSetWidgetDescriptor(g_v_altdim, b);
     if (!g_presets.empty()) {
         std::string n = g_presets[g_preset_i].name + (g_presets[g_preset_i].user ? "  (yours)" : "");
         XPSetWidgetDescriptor(g_preset_name, n.c_str());
@@ -1483,6 +1850,11 @@ void sync_settings_ui() {
     XPSetWidgetProperty(g_sl_traffic, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.opt.traffic * 100));
     XPSetWidgetProperty(g_sl_houses, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.opt.houses * 100));
     XPSetWidgetProperty(g_sl_extras, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.opt.extras * 100));
+    XPSetWidgetProperty(g_sl_color, xpProperty_ScrollBarSliderPosition, 100 + std::lround(g_ui.color * 100));
+    XPSetWidgetProperty(g_sl_fps, xpProperty_ScrollBarSliderPosition, g_ui.fps_target ? g_ui.fps_target : 10);
+    XPSetWidgetProperty(g_sl_altdim, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.alt_dim * 100));
+    XPSetWidgetProperty(g_cb_night, xpProperty_ButtonState, g_ui.late_night);
+    XPSetWidgetDescriptor(g_tf_off, g_ui.off_near.c_str());
     for (int k = 0; k < 3; ++k) {
         XPSetWidgetProperty(g_rb_mw[k], xpProperty_ButtonState, g_ui.opt.motorway == k - 1);
         XPSetWidgetProperty(g_rb_cr[k], xpProperty_ButtonState, g_ui.opt.country == k - 1);
@@ -1502,6 +1874,13 @@ int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
         else if (w == g_sl_traffic) g_ui.opt.traffic = v / 100.0f;
         else if (w == g_sl_houses) g_ui.opt.houses = v / 100.0f;
         else if (w == g_sl_extras) g_ui.opt.extras = v / 100.0f;
+        else if (w == g_sl_color) g_ui.color = std::abs(v - 100) < 3 ? 0.0f : (v - 100) / 100.0f;  // snaps to "real mix" in the middle
+        else if (w == g_sl_altdim) g_ui.alt_dim = v / 100.0f;
+        else if (w == g_sl_fps) {  // acts at once, like the distance
+            g_ui.fps_target = v < 15 ? 0 : v;
+            g_set.fps_target = g_ui.fps_target;
+            save_prefs();
+        }
         else if (w == g_sl_range) {  // acts at once: only changes how far out lamps are shown
             g_ui.range_km = v >= kRangeHorizon ? 0 : v;
             Settings s = g_set;
@@ -1527,6 +1906,7 @@ int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
         }
         if (w == g_cb_update) { g_update_check = p2 != 0; save_prefs(); return 1; }
         if (w == g_cb_fade) { g_ui.fade = p2 != 0; Settings s = g_set; s.fade = g_ui.fade; apply_settings(s); }
+        if (w == g_cb_night) { g_ui.late_night = p2 != 0; Settings s = g_set; s.late_night = g_ui.late_night; apply_settings(s); }
         ui_values();
         return 1;
     }
@@ -1536,7 +1916,7 @@ int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
         int n = (int)g_presets.size();
         g_preset_i = ((g_preset_i + (w == g_bt_next ? 1 : -1)) % n + n) % n;
     } else if (w == g_bt_load) {
-        apply_settings(g_presets[g_preset_i].s);
+        apply_settings(spike::keep_machine(g_presets[g_preset_i].s, g_set));
         sync_settings_ui();
         std::string m = "Preset loaded: " + g_presets[g_preset_i].name;
         set_status(m.c_str());
@@ -1548,9 +1928,7 @@ int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
             if (std::isalnum((unsigned char)*c) || *c == ' ' || *c == '-' || *c == '_') name += *c;
         while (!name.empty() && name.back() == ' ') name.pop_back();
         if (name.empty()) { set_status("Type a name for the preset first."); return 1; }
-        Settings s = g_ui;
-        s.range_km = g_set.range_km;
-        s.fade = g_set.fade;
+        Settings s = ui_settings();
         plat::make_dir(presets_dir());
         if (write_file(presets_dir() + name + ".txt", settings_to_text(s, name))) {
             scan_presets();
@@ -1560,19 +1938,29 @@ int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
             set_status(m.c_str());
         } else set_status("Could not save the preset.");
     } else if (w == g_bt_copy) {
-        Settings s = g_ui;
-        s.range_km = g_set.range_km;
-        s.fade = g_set.fade;
+        Settings s = ui_settings();
         set_status(clipboard_set(settings_to_text(s, "shared")) ? "Settings copied. Paste them in a message to share." : "Could not use the clipboard.");
     } else if (w == g_bt_paste) {
         std::string t;
         Settings s = g_set;
-        if (clipboard_get(t) && settings_from_text(t, s)) { apply_settings(s); sync_settings_ui(); set_status("Settings pasted and applied."); }
+        if (clipboard_get(t) && settings_from_text(t, s)) { apply_settings(spike::keep_machine(s, g_set)); sync_settings_ui(); set_status("Settings pasted and applied."); }
         else set_status("The clipboard holds no LumenGrid settings.");
     } else if (w == g_bt_folder) {
         plat::make_dir(presets_dir());
         plat::open_external(presets_dir());
         set_status("Drop shared preset files in this folder, then press Rescan.");
+    } else if (w == g_bt_off) {
+        char raw[400] = {};
+        XPGetWidgetDescriptor(g_tf_off, raw, sizeof raw - 1);
+        Settings s = ui_settings();
+        s.off_near = spike::off_near_text(spike::parse_off_near(raw));
+        apply_settings(s);
+        g_ui.off_near = s.off_near;
+        XPSetWidgetDescriptor(g_tf_off, s.off_near.c_str());
+        std::string m = s.off_near.empty() ? "LumenGrid lights everywhere again (reloading)." : "Off near " + s.off_near + " (reloading, see Log.txt for codes not found).";
+        set_status(m.c_str());
+    } else if (w == g_bt_report) {
+        make_bug_report();
     } else if (w == g_bt_rescan) {
         scan_presets();
         char b[64];
@@ -1585,24 +1973,126 @@ int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
 
 // Called every frame: applies the window's changes once the sliders have been still for a moment, so a drag
 // does not reload the lamps at every step.
+// Brightness from the bindable commands: applied once the presses stop, so five quick presses rewrite once.
+float g_bright_pending = -1.0f;
+double g_bright_at = 0;
+// Loading progress and what the FPS guard and altitude dimming are doing, for the window.
+void update_progress() {
+    if (!g_progress) return;
+    char b[200], c[200];
+    int ready = 0, empty = 0, busy = 0, redo = 0;
+    for (auto& [k, t] : g_tiles) {
+        (t.state == T_READY ? ready : t.state == T_EMPTY ? empty : busy)++;
+        if (t.repl) ++redo;
+    }
+    const int total = ready + empty + busy;
+    const size_t held = held_lights();
+    char lb[32];
+    if (held >= 1000000) std::snprintf(lb, sizeof lb, "%.1f million", held / 1e6);
+    else if (held >= 1000) std::snprintf(lb, sizeof lb, "%zu,%03zu", held / 1000, held % 1000);
+    else std::snprintf(lb, sizeof lb, "%zu", held);
+    const std::string lights = lb;
+    if (!g_on) std::snprintf(b, sizeof b, "Lamps are OFF (Plugins > LumenGrid > Lamps: ON).");
+    else if (!g_scenery_ready) std::snprintf(b, sizeof b, "Reading the scenery library and airports (first start: a minute)...");
+    else if (redo && !busy) std::snprintf(b, sizeof b, "Updating: %d of %d areas still being redone (old lights stay until then). %s lights shown.", redo, total, lights.c_str());
+    else if (busy) std::snprintf(b, sizeof b, "Loading: %d of %d areas ready, %d still loading, nearest first. %s lights shown.", ready + empty, total, busy, lights.c_str());
+    else std::snprintf(b, sizeof b, "All %d areas loaded. %s lights shown.", total, lights.c_str());
+    int n = std::snprintf(c, sizeof c, "Drawing lights to %.0f km, loading to %.0f km.", g_vis_radius / 1000, g_radius / 1000);
+    if (g_guard.limit_km > 0 && n > 0) n += std::snprintf(c + n, sizeof c - n, " FPS guard: shortened (%.0f FPS).", g_guard_fps);
+    if (g_alt_factor < 0.999f && n > 0 && n < (int)sizeof c) std::snprintf(c + n, sizeof c - n, " Dimmed %.0f%% at this altitude.", (1 - g_alt_factor) * 100);
+    XPSetWidgetDescriptor(g_progress, b);
+    XPSetWidgetDescriptor(g_progress2, c);
+}
+
+// Called every frame: applies the window's changes once the sliders have been still for a moment, so a drag
+// does not reload the lamps at every step.
 void settings_tick() {
-    if (!g_swin || !ui_pending() || qpc_us() - g_ui_changed_at < 1.2e6) return;
+    const double now = qpc_us();
+    if (g_bright_pending >= 0 && now - g_bright_at > 0.8e6) {
+        Settings s = g_set;
+        s.bright = g_bright_pending;
+        g_bright_pending = -1.0f;
+        apply_settings(s);
+        sync_settings_ui();
+    }
+    if (!g_swin) return;
+    static double last_progress = 0;
+    if (now - last_progress > 1e6 && XPIsWidgetVisible(g_swin)) { last_progress = now; update_progress(); }
+    if (!ui_pending() || now - g_ui_changed_at < 1.2e6) return;
     const bool placed = !(g_ui.opt == g_set.opt);
-    Settings s = g_ui;
-    s.range_km = g_set.range_km;
-    s.fade = g_set.fade;
-    apply_settings(s);
+    apply_settings(ui_settings());
     set_status(placed ? "Applied: lamps are being placed again, nearest first (a little while)."
                       : "Applied: lights update in a few seconds, nearest first.");
     ui_values();
 }
 
+// ---- window placement ---------------------------------------------------------------------------
+// XPLMGetScreenBoundsGlobal is the box around all monitors, wasted space included: with monitors of different
+// sizes or offsets (or a networked visuals PC), its centre can be off every screen. Windows go on the monitor
+// with the mouse (where the user just clicked the menu), else on the first monitor X-Plane reports, else on
+// the screen box; and always inside it.
+struct Box { int l, t, r, b; };
+std::vector<Box> g_mons;
+void mon_cb(int, int l, int t, int r, int b, void*) { g_mons.push_back({l, t, r, b}); }
+Box target_screen(const char* what) {
+    int sl = 0, st = 0, sr = 0, sb = 0;
+    XPLMGetScreenBoundsGlobal(&sl, &st, &sr, &sb);
+    g_mons.clear();
+    XPLMGetAllMonitorBoundsGlobal(mon_cb, nullptr);  // only full-screen X-Plane monitors; none when windowed
+    int mx = 0, my = 0;
+    XPLMGetMouseLocationGlobal(&mx, &my);
+    std::string ms;
+    for (auto& m : g_mons) ms += " [" + std::to_string(m.l) + "," + std::to_string(m.t) + "," + std::to_string(m.r) + "," + std::to_string(m.b) + "]";
+    log("stream: %s: screen %d,%d,%d,%d, %zu full-screen monitors%s, mouse at %d,%d", what, sl, st, sr, sb, g_mons.size(), ms.c_str(), mx, my);
+    for (auto& m : g_mons)
+        if (mx >= m.l && mx < m.r && my <= m.t && my > m.b) return m;
+    if (!g_mons.empty()) return g_mons.front();
+    if (sr - sl < 200 || st - sb < 200) { sl = 0; sb = 0; sr = 1280; st = 720; }  // nonsense bounds: a box every setup has
+    // Windowed X-Plane: the screen box is its window. Mouse inside it: centre near the mouse's half of it.
+    return {sl, st, sr, sb};
+}
+// Top-left of a W x H window centred on `s`, kept fully inside it (top edge first: the title bar stays reachable).
+void fit_window(const Box& s, int W, int H, int& x0, int& y0) {
+    x0 = s.l + (s.r - s.l - W) / 2;
+    y0 = s.t - (s.t - s.b - H) / 2;
+    x0 = std::max(s.l, std::min(x0, s.r - W));
+    y0 = std::min(s.t, std::max(y0, s.b + H));
+}
+// XPWidgets: moving a parent does not move its children, so the whole tree is moved by hand.
+void move_widget_tree(XPWidgetID w, int dx, int dy) {
+    int l, t, r, b;
+    XPGetWidgetGeometry(w, &l, &t, &r, &b);
+    XPSetWidgetGeometry(w, l + dx, t + dy, r + dx, b + dy);
+    for (int i = 0, n = XPCountChildWidgets(w); i < n; ++i) move_widget_tree(XPGetNthChildWidget(w, i), dx, dy);
+}
+// Puts an existing window back on a screen the user can see (on every open: monitors and window modes change).
+void place_widget_window(XPWidgetID w, const char* what) {
+    int l, t, r, b;
+    XPGetWidgetGeometry(w, &l, &t, &r, &b);
+    Box s = target_screen(what);
+    bool inside = l >= s.l && r <= s.r && t <= s.t && b >= s.b;
+    if (!inside) {
+        int x0, y0;
+        fit_window(s, r - l, t - b, x0, y0);
+        move_widget_tree(w, x0 - l, y0 - t);
+        log("stream: %s: moved from %d,%d,%d,%d to %d,%d (it was not on the screen)", what, l, t, r, b, x0, y0);
+    }
+}
+
+void settings_fallback();
 void show_settings() {
+    log("stream: settings: opening (window %s)", g_swin ? "exists" : "new");
     if (!g_swin) {
-        int l, t, r, b;
-        XPLMGetScreenBoundsGlobal(&l, &t, &r, &b);
-        const int W = 520, H = 496, x0 = l + (r - l - W) / 2, y0 = t - (t - b - H) / 2;
+        const int W = 520, H = 706;
+        int x0, y0;
+        fit_window(target_screen("settings"), W, H, x0, y0);
         g_swin = XPCreateWidget(x0, y0, x0 + W, y0 - H, 1, "LumenGrid settings", 1, nullptr, xpWidgetClass_MainWindow);
+        if (!g_swin) {
+            log("stream: settings: ERROR: X-Plane did not create the settings window (XPCreateWidget failed)");
+            settings_fallback();
+            return;
+        }
+        log("stream: settings: window created at %d,%d (%dx%d)", x0, y0, W, H);
         XPSetWidgetProperty(g_swin, xpProperty_MainWindowHasCloseBoxes, 1);
         XPAddWidgetCallback(g_swin, settings_cb);
         int y = y0 - 34;
@@ -1624,10 +2114,13 @@ void show_settings() {
             return bt;
         };
         slider("Brightness / dot size", 25, 200, g_sl_bright, g_v_bright);
-        slider("Distance (right = horizon)", 20, kRangeHorizon, g_sl_range, g_v_range);
+        slider("Lamp colour (orange - white)", 0, 200, g_sl_color, g_v_color);
+        slider("Distance (right = horizon)", kRangeMinKm, kRangeHorizon, g_sl_range, g_v_range);
+        slider("FPS guard (left = off)", 10, 120, g_sl_fps, g_v_fps);
         slider("Highway traffic", 0, 200, g_sl_traffic, g_v_traffic);
         slider("House lights", 0, 200, g_sl_houses, g_v_houses);
         slider("Car parks and junction masts", 0, 200, g_sl_extras, g_v_extras);
+        slider("Dimmer at high altitude", 0, 70, g_sl_altdim, g_v_altdim);
         const char* three[3] = {"Auto (dark in Europe)", "Lit", "Dark"};
         auto radios = [&](const char* label, XPWidgetID* rb) {
             caption(x0 + 14, y, 190, label);
@@ -1645,11 +2138,25 @@ void show_settings() {
         g_cb_fade = button(x0 + 14, y, 18, "", xpRadioButton, xpButtonBehaviorCheckBox);
         caption(x0 + 36, y, 380, "Fade near the ground (below 1,500 ft, runway lights stand out)");
         y -= 26;
+        g_cb_night = button(x0 + 14, y, 18, "", xpRadioButton, xpButtonBehaviorCheckBox);
+        caption(x0 + 36, y, 460, "Late night (00:30-05:00): some streets go dark or dim, where that is done");
+        y -= 26;
         g_cb_update = button(x0 + 14, y, 18, "", xpRadioButton, xpButtonBehaviorCheckBox);
         caption(x0 + 36, y, 460, "Check for a new version when X-Plane starts (asks GitHub, sends nothing about you)");
-        y -= 30;
+        y -= 28;
+        caption(x0 + 14, y, 190, "No LumenGrid lights near");
+        g_tf_off = XPCreateWidget(x0 + 205, y, x0 + 425, y - 20, 1, "", 0, g_swin, xpWidgetClass_TextField);
+        XPSetWidgetProperty(g_tf_off, xpProperty_MaxCharacters, 300);
+        g_bt_off = button(x0 + 435, y, 70, "Set");
+        y -= 22;
+        caption(x0 + 205, y, 300, "airports, e.g. EGLL KJFK:8 (km, default 5)");
+        y -= 26;
         g_bt_apply = caption(x0 + 14, y, W - 28, "All changes applied.");
-        y -= 34;
+        y -= 20;
+        g_progress = caption(x0 + 14, y, W - 28, "");
+        y -= 18;
+        g_progress2 = caption(x0 + 14, y, W - 28, "");
+        y -= 28;
         caption(x0 + 14, y, 300, "PRESETS");
         y -= 24;
         g_bt_prev = button(x0 + 14, y, 30, "<");
@@ -1666,21 +2173,30 @@ void show_settings() {
         y -= 28;
         g_bt_folder = button(x0 + 14, y, 240, "Open presets folder");
         g_bt_rescan = button(x0 + 265, y, 240, "Rescan presets folder");
+        y -= 28;
+        g_bt_report = button(x0 + 14, y, 240, "Make bug report");
+        caption(x0 + 265, y, 240, "writes a file to send with a bug");
         y -= 32;
         g_status = caption(x0 + 14, y, W - 28, "Changes apply on their own. Presets: load, save, copy or paste.");
         scan_presets();
     }
+    else place_widget_window(g_swin, "settings");
     sync_settings_ui();
     XPShowWidget(g_swin);
     XPBringRootWidgetToFront(g_swin);
+    int l, t, r, b;
+    XPGetWidgetGeometry(g_swin, &l, &t, &r, &b);
+    log("stream: settings: window %s at %d,%d,%d,%d%s", XPIsWidgetVisible(g_swin) ? "shown" : "NOT VISIBLE", l, t, r, b,
+        XPIsWidgetVisible(g_swin) ? "" : " - showing the plain fallback window instead");
+    if (!XPIsWidgetVisible(g_swin)) settings_fallback();
 }
 
-constexpr const char* kVersion = "1.1.1";
+constexpr const char* kVersion = "1.1.2";
 
 // ---- About window: plain text in an X-Plane floating window ---------------------------------------
 XPLMWindowID g_about = nullptr;
 const char* const kAboutLines[] = {
-    "LumenGrid 1.1.1",
+    "LumenGrid 1.1.2",
     "",
     "Street lights for every city in X-Plane 12, from up close to the horizon.",
     "",
@@ -1698,7 +2214,9 @@ const char* const kAboutLines[] = {
     "- Plugins > LumenGrid > Settings: brightness, distance, traffic, houses,",
     "  roads between towns (Auto: dark in Europe), presets, import / export",
     "- Tells you when a new version is out (Settings: on/off)",
-    "- Optional fade near the ground; commands lumengrid/toggle, fade_low_toggle",
+    "- Lamp colour (orange to white), dimmer at altitude, FPS guard, VR preset",
+    "- No lights near airports you list; Make bug report (one file to send)",
+    "- Optional fade near the ground; bindable commands (see README.txt)",
     "- Lamps load during the loading screen, so flights start fully lit",
     "- Far lamps are merged and streamed on background threads to keep it light",
     "",
@@ -1748,6 +2266,221 @@ void show_about() {
     XPLMBringWindowToFront(g_about);
 }
 
+
+// ---- settings fallback: a plain X-Plane window (the same kind as About), for setups where the widget window
+// cannot show. Lists the current settings and how to change them with the settings file.
+XPLMWindowID g_sfb = nullptr;
+std::vector<std::string> g_sfb_lines;
+void sfb_draw(XPLMWindowID w, void*) {
+    int l, t, r, b;
+    XPLMGetWindowGeometry(w, &l, &t, &r, &b);
+    float white[] = {1.0f, 1.0f, 1.0f}, gold[] = {1.0f, 0.82f, 0.45f};
+    int y = t - 20;
+    for (size_t i = 0; i < g_sfb_lines.size(); ++i, y -= kAboutLineH)
+        XPLMDrawString(i == 0 ? gold : white, l + 14, y, (char*)g_sfb_lines[i].c_str(), nullptr, xplmFont_Proportional);
+}
+void settings_fallback() {
+    char b[400];
+    g_sfb_lines.clear();
+    g_sfb_lines.push_back("LumenGrid settings (plain window)");
+    g_sfb_lines.push_back("");
+    std::snprintf(b, sizeof b, "Brightness %.2f   Distance %s   Traffic %.2f   Houses %.2f   Extras %.2f", g_set.bright,
+                  g_set.range_km ? (std::to_string(g_set.range_km) + " km").c_str() : "horizon", g_set.opt.traffic, g_set.opt.houses, g_set.opt.extras);
+    g_sfb_lines.push_back(b);
+    std::snprintf(b, sizeof b, "Lamp colour %+.2f   Altitude dimming %.2f   Late night %s   FPS guard %s   Off near: %s", g_set.color, g_set.alt_dim,
+                  g_set.late_night ? "on" : "off", g_set.fps_target ? std::to_string(g_set.fps_target).c_str() : "off",
+                  g_set.off_near.empty() ? "-" : g_set.off_near.c_str());
+    g_sfb_lines.push_back(b);
+    g_sfb_lines.push_back("");
+    g_sfb_lines.push_back("The full settings window could not be shown on this setup (see Log.txt).");
+    g_sfb_lines.push_back("To change settings, edit this file with a text editor:");
+    g_sfb_lines.push_back("  " + prefs_path());
+    g_sfb_lines.push_back("then choose Plugins > LumenGrid > Reload settings file");
+    g_sfb_lines.push_back("(or bind the command lumengrid/reload_settings). README.txt lists the lines.");
+    if (!g_sfb) {
+        int h = 40 + kAboutLineH * (int)g_sfb_lines.size(), x0, y0;
+        fit_window(target_screen("settings fallback"), kAboutW + 120, h, x0, y0);
+        XPLMCreateWindow_t cw{};
+        cw.structSize = sizeof cw;
+        cw.left = x0; cw.top = y0; cw.right = x0 + kAboutW + 120; cw.bottom = y0 - h;
+        cw.visible = 1;
+        cw.drawWindowFunc = sfb_draw;
+        cw.handleMouseClickFunc = about_mouse;
+        cw.handleRightClickFunc = about_mouse;
+        cw.handleKeyFunc = about_key;
+        cw.handleCursorFunc = about_cursor;
+        cw.handleMouseWheelFunc = about_wheel;
+        cw.decorateAsFloatingWindow = xplm_WindowDecorationRoundRectangle;
+        cw.layer = xplm_WindowLayerFloatingWindows;
+        g_sfb = XPLMCreateWindowEx(&cw);
+        if (!g_sfb) { log("stream: settings fallback: ERROR: X-Plane did not create the window either. Edit %s and reload it.", prefs_path().c_str()); return; }
+        XPLMSetWindowTitle(g_sfb, "LumenGrid settings");
+        XPLMSetWindowPositioningMode(g_sfb, xplm_WindowPositionFree, -1);
+    }
+    XPLMSetWindowIsVisible(g_sfb, 1);
+    XPLMBringWindowToFront(g_sfb);
+    log("stream: settings fallback: plain window shown");
+}
+// Reads LumenGrid_prefs.txt again and applies it (for editing the file while X-Plane runs).
+void reload_prefs_file() {
+    std::string t;
+    Settings s = g_set;
+    if (!read_file(prefs_path(), t)) { log("stream: reload settings: %s not found", prefs_path().c_str()); return; }
+    if (!settings_from_text(t, s)) { log("stream: reload settings: nothing usable in %s", prefs_path().c_str()); return; }
+    log("stream: reload settings: applied %s", prefs_path().c_str());
+    apply_settings(s);
+    if (g_swin) sync_settings_ui();
+}
+
+// ---- short on-screen notice (commands: brightness, presets) ------------------------------------------
+// A small dark box at the top of the screen for 3 s; in VR it floats in front of the user.
+XPLMWindowID g_toast = nullptr;
+std::string g_toast_text;
+double g_toast_until = 0;
+XPLMDataRef dr_vr = nullptr;
+void toast_draw(XPLMWindowID w, void*) {
+    if (qpc_us() > g_toast_until) { XPLMSetWindowIsVisible(w, 0); return; }
+    int l, t, r, b;
+    XPLMGetWindowGeometry(w, &l, &t, &r, &b);
+    XPLMDrawTranslucentDarkBox(l, t, r, b);
+    float gold[] = {1.0f, 0.82f, 0.45f};
+    XPLMDrawString(gold, l + 12, t - 20, (char*)g_toast_text.c_str(), nullptr, xplmFont_Proportional);
+}
+int toast_mouse(XPLMWindowID w, int, int, XPLMMouseStatus, void*) { XPLMSetWindowIsVisible(w, 0); return 1; }
+void toast(const std::string& text) {
+    log("stream: %s", text.c_str());
+    g_toast_text = text;
+    g_toast_until = qpc_us() + 3e6;
+    const int W = std::max(260, 24 + (int)text.size() * 7), H = 32;
+    const bool vr = dr_vr && XPLMGetDatai(dr_vr) != 0;
+    Box sc = target_screen("notice");
+    const int x0 = sc.l + (sc.r - sc.l - W) / 2, y0 = sc.t - 60;
+    if (!g_toast) {
+        XPLMCreateWindow_t cw{};
+        cw.structSize = sizeof cw;
+        cw.left = x0; cw.top = y0; cw.right = x0 + W; cw.bottom = y0 - H;
+        cw.visible = 0;
+        cw.drawWindowFunc = toast_draw;
+        cw.handleMouseClickFunc = toast_mouse;
+        cw.handleRightClickFunc = toast_mouse;
+        cw.handleKeyFunc = about_key;
+        cw.handleCursorFunc = about_cursor;
+        cw.handleMouseWheelFunc = about_wheel;
+        cw.decorateAsFloatingWindow = xplm_WindowDecorationNone;
+        cw.layer = xplm_WindowLayerFloatingWindows;
+        g_toast = XPLMCreateWindowEx(&cw);
+        if (!g_toast) return;  // the log line above still says it
+    }
+    if (vr) {
+        XPLMSetWindowPositioningMode(g_toast, xplm_WindowVR, -1);
+        XPLMSetWindowGeometryVR(g_toast, W, H);
+    } else {
+        XPLMSetWindowPositioningMode(g_toast, xplm_WindowPositionFree, -1);
+        XPLMSetWindowGeometry(g_toast, x0, y0, x0 + W, y0 - H);
+    }
+    XPLMSetWindowIsVisible(g_toast, 1);
+    XPLMBringWindowToFront(g_toast);
+}
+
+// Bindable commands: brightness in 10 % steps, presets forwards and backwards.
+void step_brightness(float d) {
+    float cur = g_bright_pending >= 0 ? g_bright_pending : g_set.bright;
+    g_bright_pending = std::clamp(std::round((cur + d) * 20.0f) / 20.0f, 0.25f, 2.0f);
+    g_bright_at = qpc_us();
+    toast("LumenGrid brightness " + std::to_string((int)std::lround(g_bright_pending * 100)) + " %");
+}
+void step_preset(int d) {
+    if (g_presets.empty()) scan_presets();
+    const int n = (int)g_presets.size();
+    if (!n) return;
+    g_preset_i = ((g_preset_i + d) % n + n) % n;
+    apply_settings(spike::keep_machine(g_presets[g_preset_i].s, g_set));
+    sync_settings_ui();
+    toast("LumenGrid preset: " + g_presets[g_preset_i].name);
+}
+
+// ---- bug report -----------------------------------------------------------------------------------
+// One text file with what a bug report needs: versions, screens, the settings, what LumenGrid is doing, the
+// top of Log.txt (system and graphics card) and every LumenGrid line in it. Folder names of the X-Plane
+// folder and the user's home folder are replaced. Nothing is sent anywhere: the user decides what to share.
+void replace_all(std::string& t, const std::string& from, const std::string& to) {
+    if (from.size() < 4) return;
+    for (size_t p = t.find(from); p != std::string::npos; p = t.find(from, p + to.size())) t.replace(p, from.size(), to);
+}
+void make_bug_report() {
+    std::string r = "LumenGrid bug report\nPlease read it before you post it. Nothing was sent anywhere.\n\n";
+    char b[512];
+    int xpv = 0, xplmv = 0;
+    XPLMHostApplicationID host;
+    XPLMGetVersions(&xpv, &xplmv, &host);
+#if defined(_WIN32)
+    const char* os = "Windows";
+#elif defined(__APPLE__)
+    const char* os = "macOS";
+#else
+    const char* os = "Linux";
+#endif
+    std::time_t now = std::time(nullptr);
+    char when[64] = "?";
+    std::strftime(when, sizeof when, "%Y-%m-%d %H:%M", std::localtime(&now));
+    std::snprintf(b, sizeof b, "LumenGrid %s, X-Plane %d (SDK %d), %s, VR %s, made %s\n", kVersion, xpv, xplmv, os,
+                  dr_vr && XPLMGetDatai(dr_vr) ? "on" : "off", when);
+    r += b;
+    int sl, st, sr, sb;
+    XPLMGetScreenBoundsGlobal(&sl, &st, &sr, &sb);
+    g_mons.clear();
+    XPLMGetAllMonitorBoundsGlobal(mon_cb, nullptr);
+    std::snprintf(b, sizeof b, "Screen %d,%d,%d,%d, %zu full-screen monitors, settings window %s\n", sl, st, sr, sb, g_mons.size(),
+                  !g_swin ? "never opened" : XPIsWidgetVisible(g_swin) ? "open" : "closed");
+    r += b;
+    int ready = 0, empty = 0, busy = 0;
+    for (auto& [k, t] : g_tiles) (t.state == T_READY ? ready : t.state == T_EMPTY ? empty : busy)++;
+    std::snprintf(b, sizeof b,
+                  "Lamps %s, scenery %s, %zu packs. Camera %.2f %.2f at %.0f m. Areas: %d ready, %d empty, %d loading. %zu lights shown.\n"
+                  "Drawing to %.0f km, loading to %.0f km. FPS guard %s (%.0f FPS). Altitude dimming x%.2f.\n",
+                  g_on ? "ON" : "OFF", g_scenery_ready ? "ready" : "not ready", g_packs.size(), g_cam_lat, g_cam_lon, g_cam_alt, ready, empty, busy,
+                  held_lights(), g_vis_radius / 1000, g_radius / 1000, g_guard.limit_km > 0 ? "limiting" : "not limiting", g_guard_fps, g_alt_factor);
+    r += b;
+    r += "\n--- settings (LumenGrid_prefs.txt) ---\n" + settings_to_text(g_set, "current", true);
+    // Log.txt: X-Plane keeps writing it; a plain shared read works on every system.
+    std::string logp = g_xp_root + "Log.txt", text;
+    if (FILE* f = std::fopen(logp.c_str(), "rb")) {
+        char buf[65536];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0 && text.size() < (64u << 20)) text.append(buf, n);
+        std::fclose(f);
+    }
+    if (text.empty()) r += "\n--- Log.txt could not be read ---\n";
+    else {
+        std::vector<std::string> head, ours;
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t e = text.find('\n', pos);
+            if (e == std::string::npos) e = text.size();
+            std::string line = text.substr(pos, e - pos);
+            pos = e + 1;
+            if (head.size() < 60) head.push_back(line);
+            else if (line.find("LumenGrid") != std::string::npos) ours.push_back(line);
+        }
+        r += "\n--- top of Log.txt ---\n";
+        for (auto& l : head) r += l + "\n";
+        const size_t keep = 1500;
+        r += "\n--- LumenGrid lines in Log.txt (" + std::to_string(ours.size()) + (ours.size() > keep ? ", last 1500" : "") + ") ---\n";
+        for (size_t i = ours.size() > keep ? ours.size() - keep : 0; i < ours.size(); ++i) r += ours[i] + "\n";
+    }
+    replace_all(r, g_xp_root, "<X-Plane folder>/");
+    for (const char* var : {"USERPROFILE", "HOME"})
+        if (const char* h = std::getenv(var)) replace_all(r, h, "<home>");
+    const std::string out = g_dir + "LumenGrid_bug_report.txt";
+    if (write_file(out, r)) {
+        log("stream: bug report written to %s", out.c_str());
+        set_status("Bug report saved: LumenGrid_bug_report.txt (folder opened). Read it, then send it.");
+        toast("LumenGrid: bug report saved in the LumenGrid folder");
+        plat::open_external(g_dir);
+    } else {
+        set_status("Could not write the bug report (see Log.txt).");
+    }
+}
 
 // ---- update check ---------------------------------------------------------------------------------
 // Once at start (if on) a background thread asks GitHub for the latest release tag. Nothing about the user is
@@ -1864,7 +2597,9 @@ void menu_cb(void*, void* item) {
             log("stream: benchmark started: 3 rounds of OFF, ON - 12 s each. Hands off for 75 seconds.");
             break;
         case M_ABOUT: show_about(); break;
-        case M_SETTINGS: show_settings(); break;
+        case M_SETTINGS: log("stream: menu: Settings and presets clicked"); show_settings(); break;
+        case M_RELOAD: reload_prefs_file(); break;
+        case M_REPORT: make_bug_report(); break;
         case M_UPDATE: {
             bool known;
             { std::lock_guard<std::mutex> lk(g_upd_mx); known = !g_upd_latest.empty() && version_less(kVersion, g_upd_latest); }
@@ -1880,7 +2615,13 @@ int cmd_cb(XPLMCommandRef cmd, XPLMCommandPhase phase, void*) {
     if (phase != xplm_CommandBegin) return 0;
     if (cmd == g_cmd_toggle) { g_bench.running = false; set_on(!g_on); }
     else if (cmd == g_cmd_fade) set_fade(!g_fade_low);
-    else if (cmd == g_cmd_settings) show_settings();
+    else if (cmd == g_cmd_settings) { log("stream: command lumengrid/settings"); show_settings(); }
+    else if (cmd == g_cmd_reload) reload_prefs_file();
+    else if (cmd == g_cmd_bright_up) step_brightness(0.1f);
+    else if (cmd == g_cmd_bright_down) step_brightness(-0.1f);
+    else if (cmd == g_cmd_next_preset) step_preset(1);
+    else if (cmd == g_cmd_prev_preset) step_preset(-1);
+    else if (cmd == g_cmd_report) make_bug_report();
     return 0;
 }
 
@@ -1915,6 +2656,9 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     dr_px = XPLMFindDataRef("sim/flightmodel/position/local_x");
     dr_py = XPLMFindDataRef("sim/flightmodel/position/local_y");
     dr_pz = XPLMFindDataRef("sim/flightmodel/position/local_z");
+    dr_avx = XPLMFindDataRef("sim/flightmodel/position/local_vx");  // optional: read-ahead along the track
+    dr_avy = XPLMFindDataRef("sim/flightmodel/position/local_vy");
+    dr_avz = XPLMFindDataRef("sim/flightmodel/position/local_vz");
     dr_vy = XPLMFindDataRef("sim/graphics/view/view_y");
     dr_vz = XPLMFindDataRef("sim/graphics/view/view_z");
     dr_sun = XPLMFindDataRef("sim/graphics/scenery/sun_pitch_degrees");
@@ -1929,6 +2673,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     dr_flicker_own = reg(kFlickerDataref, 2);
     dr_local_time = XPLMFindDataRef("sim/time/local_time_sec");
     dr_agl = XPLMFindDataRef("sim/flightmodel/position/y_agl");
+    dr_vr = XPLMFindDataRef("sim/graphics/VR/enabled");
     dr_run_time = XPLMFindDataRef("sim/time/total_running_time_sec");
     dr_lat_ref = XPLMFindDataRef("sim/flightmodel/position/lat_ref");
     dr_lon_ref = XPLMFindDataRef("sim/flightmodel/position/lon_ref");
@@ -1962,6 +2707,21 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     XPLMRegisterCommandHandler(g_cmd_fade, cmd_cb, 1, nullptr);
     g_cmd_settings = XPLMCreateCommand("lumengrid/settings", "LumenGrid: open settings");
     XPLMRegisterCommandHandler(g_cmd_settings, cmd_cb, 1, nullptr);
+    g_cmd_reload = XPLMCreateCommand("lumengrid/reload_settings", "LumenGrid: reload LumenGrid_prefs.txt");
+    XPLMRegisterCommandHandler(g_cmd_reload, cmd_cb, 1, nullptr);
+    XPLMAppendMenuItem(g_menu, "Reload settings file", (void*)M_RELOAD, 0);
+    XPLMAppendMenuItem(g_menu, "Make bug report", (void*)M_REPORT, 0);
+    struct { XPLMCommandRef* ref; const char* name; const char* desc; } extra[] = {
+        {&g_cmd_bright_up, "lumengrid/brightness_up", "LumenGrid: brighter (+10 %)"},
+        {&g_cmd_bright_down, "lumengrid/brightness_down", "LumenGrid: dimmer (-10 %)"},
+        {&g_cmd_next_preset, "lumengrid/next_preset", "LumenGrid: load the next preset"},
+        {&g_cmd_prev_preset, "lumengrid/previous_preset", "LumenGrid: load the previous preset"},
+        {&g_cmd_report, "lumengrid/bug_report", "LumenGrid: make a bug report file"},
+    };
+    for (auto& c : extra) {
+        *c.ref = XPLMCreateCommand(c.name, c.desc);
+        XPLMRegisterCommandHandler(*c.ref, cmd_cb, 1, nullptr);
+    }
     XPLMAppendMenuSeparator(g_menu);
     XPLMAppendMenuItem(g_menu, "Run benchmark (75 s, hands off)", (void*)M_BENCH, 0);
     g_mi_update = XPLMAppendMenuItem(g_menu, "Check for updates", (void*)M_UPDATE, 0);
@@ -1975,6 +2735,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
 
     g_workers.emplace_back(worker_main, 0);
     g_workers.emplace_back(worker_main, 1);
+    g_workers.emplace_back(worker_main, 2);
     if (g_update_check) start_update_check(false);
     log("stream: started - lamps stream in around the aircraft, nearest first");
 
@@ -1986,9 +2747,14 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
 
 PLUGIN_API void XPluginStop() {
     if (g_about) { XPLMDestroyWindow(g_about); g_about = nullptr; }
+    if (g_sfb) { XPLMDestroyWindow(g_sfb); g_sfb = nullptr; }
+    if (g_toast) { XPLMDestroyWindow(g_toast); g_toast = nullptr; }
     if (g_cmd_toggle) XPLMUnregisterCommandHandler(g_cmd_toggle, cmd_cb, 1, nullptr);
     if (g_cmd_fade) XPLMUnregisterCommandHandler(g_cmd_fade, cmd_cb, 1, nullptr);
     if (g_cmd_settings) XPLMUnregisterCommandHandler(g_cmd_settings, cmd_cb, 1, nullptr);
+    if (g_cmd_reload) XPLMUnregisterCommandHandler(g_cmd_reload, cmd_cb, 1, nullptr);
+    for (XPLMCommandRef c : {g_cmd_bright_up, g_cmd_bright_down, g_cmd_next_preset, g_cmd_prev_preset, g_cmd_report})
+        if (c) XPLMUnregisterCommandHandler(c, cmd_cb, 1, nullptr);
     if (g_swin) { XPDestroyWidget(g_swin, 1); g_swin = nullptr; }
     {
         std::lock_guard<std::mutex> lk(g_mx);
@@ -2022,7 +2788,7 @@ PLUGIN_API void XPluginDisable() { destroy_all_instances(); }
 // screen. Building the lamps around the camera right there makes that screen last longer, but the flight
 // starts with every lamp out to the horizon already in place. Gives up after kPreloadMaxS and lets the normal
 // background streaming finish. Each pass is the same work the frame loop does, minus the time slicing.
-constexpr double kPreloadMaxS = 120.0;
+constexpr double kPreloadMaxS = 25.0;  // hard limit, also inside a pass (1.1.1: 120 s, and one pass could run past it)
 void preload() {
     g_preload_pending = false;
     if (qpc_us() - g_pre_t > 30e6) g_pre_redone = false;  // a new load, not the follow-up of the last one
@@ -2032,13 +2798,15 @@ void preload() {
     while (!g_scenery_ready && secs() < 30) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     if (!g_scenery_ready) { log("stream: preload skipped: scenery index not ready"); return; }
     g_sync_load = true;
+    g_sync_deadline = t0 + kPreloadMaxS * 1e6;
+    g_preload_cap_m = kPreloadNearM;  // near tiles only; the rest streams in the background after the flight starts
+    g_ahead_ok = false;
     size_t loads0 = g_loads_done;
     int calm = 0, passes = 0;
     while (secs() < kPreloadMaxS) {
         ++passes;
         g_cx = XPLMGetDatad(dr_px); g_cy = XPLMGetDatad(dr_py); g_cz = XPLMGetDatad(dr_pz);
         XPLMLocalToWorld(g_cx, g_cy, g_cz, &g_cam_lat, &g_cam_lon, &g_cam_alt);
-        g_cam_alt = std::max(g_cam_alt, 1500.0);  // load out to an approach's horizon, not just the ramp's
         check_origin();
         update_tiles();
         process_done();
@@ -2048,18 +2816,23 @@ void preload() {
         probe_tiles();
         size_t swaps0 = g_swaps;
         select_lamps();
+        reap_cells();
         ++g_frame;
         bool busy = !g_load_reqs.empty() || g_swaps != swaps0;
-        for (auto& [k, t] : g_tiles)
-            if (t.state != T_READY && t.state != T_EMPTY) { busy = true; break; }
+        for (auto& [k, t] : g_tiles)  // only the near tiles the preload waits for
+            if (t.state != T_READY && t.state != T_EMPTY && t.near_m <= g_preload_cap_m) { busy = true; break; }
         if (!busy)
             for (auto& c : g_cells)
-                if (c.alive && std::find(std::begin(c.fstate), std::end(c.fstate), 1) != std::end(c.fstate)) { busy = true; break; }
+                if (c.alive && !c.dying && std::find(std::begin(c.fstate), std::end(c.fstate), 1) != std::end(c.fstate)) { busy = true; break; }
         calm = busy ? 0 : calm + 1;
         if (calm >= 3) break;
         if (!busy || g_load_reqs.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     g_sync_load = false;
+    g_sync_deadline = 1e300;
+    g_preload_cap_m = 0;
+    g_have_last = true;
+    g_last_lat = g_cam_lat; g_last_lon = g_cam_lon;
     g_pre_lat = g_cam_lat; g_pre_lon = g_cam_lon; g_pre_t = qpc_us();
     size_t lv[kNumLevels] = {}, il[kNumLevels] = {};
     size_t held = held_lights(lv, il);
@@ -2072,6 +2845,17 @@ PLUGIN_API void XPluginReceiveMessage(XPLMPluginID, int msg, void*) {
     // Preload where the aircraft is. If X-Plane has not placed it yet (still at 0,0), do it on the first frame.
     double la, lo, al;
     XPLMLocalToWorld(XPLMGetDatad(dr_px), XPLMGetDatad(dr_py), XPLMGetDatad(dr_pz), &la, &lo, &al);
-    if (std::abs(la) < 0.01 && std::abs(lo) < 0.01) { g_preload_pending = true; log("stream: preload waits for the aircraft to be placed"); }
-    else preload();
+    if (std::abs(la) < 0.01 && std::abs(lo) < 0.01) { g_preload_pending = true; log("stream: preload waits for the aircraft to be placed"); return; }
+    // X-Plane also sends this message when it loads the next scenery during a flight. Then the lights are
+    // already streaming around the aircraft: a preload would only freeze the sim. Preload only for a new
+    // flight or a move (aircraft over 20 km from where the camera was last frame).
+    if (g_have_last) {
+        double dn = (la - g_last_lat) * 110574.0, de = (lo - g_last_lon) * 111320.0 * std::cos(la * geo::kDeg);
+        if (std::fabs(lo - g_last_lon) > 180) de = 1e9;
+        if (dn * dn + de * de < 20000.0 * 20000.0) {
+            log("stream: X-Plane loaded more scenery during the flight: no preload, lights keep streaming");
+            return;
+        }
+    }
+    preload();
 }

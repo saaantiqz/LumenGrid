@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
+// Host tests: drawn and loading distance per altitude and setting, tiles read, date line and poles, the
+// settings file (defaults, broken values, round trip).
+#include "spike/stream_logic.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+using namespace lg::spike;
+
+static int g_fail = 0;
+#define CHECK(c)                                                                         \
+    do {                                                                                 \
+        if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
+    } while (0)
+
+int main() {
+    // --- distances: horizon mode
+    for (double alt : {2.0, 300.0, 610.0, 1500.0, 3000.0, 6000.0, 10700.0, 13000.0}) {
+        Radii r = radii_for(alt, 0);
+        auto t = tiles_within(50.03, 8.57, r.load);  // EDDF
+        std::printf("alt %6.0f m: draw %3.0f km, load %3.0f km, %3zu tiles at EDDF\n", alt, r.vis / 1000, r.load / 1000, t.size());
+        CHECK(r.vis >= 50000 && r.vis <= kMaxVisM && r.load <= kMaxRadiusM && r.load - r.vis <= kLoadMarginM + 1);
+    }
+    CHECK(std::fabs(radii_for(2, 0).vis - 55200) < 500);     // on the ground: ~55 km
+    CHECK(std::fabs(radii_for(610, 0).vis - 118200) < 1500); // 2,000 ft: horizon 88 km + 30
+    CHECK(radii_for(10700, 0).vis == kMaxVisM);              // cruise: capped (1.1.1: 650 km)
+    CHECK(radii_for(10700, 0).load == kMaxRadiusM);
+    CHECK(tiles_within(50.03, 8.57, radii_for(10700, 0).load).size() < 80);  // 1.1.1 at FL350: ~200 tiles
+    // --- distances: the user's setting is the drawn distance at any height, loading only 15 km further
+    for (int km : {20, 50, 100, 200}) {
+        Radii lo = radii_for(3000, km), hi = radii_for(12000, km);
+        CHECK(std::fabs(hi.vis - km * 1000.0) < 1 && std::fabs(hi.load - (km * 1000.0 + kLoadMarginUserM)) < 1);
+        CHECK(lo.vis <= km * 1000.0 + 1);
+    }
+    CHECK(radii_for(2, 200).vis == radii_for(2, 0).vis);  // a setting beyond the horizon changes nothing on the ground
+    CHECK(radii_for(12000, 20).vis == 20000);  // 1.1.1 drew 50 km for 20-49 km settings
+    CHECK(tiles_within(50.03, 8.57, radii_for(12000, 20).load).size() <= 4);
+    // --- tiles: date line and poles
+    {
+        auto t = tiles_within(-17.7, 179.9, 60000);  // Fiji, on the date line
+        bool east = false, west = false;
+        for (auto& [la, lo] : t) { east |= lo == 179; west |= lo == -180; CHECK(lo >= -180 && lo <= 179); }
+        CHECK(east && west);
+        CHECK(tile_near_from(-17.7, 179.9, -18, -180) < 15000);
+        CHECK(tile_near_from(-17.7, -179.95, -18, 179) < 15000);
+        auto p = tiles_within(89.5, 10.0, 100000);  // near the north pole: whole ring, no row 90
+        for (auto& [la, lo] : p) CHECK(la <= 89 && la >= 88);
+        CHECK(p.size() > 100 && p.size() <= 720);
+        auto s = tiles_within(-89.9, 0, 50000);
+        for (auto& [la, lo] : s) CHECK(la >= -90);
+        CHECK(!s.empty());
+    }
+    // --- settings: defaults, round trip, broken files
+    {
+        Settings d;
+        CHECK(std::fabs(d.bright - 0.8f) < 1e-6 && std::fabs(d.opt.traffic - 0.7f) < 1e-6 && std::fabs(d.opt.houses - 0.7f) < 1e-6);
+        CHECK(d.opt.extras == 1.0f && d.opt.motorway == -1 && d.opt.country == -1 && d.range_km == 0);
+        Settings a;
+        a.bright = 1.3f; a.range_km = 120; a.opt.traffic = 0.4f; a.opt.houses = 1.6f; a.opt.extras = 0; a.opt.motorway = 1; a.opt.country = 0; a.fade = true;
+        Settings b;
+        CHECK(settings_from_text(settings_to_text(a, "mine"), b));
+        CHECK(std::fabs(b.bright - 1.3f) < 0.01f && b.range_km == 120 && std::fabs(b.opt.traffic - 0.4f) < 0.01f && b.opt.extras == 0);
+        CHECK(b.opt.motorway == 1 && b.opt.country == 0 && b.fade);
+        Settings c;
+        CHECK(settings_from_text("brightness nan\ntraffic inf\nhouses -inf\nrange_km 1e30\nextras 0.5\n", c));
+        CHECK(std::isfinite(c.bright) && c.bright == d.bright && c.opt.traffic == d.opt.traffic && c.opt.houses == d.opt.houses);
+        CHECK(c.range_km == 0 && c.opt.extras == 0.5f);
+        Settings e;
+        CHECK(!settings_from_text("", e) && !settings_from_text("\x01\x02garbage\n\n", e) && !settings_from_text("hello world\n", e));
+        CHECK(e.bright == d.bright);  // untouched
+        Settings f;
+        settings_from_text("range_km 5\n", f);   CHECK(f.range_km == kRangeMinKm);
+        settings_from_text("range_km 650\n", f); CHECK(f.range_km == 0);   // 1.1.1 allowed 400: now "horizon"
+        settings_from_text("range_km 300\n", f); CHECK(f.range_km == 0);
+        settings_from_text("range_km 299\n", f); CHECK(f.range_km == 299);
+        settings_from_text("brightness 9\ntraffic -3\nmotorway 7\n", f);
+        CHECK(f.bright == 2.0f && f.opt.traffic == 0.0f && f.opt.motorway == 1);
+        Settings g;  // Windows line ends, a truncated last line
+        CHECK(settings_from_text("LumenGrid preset: x\r\nbrightness 0.5\r\nhouses 1.2\r\ntraff", g) && g.bright == 0.5f && std::fabs(g.opt.houses - 1.2f) < 1e-6);
+    }
+    // --- 1.1.2 settings: new lines round trip; per-computer lines only in the prefs file; old files keep defaults
+    {
+        Settings a;
+        a.color = -0.6f; a.alt_dim = 0.4f; a.late_night = false; a.fps_target = 45; a.off_near = "EGLL KJFK:8";
+        Settings b;
+        CHECK(settings_from_text(settings_to_text(a, "x", true), b));
+        CHECK(std::fabs(b.color + 0.6f) < 0.01f && std::fabs(b.alt_dim - 0.4f) < 0.01f && !b.late_night && b.fps_target == 45 && b.off_near == "EGLL KJFK:8");
+        Settings c;
+        settings_from_text(settings_to_text(a, "preset"), c);  // a preset: no per-computer lines
+        CHECK(c.fps_target == 0 && c.off_near.empty() && !c.late_night);
+        Settings mine;
+        mine.fps_target = 30; mine.off_near = "LFPG";
+        Settings k = keep_machine(a, mine);
+        CHECK(k.fps_target == 30 && k.off_near == "LFPG" && k.color == a.color);
+        Settings d, old11;
+        CHECK(settings_from_text("brightness 1.0\nrange_km 0\n", old11));  // a 1.1.1 file
+        CHECK(old11.color == 0 && old11.alt_dim == 0 && old11.late_night && old11.fps_target == 0 && old11.off_near.empty());
+        Settings e;
+        settings_from_text("lamp_color 5\nhigh_alt_dim 3\nfps_target 7\noff_near -\r\n", e);
+        CHECK(e.color == 1.0f && e.alt_dim == 0.7f && e.fps_target == 0 && e.off_near.empty());
+        settings_from_text("fps_target 500\nlamp_color nan\n", e);
+        CHECK(e.fps_target == 120 && e.color == 1.0f);
+    }
+    // --- airports list
+    {
+        auto v = parse_off_near(" egll, kjfk:8;LFPG:0.2  x  TOOLONGNAME EGLL lowi:999 KSEA:abc\r\n");
+        CHECK(v.size() == 5);
+        CHECK(v[0].icao == "EGLL" && v[0].km == kOffNearKm && v[1].icao == "KJFK" && v[1].km == 8 && v[2].km == 1.0f && v[3].km == 50.0f);
+        CHECK(v[4].icao == "KSEA" && v[4].km == kOffNearKm);
+        CHECK(off_near_text(v) == "EGLL KJFK:8 LFPG:1 LOWI:50 KSEA");
+        CHECK(parse_off_near("").empty() && parse_off_near("-").empty() && parse_off_near("A$B").empty());
+    }
+    // --- lamp colour
+    {
+        float o[3] = {1.0f, 0.463f, 0.176f}, w[3] = {1.0f, 0.463f, 0.176f}, n[3] = {1.0f, 0.705f, 0.42f};
+        shift_color(o, -1);  CHECK(std::fabs(o[1] - 0.463f) < 1e-3f);           // already sodium
+        shift_color(w, 1);   CHECK(std::fabs(w[1] - 0.82f) < 1e-3f && std::fabs(w[2] - 0.64f) < 1e-3f);  // 4000 K
+        shift_color(n, 0);   CHECK(n[1] == 0.705f);                              // auto: unchanged
+        shift_color(n, -0.5f); CHECK(n[1] < 0.705f && n[1] > 0.463f && n[0] == 1.0f);
+    }
+    // --- high-altitude dimming: levels with hysteresis
+    {
+        CHECK(alt_dim_level(500, 0) == 0 && alt_dim_level(2300, 0) == 1 && alt_dim_level(2100, 0) == 0);
+        CHECK(alt_dim_level(1900, 1) == 1 && alt_dim_level(1700, 1) == 0);  // no flip-flop at the boundary
+        CHECK(alt_dim_level(11000, 0) == 3 && alt_dim_level(100, 3) == 0 && alt_dim_level(NAN, 2) == 2);
+        CHECK(alt_dim_factor(0, 0.6f) == 1.0f && std::fabs(alt_dim_factor(3, 0.6f) - 0.4f) < 1e-6f && alt_dim_factor(3, 0) == 1.0f);
+    }
+    // --- FPS guard
+    {
+        FpsGuard g;
+        CHECK(!g.update(0, 20, 1, 300) && g.limit_km == 0);  // off
+        for (int i = 0; i < 2; ++i) g.update(40, 30, 1, 300);
+        CHECK(g.limit_km == 0);                               // 2 s under: nothing yet
+        CHECK(g.update(40, 30, 1, 300) && g.limit_km == 240); // 3 s: 20 % less
+        for (int i = 0; i < 60; ++i) g.update(40, 10, 1, g.limit_km);
+        CHECK(g.limit_km == kGuardMinKm);                     // never below the minimum
+        g.update(40, 41, 1, 40);  CHECK(g.low_s == 0 && g.high_s == 0);  // in the band: hold
+        for (int i = 0; i < 15; ++i) g.update(40, 60, 1, 40);
+        CHECK(g.limit_km == 46);                              // 15 s well above: 15 % further
+        for (int i = 0; i < 400; ++i) g.update(40, 60, 1, g.limit_km);
+        CHECK(g.limit_km == 0);                               // grows back to no limit
+        g.update(40, 30, 1, 300); g.update(40, NAN, 1, 300); g.update(40, 30, 1, 300); g.update(40, 30, 1, 300);
+        CHECK(g.limit_km == 0);                               // a bad sample restarts the count
+        g.limit_km = 100;
+        CHECK(g.update(0, 30, 1, 100) && g.limit_km == 0);    // switched off: limit gone
+        CHECK(guarded_range_km(0, 0) == 0 && guarded_range_km(0, 120) == 120 && guarded_range_km(80, 120) == 80 && guarded_range_km(200, 120) == 120);
+    }
+    std::printf(g_fail ? "stream: %d failures\n" : "stream: all passed\n", g_fail);
+    return g_fail ? EXIT_FAILURE : EXIT_SUCCESS;
+}

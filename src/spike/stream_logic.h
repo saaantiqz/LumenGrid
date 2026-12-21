@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
+#pragma once
+// Plugin logic without X-Plane calls, so host tests can check it: drawn and loading distance, tiles to read,
+// and the settings file format.
+#include "lamps/placer.h"
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace lg::spike {
+
+// Lamps are drawn out to the horizon (plus 30 km), at most kMaxVisM (testers: ~200 km is plenty, never more
+// than ~350), or to the user's distance. Tiles are read a fixed margin further, and further ahead along the track.
+constexpr double kMinRadiusM = 10000.0, kMaxVisM = 300000.0, kMaxRadiusM = 340000.0;
+constexpr double kLoadMarginM = 40000.0, kLoadMarginUserM = 15000.0;  // load margin: horizon mode / user distance
+constexpr double kAheadS = 90.0, kAheadMaxM = 40000.0;                // read ahead: 90 s of flight, at most 40 km
+constexpr double kPreloadNearM = 40000.0;                            // preload: tiles this close only, the rest streams
+
+// Horizontal metres between two lat/lon points (equirectangular at their mean latitude: fine below ~500 km).
+inline double ground_dist(double la1, double lo1, double la2, double lo2) {
+    double dx = (lo2 - lo1) * 111320.0 * std::cos(0.5 * (la1 + la2) * 0.017453292519943295), dy = (la2 - la1) * 110574.0;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+// Metres from (lat0, lon0) to the nearest point of 1x1 degree tile (lat, lon), across the date line too.
+inline double tile_near_from(double lat0, double lon0, int lat, int lon) {
+    // Nearest point of the tile; longitudes compared across the date line.
+    double lo0 = lon0;
+    if (lo0 - lon > 180) lo0 -= 360;
+    if (lon - lo0 > 179) lo0 += 360;
+    double la = std::clamp(lat0, (double)lat, lat + 1.0), lo = std::clamp(lo0, (double)lon, lon + 1.0);
+    return ground_dist(lat0, lo0, la, lo);
+}
+
+// Drawn and loading distance for a camera height and the user's distance setting (0: to the horizon).
+struct Radii { double vis, load; };
+inline Radii radii_for(double alt_m, int range_km) {
+    const double horizon = std::sqrt(2.0 * 6371000.0 * std::max(alt_m, 50.0));
+    Radii r;
+    r.vis = std::clamp(horizon + 30000.0, 50000.0, kMaxVisM);
+    if (range_km > 0) r.vis = std::clamp(range_km * 1000.0, kMinRadiusM, r.vis);
+    r.load = std::min(r.vis + (range_km > 0 ? kLoadMarginUserM : kLoadMarginM), kMaxRadiusM);
+    return r;
+}
+
+// Tiles (lat, lon) whose nearest point is within `radius_m` of (lat, lon): what the plugin reads at that distance.
+std::vector<std::pair<int, int>> tiles_within(double lat, double lon, double radius_m);
+
+// Settings file and presets. Defaults (1.1.2): a bit softer than 1.1.1 (testers, VR): brightness 80 %, traffic
+// and house light 70 %.
+constexpr int kRangeMinKm = 20, kRangeMaxKm = 300;  // distance slider; the right end means "to the horizon"
+struct Settings {
+    lamps::PlaceOptions opt = default_place();
+    float bright = 0.8f;  // 0.25-2: intensity, which is also the dot size in X-Plane
+    int range_km = 0;     // 0: to the horizon, else 20-300 km
+    bool fade = false;
+    float color = 0.0f;     // -1 all orange sodium .. 0 regional mix .. +1 all white LED (street lamps only)
+    float alt_dim = 0.0f;   // 0-0.7: brightness taken off at high altitude (0 = off)
+    bool late_night = true; // part-night switch-off and dimming after 00:30 local, where that is the practice
+    // Per computer (kept when a preset is loaded or settings are pasted; not written into presets):
+    int fps_target = 0;     // FPS guard: 0 off, else 15-120
+    std::string off_near;   // airports where LumenGrid stays off: "EGLL KJFK:8" (ICAO[:km])
+    static lamps::PlaceOptions default_place() {
+        lamps::PlaceOptions o;
+        o.traffic = 0.7f;
+        o.houses = 0.7f;
+        return o;
+    }
+};
+
+// `machine`: also write the per-computer lines (FPS guard, airports): the prefs file, not presets.
+std::string settings_to_text(const Settings& s, const std::string& name, bool machine = false);
+// Tolerant reader: unknown or missing lines keep their defaults, values are clamped, broken numbers ignored.
+// Returns false when nothing in the text looks like LumenGrid settings.
+bool settings_from_text(const std::string& text, Settings& out);
+
+// A preset or pasted settings, keeping this computer's own lines (FPS guard, airports) from `cur`.
+inline Settings keep_machine(Settings s, const Settings& cur) {
+    s.fps_target = cur.fps_target;
+    s.off_near = cur.off_near;
+    return s;
+}
+
+// ---- 1.1.2 features -------------------------------------------------------------------------------
+// Lamp colour: shift < 0 mixes a street lamp's colour towards orange sodium, > 0 towards white LED (4000 K).
+void shift_color(float rgb[3], float shift);
+
+// High-altitude dimming in 4 levels (each change rewrites the light files, so few, with 250 m hysteresis):
+// level 0 below 2,000 m, 1 to 4,500 m, 2 to 7,000 m, 3 above. Brightness factor = 1 - amount * level / 3.
+int alt_dim_level(double alt_m, int cur);
+inline float alt_dim_factor(int level, float amount) { return 1.0f - std::clamp(amount, 0.0f, 0.7f) * level / 3.0f; }
+
+// FPS guard: when the frame rate stays under the target, the drawing distance shrinks step by step (to at
+// least kGuardMinKm); when it is well above for a while, it grows back until there is no limit.
+constexpr double kGuardMinKm = 40.0;
+struct FpsGuard {
+    double limit_km = 0;  // 0: no limit
+    double low_s = 0, high_s = 0;
+    // fps: typical frame rate over the last `dt` seconds; cur_km: distance drawn now. True when the limit changed.
+    bool update(int target, double fps, double dt, double cur_km);
+};
+// The distance setting with the guard's limit applied (0 = horizon, as range_km).
+inline int guarded_range_km(int range_km, double limit_km) {
+    if (limit_km <= 0) return range_km;
+    int lim = (int)std::lround(limit_km);
+    return range_km > 0 ? std::min(range_km, lim) : lim;
+}
+
+// Airports where LumenGrid stays off ("ICAO" or "ICAO:km", 1-50 km, default kOffNearKm), e.g. airports
+// whose scenery already brings its own street lights.
+constexpr float kOffNearKm = 5.0f;
+struct OffNear { std::string icao; float km; };
+std::vector<OffNear> parse_off_near(const std::string& text);
+std::string off_near_text(const std::vector<OffNear>& v);  // normalised: "EGLL KJFK:8"
+
+}  // namespace lg::spike
