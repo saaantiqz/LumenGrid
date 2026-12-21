@@ -700,7 +700,8 @@ bool g_on = true;
 struct Tune {
     bool stagger = true;       // far tiles walked every 4th frame
     bool day_off = true;       // no instances in daylight
-    bool static_night = true;  // late-night state written into the files (no hidden copies, no night animation)
+    bool static_night = false; // late-night state written into the files: measured no gain, and a rewrite of every
+                               // file at the late-night switch; off (1.1.2 suite)
     bool radial = true;        // lights overlapping on screen merged along the view (quality setting)
 };
 Tune g_tune;
@@ -1714,9 +1715,9 @@ constexpr int kNumScenes = (int)(sizeof kScenes / sizeof kScenes[0]);
 // checkpoint's light files and behaviour), "no_merge" (all on but the merge along the view).
 struct Variant { const char* name; Tune t; };
 const Variant kVariants[] = {
-    {"new", {true, true, true, true}},
+    {"new", {true, true, false, true}},
     {"before", {false, false, false, false}},
-    {"no_merge", {true, true, true, false}},
+    {"no_merge", {true, true, false, false}},
 };
 constexpr int kNumVariants = (int)(sizeof kVariants / sizeof kVariants[0]);
 constexpr int kRounds = 4;  // per variant: OFF, ON, OFF, ON
@@ -1747,7 +1748,8 @@ XPLMCommandRef g_cmd_pause = nullptr, g_cmd_unpause = nullptr, g_cmd_shot = null
 
 // Nothing left to read, build, write, load, switch or fade.
 bool stream_idle() {
-    if (g_loads_pending > 0 || !g_load_reqs.empty() || !g_fading.empty() || !g_dying.empty() || g_switch_denied > 0) return false;
+    // In daylight nothing is shown on purpose: switches held back then are not "still loading".
+    if (g_loads_pending > 0 || !g_load_reqs.empty() || !g_fading.empty() || !g_dying.empty() || (g_switch_denied > 0 && !g_day_off)) return false;
     for (auto& [k, t] : g_tiles)
         if (t.repl || (t.state != T_READY && t.state != T_EMPTY)) return false;
     std::lock_guard<std::mutex> lk(g_mx);
@@ -2019,7 +2021,7 @@ void suite_frame(const Sample& s, double now) {
                 if (on && ready && now - u.t_check > 500e3) {
                     u.t_check = now;
                     const size_t h = held_lights();
-                    if (h != u.held_last || g_switch_denied > 0 || !g_fading.empty()) { u.held_last = h; u.t_stable = now; }
+                    if (h != u.held_last || (g_switch_denied > 0 && !g_day_off) || !g_fading.empty()) { u.held_last = h; u.t_stable = now; }
                     ready = (u.t_stable > 0 && now - u.t_stable > 1.5e6) || now - u.t0 > 15e6;
                     if (u.t_stable == 0) u.t_stable = now;
                 } else if (on) ready = false;
@@ -2257,7 +2259,6 @@ float loop_cb(float, float, int, void*) {
     settings_tick();
     update_tick();
     step_time(S_UI, qpc_us() - tu);
-    suite_frame(s, t_start);
     // Load time after a flight start or a move: once, when everything is in.
     static double idle_check = 0;
     if (g_await_idle_t > 0 && t_start - idle_check > 1e6) {
@@ -2267,12 +2268,13 @@ float loop_cb(float, float, int, void*) {
             plat::process_mem_mb(res, prv);
             log("stream: all lights loaded %.1f s after X-Plane finished loading the scenery (%zu lights held, X-Plane process %.0f MB, "
                 "lamp cache: %d tiles from it, %d read, %d saved)",
-                (t_start - g_await_idle_t) / 1e6, held_lights(), prv, g_cache_hits.load(), g_cache_misses.load(), g_cache_saves.load());
+                (qpc_us() - g_await_idle_t) / 1e6, held_lights(), prv, g_cache_hits.load(), g_cache_misses.load(), g_cache_saves.load());
             g_await_idle_t = 0;
         }
     }
 
     s.plugin_us = (float)(qpc_us() - t_start);
+    suite_frame(s, t_start);  // after plugin_us is known (1.1.2 suite: that column read 0)
     if (g_bench.running) bench_frame(s, t_start);
     if (s.frame_ms > 0) g_win.push_back(s);
     static double last_log = qpc_us();

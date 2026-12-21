@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
     const double th = std::tan(fov * kDeg / 2), tv = th * H / W, px = fov * kDeg / W;
 
     struct Var { const char* name; float qpx, hs; int kmax; };
-    const Var vars[] = {{"ultra_square", 0, 1, 1}, {"px1", 1.0f, 1.0f, 8}, {"high", 1.5f, 1.0f, 8}, {"medium", 2.5f, 1.25f, 8}, {"low", 4.0f, 1.6f, 16}};
+    const Var vars[] = {{"ultra_square", 0, 1, 1}, {"p06k4", 0.6f, 1.0f, 4}, {"p1k8", 1.0f, 1.0f, 8}, {"medium", 2.5f, 1.25f, 8}, {"low", 4.0f, 1.6f, 16}};
     for (const Var& v : vars) {
         size_t held = 0, view = 0, by_band_view[10] = {}, by_band_held[10] = {};
         std::vector<float> img((size_t)W * H * 3, 0.0f);

@@ -127,9 +127,9 @@ std::string off_near_text(const std::vector<OffNear>& v);  // normalised: "EGLL 
 struct QualitySpec { float px, hscale; int kmax; };
 inline QualitySpec quality_spec(int q) {
     switch (std::clamp(q, 0, 3)) {
-        case 0: return {3.5f, 1.6f, 16};  // Low
-        case 1: return {2.0f, 1.25f, 8};  // Medium
-        case 2: return {1.0f, 1.0f, 8};   // High (default): only lights that overlap within a pixel
+        case 0: return {2.5f, 1.4f, 16};  // Low
+        case 1: return {1.0f, 1.0f, 8};   // Medium: lights that overlap within a pixel
+        case 2: return {0.6f, 1.0f, 4};   // High (default): only well inside a pixel (1 px looked grainier far out)
         default: return {0.0f, 1.0f, 1};  // Ultra
     }
 }
