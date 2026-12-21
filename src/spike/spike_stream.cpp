@@ -2939,7 +2939,13 @@ void show_settings() {
         slider("Dimmer at high altitude", 0, 70, g_sl_altdim, g_v_altdim,
                "Makes lights softer as you climb (steps at 2,000, 4,500 and 7,000 m), so cities do not look like a glowing carpet from cruise. 0 = off.");
         const char* three[3] = {"Auto (dark in Europe)", "Lit", "Dark"};
-        auto radios = [&](const char* label, XPWidgetID* rb) {
+        auto info = [&](const char* tip) {  // (i) at the right end of the current row
+            InfoTip it;
+            it.icon = XPCreateCustomWidget(x0 + 512, y - 1, x0 + 528, y - 17, 1, "", 0, g_swin, info_icon_cb);
+            it.text = tip;
+            g_tips.push_back(it);
+        };
+        auto radios = [&](const char* label, XPWidgetID* rb, const char* tip) {
             caption(x0 + 14, y, 190, label);
             int x = x0 + 205;
             for (int k = 0; k < 3; ++k) {
@@ -2948,23 +2954,30 @@ void show_settings() {
                 caption(x + 20, y, w - 20, three[k]);
                 x += w + 10;
             }
+            info(tip);
             y -= 26;
         };
-        radios("Motorways between towns", g_rb_mw);
-        radios("Roads between towns", g_rb_cr);
+        radios("Motorways between towns", g_rb_mw,
+               "Street lights along motorways outside towns.\nAuto: dark in Europe (most motorways there have no lights between towns), lit elsewhere.\nLit / Dark: the same everywhere. Lights in and near towns stay either way.");
+        radios("Roads between towns", g_rb_cr,
+               "Street lights on country roads between towns.\nAuto: dark where that is the custom (most of Europe), lit elsewhere.\nLit / Dark: the same everywhere. Villages keep their lights either way.");
         g_cb_fade = button(x0 + 14, y, 18, "", xpRadioButton, xpButtonBehaviorCheckBox);
         caption(x0 + 36, y, 380, "Fade near the ground (below 1,500 ft, runway lights stand out)");
+        info("Below 1,500 ft, LumenGrid's lights get thinner, so runway and approach lights stand out on final. Off: the city stays full all the way down.");
         y -= 26;
         g_cb_night = button(x0 + 14, y, 18, "", xpRadioButton, xpButtonBehaviorCheckBox);
         caption(x0 + 36, y, 460, "Late night (00:30-05:00): some streets go dark or dim, where that is done");
+        info("Between 00:30 and 05:00 local time, some streets go dark or dimmer, where towns really do that to save energy (for example France, the UK and Germany). Untick to keep every lamp on all night.");
         y -= 26;
         g_cb_update = button(x0 + 14, y, 18, "", xpRadioButton, xpButtonBehaviorCheckBox);
         caption(x0 + 36, y, 460, "Check for a new version when X-Plane starts (asks GitHub, sends nothing about you)");
+        info("When X-Plane starts, LumenGrid asks GitHub once whether a newer version is out, and shows a small notice if there is. Nothing about you or your PC is sent.");
         y -= 28;
         caption(x0 + 14, y, 190, "No LumenGrid lights near");
         g_tf_off = XPCreateWidget(x0 + 205, y, x0 + 425, y - 20, 1, "", 0, g_swin, xpWidgetClass_TextField);
         XPSetWidgetProperty(g_tf_off, xpProperty_MaxCharacters, 300);
         g_bt_off = button(x0 + 435, y, 70, "Set");
+        info("For airports whose scenery already has its own street lights. Type their codes, then press Set; LumenGrid adds no lights around them.\nAdd :km for the size, e.g. EGLL KJFK:8 (5 km if left out).");
         y -= 22;
         caption(x0 + 205, y, 300, "airports, e.g. EGLL KJFK:8 (km, default 5)");
         y -= 26;
