@@ -27,6 +27,9 @@ struct AirportIndex {
     void add_text(const std::string& text, std::unordered_map<std::string, bool>& seen);
     // Marks airport cells (1) in an n x n grid over tile (lat, lon); cell row j is latitude lat + (j + 0.5) / n.
     void mask(int lat, int lon, int n, std::vector<uint8_t>& cell) const;
+    // Parsed index on disk (1.1.2: parsing every apt.dat took ~1.3 s at each start). load: only for the same key.
+    bool save(const std::string& path, const std::string& key) const;
+    bool load(const std::string& path, const std::string& key);
 };
 
 // apt.dat files X-Plane uses, highest priority first: each pack's Earth nav data/apt.dat, then Global Airports.

@@ -38,6 +38,7 @@
 #include "scenery/scenery.h"
 #include "spike/lamp_obj.h"
 #include "spike/stream_logic.h"
+#include "spike/tile_cache.h"
 
 
 #include <algorithm>
@@ -148,6 +149,11 @@ struct TileWork {
     lamps::PlaceOptions opt;  // which lights to place (menu), fixed when the tile is read
     std::vector<lamps::OffZone> zones;  // user's "off near these airports" circles touching this tile
     int max_depth = kTreeDepth;  // far tiles keep only the coarse levels (a far view never needs street detail)
+    // Disk cache: the key it was read under, the files it was read from; or lamps and heights taken from the cache.
+    std::string cache_key;
+    std::vector<std::string> deps;
+    bool from_cache = false;
+    std::vector<float> cground;
     double lat0 = 0, lon0 = 0, dlat = 0, dlon = 0;  // probe lattice
     std::vector<std::pair<int, int>> keys;
     std::unordered_map<uint64_t, uint32_t> index;
@@ -285,6 +291,27 @@ std::mutex g_head_mx;
 std::unordered_map<std::string, lamps::LampHead> g_head_cache;  // model file -> light position
 scen::AirportIndex g_airports;                                 // written once by worker 0, then read-only
 std::atomic<bool> g_airports_ready{false};
+// Disk cache of placed lamps (spike/tile_cache.h). Fingerprints are set by worker 0 before g_scenery_ready.
+std::string g_cache_dir, g_scen_fp, g_apt_fp;
+int g_xp_ver = 0;
+std::atomic<int> g_cache_hits{0}, g_cache_misses{0}, g_cache_saves{0};
+std::string hex64(uint64_t v) { char b[20]; std::snprintf(b, sizeof b, "%016llx", (unsigned long long)v); return b; }
+// Everything that decides which lamps a tile gets and where, except the files it is read from (checked
+// separately): version, settings, scenery order and libraries, airports, the tile's DSF in every pack.
+std::string tile_cache_key(const TileWork& w, bool probe) {
+    if (!g_airports_ready || g_scen_fp.empty() || g_apt_fp.empty()) return "";  // the flag first: it publishes the strings
+    char b[256];
+    std::snprintf(b, sizeof b, "LumenGrid %s lamps 1|X-Plane %d|tile %+03d%+04d|probe %d|motorway %d country %d traffic %.3f houses %.3f extras %.3f|",
+                  kVersion, g_xp_ver, w.lat, w.lon, probe ? 1 : 0, w.opt.motorway, w.opt.country, w.opt.traffic, w.opt.houses, w.opt.extras);
+    std::string k = b;
+    for (const auto& z : w.zones) { std::snprintf(b, sizeof b, "off %.5f %.5f %.0f|", z.lat, z.lon, z.r_m); k += b; }
+    char folder[16], name[16];
+    std::snprintf(folder, sizeof folder, "%+03d%+04d", (int)std::floor(w.lat / 10.0) * 10, (int)std::floor(w.lon / 10.0) * 10);
+    std::snprintf(name, sizeof name, "%+03d%+04d", w.lat, w.lon);
+    uint64_t h = spike::fnv1a("dsf");
+    for (const auto& pk : g_packs) h = spike::fnv1a(spike::file_sig(pk + "Earth nav data/" + folder + "/" + name + ".dsf") + "\n", h);
+    return k + "scenery " + g_scen_fp + "|airports " + g_apt_fp + "|dsf " + hex64(h);
+}
 
 void push_job(Job j) {
     std::lock_guard<std::mutex> lk(g_mx);
@@ -295,8 +322,39 @@ void push_job(Job j) {
 void job_read(Job& j) {
     TileWork& w = *j.work;
     double t0 = qpc_us();
+    // Disk cache first (a tile read without probes can use one read with probes: better heights).
+    w.cache_key = tile_cache_key(w, w.probe);
+    if (!w.cache_key.empty()) {
+        std::vector<std::string> keys;
+        if (!w.probe) keys.push_back(tile_cache_key(w, true));
+        keys.push_back(w.cache_key);
+        for (const auto& key : keys) {
+            const std::string path = g_cache_dir + spike::cache_file_name(w.lat, w.lon, key);
+            spike::CachedTile ct;
+            std::string why;
+            if (!spike::cache_load(path, key, w.lat, w.lon, ct, &why)) {
+                if (why != "no file") log("stream: tile %+03d%+04d: cache file not used (%s): reading the scenery", w.lat, w.lon, why.c_str());
+                continue;
+            }
+            spike::cache_touch(path);
+            w.lamps = std::move(ct.lamps);
+            w.cground = std::move(ct.ground);
+            w.st.road_km = ct.road_km;
+            w.from_cache = true;
+            w.read_ms = (qpc_us() - t0) / 1000.0;
+            ++g_cache_hits;
+            j.ok = true;
+            return;
+        }
+        ++g_cache_misses;
+    }
     scen::TileReport rep;
     auto nets = scen::gather_tile_networks(w.lat, w.lon, g_packs, g_lib, t_net_cache, rep);
+    for (const auto& n : nets) {  // files the lamps come from (the cache checks them when it is used)
+        w.deps.push_back(n.dsf_path);
+        for (const auto& d : n.def_paths)
+            if (!d.empty()) w.deps.push_back(d);
+    }
     auto keep = [&](double la, double lo) { return la >= w.lat && la < w.lat + 1 && lo >= w.lon && lo < w.lon + 1; };
     // Light position of each lamp rule's model (and its OBJECT_ALT alternatives, averaged), as X-Plane resolves
     // it here: so our lamps sit on X-Plane's lamp heads, not at the pole foot.
@@ -309,6 +367,7 @@ void job_read(Job& j) {
         auto add = [&](const std::string& vpath) {
             std::string file = g_lib.resolve(vpath, w.lat + 0.5, w.lon + 0.5);
             if (file.empty()) return;
+            w.deps.push_back(file);
             lamps::LampHead h;
             {
                 std::lock_guard<std::mutex> lk(g_head_mx);
@@ -337,6 +396,7 @@ void job_read(Job& j) {
         lamps::TileMasks masks;
         std::string base = scen::base_mesh_path(w.lat, w.lon, g_packs), err;
         masks.no_base_mesh = base.empty();
+        if (!base.empty()) w.deps.push_back(base);
         if (!base.empty()) scen::read_dsf_terrain_file(base, w.lat, w.lon, kElevN, w.elev, lamps::kMaskN, lamps::kDeepWaterM, masks.water, err);
         if (g_airports_ready) g_airports.mask(w.lat, w.lon, lamps::kMaskN, masks.airport);
         auto fs = lamps::filter_lamps(w.lamps, 0, w.lat, w.lon, masks);
@@ -360,6 +420,12 @@ void job_read(Job& j) {
             w.lat_h.assign(w.keys.size(), NAN);
         }
     }
+    std::sort(w.deps.begin(), w.deps.end());
+    w.deps.erase(std::unique(w.deps.begin(), w.deps.end()), w.deps.end());
+    // A tile without lamps (sea, desert) is saved here; one with lamps after its ground heights are known (build).
+    if (w.lamps.empty() && !w.cache_key.empty() &&
+        spike::cache_save(g_cache_dir + spike::cache_file_name(w.lat, w.lon, w.cache_key), w.cache_key, w.lat, w.lon, w.lamps, {}, w.st.road_km, w.deps))
+        ++g_cache_saves;
     w.read_ms = (qpc_us() - t0) / 1000.0;
     j.ok = true;
 }
@@ -405,8 +471,16 @@ std::shared_ptr<const Lights> cell_lights(const TileWork& w, const std::vector<u
 void job_build(Job& j) {
     TileWork& w = *j.work;
     double t0 = qpc_us();
-    std::vector<float> ground(w.lamps.size());
-    for (size_t i = 0; i < w.lamps.size(); ++i) ground[i] = lamp_ground(w, w.lamps[i]);
+    std::vector<float> ground;
+    if (w.from_cache && w.cground.size() == w.lamps.size()) ground = std::move(w.cground);
+    else {
+        ground.resize(w.lamps.size());
+        for (size_t i = 0; i < w.lamps.size(); ++i) ground[i] = lamp_ground(w, w.lamps[i]);
+        if (!w.cache_key.empty() &&
+            spike::cache_save(g_cache_dir + spike::cache_file_name(w.lat, w.lon, w.cache_key), w.cache_key, w.lat, w.lon, w.lamps, ground, w.st.road_km, w.deps) &&
+            ++g_cache_saves % 40 == 0)
+            spike::cache_trim(g_cache_dir, spike::kCacheMaxBytes);
+    }
     // Quadtree over the tile: node (depth d, ix, iy) covers 1/2^d degree. Leaves first, then parents by key.
     const int N = 1 << kTreeDepth;
     struct Acc { double la = 0, lo = 0, h = 0; std::vector<uint32_t> idx; };
@@ -517,14 +591,35 @@ void worker_main(int id) {
         g_pack_note = hide ? "WARNING: the old LumenGrid_hide_default_streetlights pack is still installed: X-Plane's near street lamps and their road "
                              "light are hidden. Remove it (tools/install_hide_pack.ps1 -Remove) and restart X-Plane."
                            : "X-Plane draws street lamps (and their road light) up close; LumenGrid takes over where they fade.";
-        // Airport ground (apt.dat): ~1-2 s, before the first tile so every tile gets the same mask.
+        // Disk cache: scenery order and every library.txt; then trim to its size limit.
+        {
+            uint64_t h = spike::fnv1a("packs");
+            for (const auto& pk : g_packs) h = spike::fnv1a(spike::file_sig(pk + "library.txt") + "\n", h);
+            g_scen_fp = hex64(h);
+            plat::make_dir(g_cache_dir.substr(0, g_cache_dir.size() - 1));
+            size_t removed = 0;
+            const uint64_t bytes = spike::cache_trim(g_cache_dir, spike::kCacheMaxBytes, &removed);
+            log("stream: lamp cache: %.0f MB in %s (limit %.0f MB%s)", bytes / 1048576.0, g_cache_dir.c_str(), spike::kCacheMaxBytes / 1048576.0,
+                removed ? (", " + std::to_string(removed) + " old files removed").c_str() : "");
+        }
+        // Airport ground (apt.dat): ~1-2 s, before the first tile so every tile gets the same mask. Cached on disk.
         double ta = qpc_us();
         std::unordered_map<std::string, bool> seen;
         auto files = scen::apt_dat_files(g_packs, g_xp_root);
-        for (auto& f : files) g_airports.add_file(f, seen);
+        {
+            uint64_t h = spike::fnv1a("apt");
+            for (const auto& f : files) h = spike::fnv1a(spike::file_sig(f) + "\n", h);
+            g_apt_fp = hex64(h);
+        }
+        const std::string akey = std::string("LumenGrid airports 1|") + kVersion + "|" + g_apt_fp;
+        const bool acached = g_airports.load(g_cache_dir + "airports.lga", akey);
+        if (!acached) {
+            for (auto& f : files) g_airports.add_file(f, seen);
+            g_airports.save(g_cache_dir + "airports.lga", akey);
+        }
         g_airports_ready = true;
-        log("stream: airports: %zu apt.dat files, %zu airports, %zu areas kept free of street lights (%.1f s)", files.size(), g_airports.airports,
-            g_airports.polys.size(), (qpc_us() - ta) / 1e6);
+        log("stream: airports: %zu apt.dat files, %zu airports, %zu areas kept free of street lights (%.1f s%s)", files.size(), g_airports.airports,
+            g_airports.polys.size(), (qpc_us() - ta) / 1e6, acached ? ", from the cache" : "");
         g_scenery_ready = true;
         g_cv.notify_all();  // wake the second reader
     }
@@ -1298,9 +1393,9 @@ bool finish_tile_build(Tile& t, double budget_us) {
     t.cells = w.cells.size();
     t.state = T_READY;
     ++g_tiles_built;
-    log("stream: tile %+03d%+04d ready: %zu lamps, %zu road km, read %.0f ms + build %.0f ms, %zu cells (%s), ground %s (%zu DSF terrain points), lamp mix: %s%s", t.lat, t.lon,
-        t.lamps, (size_t)w.st.road_km, w.read_ms, w.build_ms, t.cells, t.depth < kTreeDepth ? "far: coarse levels" : "all levels", w.keys.empty() ? "from DSF mesh" : "probed", w.elev.samples,
-        lamps::region_mix(t.lat + 0.5, t.lon + 0.5).name, w.elev.ok() || !w.keys.empty() ? "" : " - NO ground height source: lamps at sea level");
+    log("stream: tile %+03d%+04d ready: %zu lamps, %zu road km, %s %.0f ms + build %.0f ms, %zu cells (%s), ground %s (%zu DSF terrain points), lamp mix: %s%s", t.lat, t.lon,
+        t.lamps, (size_t)w.st.road_km, w.from_cache ? "from cache" : "read", w.read_ms, w.build_ms, t.cells, t.depth < kTreeDepth ? "far: coarse levels" : "all levels", w.from_cache ? "from cache" : w.keys.empty() ? "from DSF mesh" : "probed", w.elev.samples,
+        lamps::region_mix(t.lat + 0.5, t.lon + 0.5).name, w.from_cache || w.elev.ok() || !w.keys.empty() ? "" : " - NO ground height source: lamps at sea level");
     g_trash.push_back(std::move(t.work));
     return true;
 }
@@ -1604,13 +1699,15 @@ void bench_frame(const Sample& s, double now) {
 // Each scene: the aircraft is placed and paused, the camera is held at a fixed spot and angle, the time is set
 // (local), then LumenGrid waits until every light is loaded and measures 3 rounds of OFF then ON, 10 s each.
 // Results go to Log.txt ("SUITE" lines) and LumenGrid/suite_results.csv; one X-Plane screenshot ON and one OFF.
-struct Scene { const char* name; double lat, lon, alt, hdg, pitch, local_h, speed; };
+struct Scene { const char* name; double lat, lon, alt, hdg, pitch, local_h, speed; bool load_only = false; };
 const Scene kScenes[] = {
     {"LA_2000m_night", 33.960, -118.510, 2000, 90, -6, 23.0, 90},       // 15 km west of Inglewood, looking east
     {"KLGA_approach_night", 40.700, -73.935, 600, 31, -4, 23.0, 80},    // RWY 04 final over Brooklyn, Manhattan left
     {"EDDF_approach_night", 50.082, 8.766, 900, 249, -3, 23.0, 80},     // 25L/25R final, 15 km out
     {"FL350_Germany_night", 51.300, 9.500, 10668, 200, -4, 23.0, 230},  // over Kassel, looking towards Frankfurt
     {"EDDF_approach_day", 50.082, 8.766, 900, 249, -3, 13.0, 80},       // the same view at 13:00 (lights hidden)
+    // Back to LA: its tiles now come from the lamp cache (emptied when the suite starts). Load time only.
+    {"LA_2000m_night_cached", 33.960, -118.510, 2000, 90, -6, 23.0, 90, true},
 };
 constexpr int kNumScenes = (int)(sizeof kScenes / sizeof kScenes[0]);
 // Each scene is measured with every variant: "new" (all 1.1.2 efficiency switches on), "before" (all off: the
@@ -1722,6 +1819,13 @@ void suite_finish(const char* why) {
 
 void suite_start() {
     g_bench.running = false;
+    {  // lamp cache emptied, so the first visits measure loads from the scenery and the last one from the cache
+        size_t n = 0;
+        for (const auto& e : plat::list_dir(g_cache_dir))
+            if (!e.is_dir && e.name.size() > 4 && e.name.compare(e.name.size() - 4, 4, ".lgc") == 0) { plat::delete_file(g_cache_dir + e.name); ++n; }
+        g_cache_hits = g_cache_misses = 0;
+        log("stream: SUITE: lamp cache emptied (%zu files)", n);
+    }
     g_suite = Suite{};
     g_suite.running = true;
     apply_tune(kVariants[0].t);
@@ -1894,6 +1998,16 @@ void suite_frame(const Sample& s, double now) {
             if (u.variant > 0) u.load_txt = "-";  // a variant switch: light files written again, not a scenery load
             log("stream: SUITE %s %s: %s in %.1f s after %s (%.1f s): %s", sc.name, kVariants[u.variant].name, done ? "all lights loaded" : "NOT fully loaded",
                 u.load_s, u.variant ? "the switch" : "X-Plane's scenery load", u.xp_s, t);
+            if (sc.load_only) {
+                char row[600];
+                std::snprintf(row, sizeof row, "%s,load only,,,,,,,,,%zu,,,,,,,,%.1f,%.1f,%s,%s (lamp cache: %d tiles from it, %d read),", sc.name, held_lights(), u.load_s,
+                              u.xp_s, done ? "yes" : "no", t, g_cache_hits.load(), g_cache_misses.load());
+                g_suite_csv.push_back(row);
+                log("stream: SUITE,%s", row);
+                if (++u.scene >= kNumScenes) suite_finish("all scenes done");
+                else u.phase = SU_PLACE;
+                break;
+            }
             u.round = -1;
             suite_next_round();
             break;
@@ -2151,8 +2265,9 @@ float loop_cb(float, float, int, void*) {
         if (g_scenery_ready && stream_idle()) {
             double res = 0, prv = 0;
             plat::process_mem_mb(res, prv);
-            log("stream: all lights loaded %.1f s after X-Plane finished loading the scenery (%zu lights held, X-Plane process %.0f MB)",
-                (t_start - g_await_idle_t) / 1e6, held_lights(), prv);
+            log("stream: all lights loaded %.1f s after X-Plane finished loading the scenery (%zu lights held, X-Plane process %.0f MB, "
+                "lamp cache: %d tiles from it, %d read, %d saved)",
+                (t_start - g_await_idle_t) / 1e6, held_lights(), prv, g_cache_hits.load(), g_cache_misses.load(), g_cache_saves.load());
             g_await_idle_t = 0;
         }
     }
@@ -3182,6 +3297,12 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     for (int i = 0; i < 2; ++i) g_dir = g_dir.substr(0, g_dir.find_last_of("\\/"));
     g_dir += plat::kSep;
     g_gen_dir = g_dir + "generated" + plat::kSep;
+    g_cache_dir = g_dir + "cache" + plat::kSep;
+    {
+        int xplmv = 0;
+        XPLMHostApplicationID host;
+        XPLMGetVersions(&g_xp_ver, &xplmv, &host);
+    }
     {
         // Path X-Plane loads objects by: relative to its own folder, whatever this plugin's folder is called.
         std::string folder = g_dir.substr(0, g_dir.size() - 1);
@@ -3276,7 +3397,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     }
     XPLMAppendMenuSeparator(g_menu);
     XPLMAppendMenuItem(g_menu, "Run benchmark (75 s, hands off)", (void*)M_BENCH, 0);
-    XPLMAppendMenuItem(g_menu, "Run benchmark suite (5 scenes, ~40 min, hands off; again to stop)", (void*)M_SUITE, 0);
+    XPLMAppendMenuItem(g_menu, "Run benchmark suite (6 scenes, ~50 min, hands off; again to stop)", (void*)M_SUITE, 0);
     g_mi_update = XPLMAppendMenuItem(g_menu, "Check for updates", (void*)M_UPDATE, 0);
     XPLMAppendMenuSeparator(g_menu);
     {

@@ -7,6 +7,7 @@
 #include "scenery/netdef.h"
 
 #include <cmath>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -310,6 +311,20 @@ int main(int argc, char** argv) {
                     "1 0 0 0 HELI h\n130 b\n111 41.0 -74.0\n111 41.0 -73.98\n113 41.02 -73.98\n", seen2);
         CHECK(std::fabs(a2.centers["DATM"].lat - 40.5) < 1e-9 && std::fabs(a2.centers["DATM"].lon + 73.5) < 1e-9);
         CHECK(std::fabs(a2.centers["HELI"].lat - 41.01) < 1e-9);  // boundary only
+        {  // parsed index saved and read back (1.1.2 airport cache): same masks and centres; other key refused
+            const std::string f = (std::filesystem::temp_directory_path() / "lumengrid_apt_test.lga").u8string();
+            CHECK(ai.save(f, "k1"));
+            scen::AirportIndex b, c;
+            CHECK(!c.load(f, "k2") && c.polys.empty());
+            CHECK(b.load(f, "k1") && b.polys.size() == ai.polys.size() && b.airports == ai.airports && b.centers.size() == ai.centers.size() &&
+                  b.by_tile.size() == ai.by_tile.size());
+            std::vector<uint8_t> m1, m2;
+            ai.mask(33, -118, 64, m1);
+            b.mask(33, -118, 64, m2);
+            CHECK(m1 == m2 && std::count(m1.begin(), m1.end(), 1) > 0);
+            CHECK(std::fabs(b.centers["TEST"].lat - 33.5) < 1e-9);
+            std::filesystem::remove(std::filesystem::u8path(f));
+        }
         std::vector<lamps::RoadLamp> z = {{33.50, -117.88, 8, 0, 0, 0, 0}, {33.53, -117.88, 8, 0, 0, 0, 0}, {33.60, -117.88, 8, 0, 0, 0, 0}};
         CHECK(lamps::filter_zones(z, 0, {{33.5, -117.88, 5000}}) == 2 && z.size() == 1 && z[0].lat == 33.60);  // 3.3 km in, 11 km out
         CHECK(lamps::filter_zones(z, 0, {}) == 0 && z.size() == 1);

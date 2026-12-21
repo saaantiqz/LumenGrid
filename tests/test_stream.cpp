@@ -3,8 +3,12 @@
 // Host tests: drawn and loading distance per altitude and setting, tiles read, date line and poles, the
 // settings file (defaults, broken values, round trip).
 #include "spike/stream_logic.h"
+#include "spike/tile_cache.h"
 
 #include <cmath>
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 
@@ -172,6 +176,54 @@ int main() {
         CHECK(settings_from_text(settings_to_text(s, "q"), r) && r.quality == 0);
         CHECK(settings_from_text("quality 7\n", r) && r.quality == 3);
         CHECK(std::string(quality_name(1)) == "Medium");
+    }
+    {  // Disk cache of placed lamps: round trip, keys, changed source files, cut-off files, trimming.
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "lumengrid_cache_test";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const std::string d = dir.u8string() + "/", dep = d + "roads.net", path = d + cache_file_name(50, 8, "key A");
+        { FILE* f = std::fopen(dep.c_str(), "wb"); std::fputs("road", f); std::fclose(f); }
+        std::vector<lg::lamps::RoadLamp> ls;
+        std::vector<float> gr;
+        for (int i = 0; i < 1000; ++i) {
+            ls.push_back({50 + i * 0.000731, 8 + i * 0.000977, 8.5f + (i % 3), (uint8_t)(i % 8), (uint8_t)(i % 4), (uint8_t)(i % 4), (uint8_t)(i & 1)});
+            gr.push_back(100.25f + i);
+        }
+        CHECK(cache_file_name(50, 8, "key A") != cache_file_name(50, 8, "key B") && cache_file_name(50, 8, "k").rfind("+50+008_", 0) == 0);
+        CHECK(cache_save(path, "key A", 50, 8, ls, gr, 123.5, {dep}));
+        CachedTile t;
+        std::string why;
+        CHECK(cache_load(path, "key A", 50, 8, t, &why) && t.lamps.size() == 1000 && t.ground.size() == 1000 && t.road_km == 123.5);
+        double worst = 0;
+        bool same = true;
+        for (int i = 0; i < 1000; ++i) {
+            worst = std::max({worst, std::fabs(t.lamps[i].lat - ls[i].lat), std::fabs(t.lamps[i].lon - ls[i].lon)});
+            same = same && t.ground[i] == gr[i] && t.lamps[i].head_m == ls[i].head_m && t.lamps[i].kind == ls[i].kind && t.lamps[i].color == ls[i].color &&
+                   t.lamps[i].level == ls[i].level && t.lamps[i].far_only == ls[i].far_only;
+        }
+        CHECK(same && worst < 1e-7);  // ~1 cm
+        CHECK(!cache_load(path, "key B", 50, 8, t, &why) && why == "other settings or scenery");
+        CHECK(!cache_load(d + "none.lgc", "key A", 50, 8, t, &why) && why == "no file");
+        { FILE* f = std::fopen(dep.c_str(), "ab"); std::fputs(" changed", f); std::fclose(f); }
+        CHECK(!cache_load(path, "key A", 50, 8, t, &why) && why == "a scenery file changed");
+        CHECK(cache_save(path, "key A", 50, 8, ls, gr, 1, {dep}) && cache_load(path, "key A", 50, 8, t));
+        fs::resize_file(fs::u8path(path), fs::file_size(fs::u8path(path)) - 10);
+        CHECK(!cache_load(path, "key A", 50, 8, t, &why) && why == "cut off");
+        CHECK(cache_save(path, "key A", 50, 8, {}, {}, 0, {}) && cache_load(path, "key A", 50, 8, t) && t.lamps.empty());  // sea tile
+        CHECK(!cache_save(path, "key A", 50, 8, ls, {}, 0, {}));  // heights missing: refused
+        // Trim: oldest files go first, down to 80 % of the limit; fresh files stay.
+        for (int i = 0; i < 6; ++i) CHECK(cache_save(d + cache_file_name(i, 0, "k"), "k", i, 0, ls, gr, 0, {}));
+        const uint64_t one = fs::file_size(fs::u8path(d + cache_file_name(0, 0, "k")));
+        for (int i = 0; i < 6; ++i)
+            fs::last_write_time(fs::u8path(d + cache_file_name(i, 0, "k")), fs::file_time_type::clock::now() - std::chrono::hours(10 - i));
+        { FILE* f = std::fopen((d + "x.lgc.tmp").c_str(), "wb"); std::fclose(f); }
+        size_t removed = 0;
+        const uint64_t left = cache_trim(d, one * 5, &removed);  // 6 files + the small sea tile: down to 4 files' worth
+        CHECK(removed == 3 && left <= one * 4 && !fs::exists(fs::u8path(d + cache_file_name(2, 0, "k"))) && fs::exists(fs::u8path(d + cache_file_name(5, 0, "k"))));
+        CHECK(!fs::exists(fs::u8path(d + "x.lgc.tmp")));
+        CHECK(cache_trim(d, one * 100, &removed) == left && removed == 0);
+        fs::remove_all(dir);
     }
     std::printf(g_fail ? "stream: %d failures\n" : "stream: all passed\n", g_fail);
     return g_fail ? EXIT_FAILURE : EXIT_SUCCESS;

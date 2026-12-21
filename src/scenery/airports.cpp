@@ -178,4 +178,90 @@ std::vector<std::string> apt_dat_files(const std::vector<std::string>& packs, co
     return out;
 }
 
+
+namespace {
+bool w_(FILE* f, const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; }
+bool r_(FILE* f, void* p, size_t n) { return std::fread(p, 1, n, f) == n; }
+bool ws_(FILE* f, const std::string& s) { uint32_t n = (uint32_t)s.size(); return w_(f, &n, 4) && w_(f, s.data(), n); }
+bool rs_(FILE* f, std::string& s, uint32_t max) {
+    uint32_t n = 0;
+    if (!r_(f, &n, 4) || n > max) return false;
+    s.resize(n);
+    return n == 0 || r_(f, &s[0], n);
+}
+}  // namespace
+
+bool AirportIndex::save(const std::string& path, const std::string& key) const {
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const uint32_t magic = 0x41504731;  // "1GPA"
+    uint64_t c[3] = {airports, runways, boundaries}, np = polys.size(), nt = by_tile.size(), nc = centers.size();
+    bool ok = w_(f, &magic, 4) && ws_(f, key) && w_(f, c, sizeof c) && w_(f, &np, 8);
+    for (const Poly& p : polys) {
+        const uint64_t n = p.pts.size();
+        const double box[4] = {p.w, p.s, p.e, p.n};
+        ok = ok && w_(f, &n, 8) && w_(f, box, sizeof box) && (n == 0 || w_(f, p.pts.data(), n * sizeof(LL)));
+    }
+    ok = ok && w_(f, &nt, 8);
+    for (const auto& [k, v] : by_tile) {
+        const int32_t kk = k;
+        const uint64_t n = v.size();
+        ok = ok && w_(f, &kk, 4) && w_(f, &n, 8) && (n == 0 || w_(f, v.data(), n * 4));
+    }
+    ok = ok && w_(f, &nc, 8);
+    for (const auto& [k, v] : centers) ok = ok && ws_(f, k) && w_(f, &v, sizeof v);
+    ok = ok && w_(f, &magic, 4);
+    ok = (std::fclose(f) == 0) && ok;
+    if (!ok) { std::remove(tmp.c_str()); return false; }
+    std::remove(path.c_str());
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+bool AirportIndex::load(const std::string& path, const std::string& key) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    AirportIndex a;
+    uint32_t magic = 0, end = 0;
+    std::string k;
+    uint64_t c[3], np = 0, nt = 0, nc = 0;
+    bool ok = r_(f, &magic, 4) && magic == 0x41504731 && rs_(f, k, 1 << 20) && k == key && r_(f, c, sizeof c) && r_(f, &np, 8) && np < 10000000;
+    for (uint64_t i = 0; ok && i < np; ++i) {
+        uint64_t n = 0;
+        double box[4];
+        ok = r_(f, &n, 8) && n < 10000000 && r_(f, box, sizeof box);
+        if (!ok) break;
+        Poly p;
+        p.w = box[0]; p.s = box[1]; p.e = box[2]; p.n = box[3];
+        p.pts.resize((size_t)n);
+        ok = n == 0 || r_(f, p.pts.data(), (size_t)n * sizeof(LL));
+        a.polys.push_back(std::move(p));
+    }
+    ok = ok && r_(f, &nt, 8) && nt < 10000000;
+    for (uint64_t i = 0; ok && i < nt; ++i) {
+        int32_t kk = 0;
+        uint64_t n = 0;
+        ok = r_(f, &kk, 4) && r_(f, &n, 8) && n < 10000000;
+        if (!ok) break;
+        auto& v = a.by_tile[kk];
+        v.resize((size_t)n);
+        ok = n == 0 || r_(f, v.data(), (size_t)n * 4);
+    }
+    ok = ok && r_(f, &nc, 8) && nc < 10000000;
+    for (uint64_t i = 0; ok && i < nc; ++i) {
+        std::string icao;
+        LL ll;
+        ok = rs_(f, icao, 64) && r_(f, &ll, sizeof ll);
+        if (ok) a.centers.emplace(std::move(icao), ll);
+    }
+    ok = ok && r_(f, &end, 4) && end == 0x41504731;
+    std::fclose(f);
+    if (!ok) return false;
+    a.airports = (size_t)c[0];
+    a.runways = (size_t)c[1];
+    a.boundaries = (size_t)c[2];
+    *this = std::move(a);
+    return true;
+}
+
 }  // namespace lg::scen

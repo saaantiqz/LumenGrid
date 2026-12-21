@@ -55,6 +55,7 @@ add_library(lg_core STATIC
   src/common/png_write.cpp
   src/spike/lamp_obj.cpp
   src/spike/stream_logic.cpp
+  src/spike/tile_cache.cpp
   src/scenery/dsf.cpp
   src/scenery/unlzma.cpp
   src/scenery/netdef.cpp
