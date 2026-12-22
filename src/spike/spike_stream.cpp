@@ -187,6 +187,7 @@ struct Cell {
     XPLMObjectRef obj[kNumBands] = {};
     bool loading[kNumBands] = {};
     int want = -1, cur = -1, tgt = -1;
+    int prep = -1;  // past the drawn distance: the band made ready for when it comes in
     XPLMInstanceRef inst = nullptr;
     bool pos_ok = false, pose_ok = false;
     double lx = 0, ly = 0, lz = 0, near_m = 1e12;
@@ -1114,7 +1115,8 @@ void visit(int ci, double cx, double cy, double cz) {
     cell_near(c, cx, cy, cz);
     if (c.near_m > g_vis_radius) {  // beyond the visible radius: prepare the band it will enter with, draw nothing yet
         c.want = -1;
-        ensure(ci, want_band(c));
+        c.prep = want_band(c);
+        ensure(ci, c.prep);
         return;
     }
     c.want = want_band(c);
@@ -1312,10 +1314,7 @@ void select_lamps() {
         bool reach = g_frame - c.stamp < 90;
         for (int b = 0; b < kNumBands; ++b) {
             if (!c.obj[b] || b == c.cur) continue;
-            bool keep = reach && std::abs(b - c.want) <= 1;
-            if (c.level == 0 && b == c.want) keep = true;  // the tile's own object stays (cheap, far view)
-            if (c.want < 0 && b == kNumBands - 1) keep = reach;  // prepared just past the horizon: keep, don't reload
-            if (!keep) { xp_unload(c.obj[b]); c.obj[b] = nullptr; ++g_unloads; }
+            if (!spike::keep_band(b, c.want, c.prep, reach, c.level == 0)) { xp_unload(c.obj[b]); c.obj[b] = nullptr; ++g_unloads; }
         }
     }
     step_time(S_UNLOAD, qpc_us() - t_load);

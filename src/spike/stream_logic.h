@@ -119,11 +119,20 @@ struct OffNear { std::string icao; float km; };
 std::vector<OffNear> parse_off_near(const std::string& text);
 std::string off_near_text(const std::vector<OffNear>& v);  // normalised: "EGLL KJFK:8"
 
-// ---- pieces: what costs an X-Plane call --------------------------------------------------
+// ---- pieces: what costs an X-Plane call, and which light files stay loaded -----------------------
 // Whether showing detail level `band` on a piece that shows `cur` (-1: nothing) uses up one of the frame's
 // few X-Plane changes. By day nothing is set up, so it never does: pieces that were already down asked every
 // frame, used the changes up, and up to all the other pieces stayed up the whole day.
 inline bool costs_change(int band, int cur, bool day_off) { return !day_off && band >= 0 && band != cur; }
+// Whether a loaded light file that is not on screen stays loaded: the detail level its piece wants, or one next
+// to it, while the piece is in reach. A piece just past the drawn distance wants nothing yet (want < 0) but has
+// the level it will come in with prepared (`prep`); that one stays too, or it is loaded and dropped for ever.
+// root: a tile's own object stays in any case (cheap, far view).
+inline bool keep_band(int band, int want, int prep, bool in_reach, bool root) {
+    const int w = want >= 0 ? want : prep;
+    if (w < 0) return false;
+    return (in_reach && band >= w - 1 && band <= w + 1) || (root && band == want);
+}
 
 // ---- quality: lights that overlap on screen are merged (1.2) -------------------------------------
 // Seen at a shallow angle, a city is squashed vertically: lamps one behind the other along the line of sight

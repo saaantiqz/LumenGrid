@@ -245,6 +245,16 @@ int main() {
         CHECK(frames == 17);  // 800 / 48
     }
     CHECK(costs_change(5, -1, false) && costs_change(5, 4, false) && !costs_change(5, 5, false) && !costs_change(-1, 5, false));
+    // --- light files: what a piece past the drawn distance has prepared stays loaded (it was dropped and loaded
+    // again for ever, ~1,500 files per 10 s in a 1.2 flight), and nothing it does not need does.
+    for (int prep = 0; prep < 10; ++prep)
+        for (int b = 0; b < 10; ++b) {
+            CHECK(keep_band(b, -1, prep, true, false) == (std::abs(b - prep) <= 1));
+            CHECK(keep_band(b, prep, -1, true, false) == (std::abs(b - prep) <= 1));
+            CHECK(keep_band(b, prep, 0, true, false) == (std::abs(b - prep) <= 1));  // in view again: an old prep counts for nothing
+            CHECK(!keep_band(b, -1, prep, false, false) && !keep_band(b, prep, prep, false, false) && !keep_band(b, -1, -1, true, true));
+            CHECK(keep_band(b, prep, -1, false, true) == (b == prep));  // a tile's own object
+        }
     std::printf(g_fail ? "stream: %d failures\n" : "stream: all passed\n", g_fail);
     return g_fail ? EXIT_FAILURE : EXIT_SUCCESS;
 }
