@@ -5,9 +5,11 @@
 #include "scenery/airports.h"
 #include "scenery/dsf.h"
 #include "scenery/netdef.h"
+#include "scenery/scenery.h"
 
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -161,6 +163,40 @@ int main(int argc, char** argv) {
         scen::read_dsf_mem(bad.data(), bad.size(), d, e2);  // result may be partial; must not crash
         uint8_t junk[40] = {'X', 'P', 'L', 'N', 'E', 'D', 'S', 'F', 1, 0, 0, 0, 0xff, 0xff, 0xff, 0x7f};
         CHECK(!scen::read_dsf_mem(junk, 16, d, e2));
+    }
+
+    // --- a header longer than 64 KB (simHeaven's landmark packs over Germany: up to 143 KB of exclusion zones) is read
+    // whole: cut off, the overlay was taken for the ground itself, and every far lamp of the tile sat at 0 m.
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = fs::temp_directory_path() / "lumengrid_test_header";
+        fs::remove_all(root);
+        auto write_dsf = [&](const char* pack, const Buf& props) {
+            Buf f; for (const char* c = "XPLNEDSF"; *c; ++c) f.u8((uint8_t)*c);
+            f.u32(1); f.raw(atom("HEAD", atom("PROP", props))); f.raw(defn);
+            for (int i = 0; i < 16; ++i) f.u8(0);
+            const fs::path dir = root / pack / "Earth nav data" / "+50+000";
+            fs::create_directories(dir);
+            std::ofstream(dir / "+51+006.dsf", std::ios::binary).write((const char*)f.b.data(), (std::streamsize)f.b.size());
+            return (root / pack).string() + "/";
+        };
+        Buf big; big.str("sim/overlay"); big.str("1");
+        for (int i = 0; i < 4000; ++i) { big.str("sim/exclude_obj"); big.str("6.100000/51.100000/6.200000/51.200000"); }
+        big.str("sim/exclude_net"); big.str("6.7/51.2/6.8/51.3");  // last, far past the first 64 KB
+        Buf mesh; mesh.str("sim/west"); mesh.str("6");
+        CHECK(big.b.size() > 150000);
+        const std::vector<std::string> packs = {write_dsf("landmarks", big), write_dsf("mesh", mesh)};
+        const std::string f = "Earth nav data/+50+000/+51+006.dsf";
+        scen::DsfNet h;
+        std::string e;
+        CHECK(scen::read_dsf_header_file(packs[0] + f, h, e) && h.overlay && h.exclude_net.size() == 1);
+        CHECK(scen::read_dsf_header_file(packs[1] + f, h, e) && !h.overlay);
+        CHECK(scen::base_mesh_path(51, 6, packs) == packs[1] + f);
+        // A header cut off by the end of the file is an error, not "this is the ground".
+        fs::resize_file(fs::u8path(packs[0] + f), 100000);
+        CHECK(!scen::read_dsf_header_file(packs[0] + f, h, e) && !e.empty());
+        CHECK(scen::base_mesh_path(51, 6, packs) == packs[1] + f);
+        fs::remove_all(root);
     }
 
     // --- placement: 1 km road, 40 m spacing, 15 m / 12 m end offsets, FREQ band 0..1 -> every slot

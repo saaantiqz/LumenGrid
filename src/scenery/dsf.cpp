@@ -582,10 +582,21 @@ bool read_dsf_header_file(const std::string& path, DsfNet& out, std::string& err
         if (!load_dsf(path, buf, err, 1 << 16)) return false;
         out.compressed = true;
     }
-    if (buf.size() < 12 || std::memcmp(buf.data(), "XPLNEDSF", 8) != 0) { err = "not a DSF file"; return false; }
-    for_atoms(buf.data() + 12, buf.data() + buf.size(), [&](const Atom& a) {
-        if (a.id == atom_id("HEAD")) parse_head(a, out);
-    });
+    if (buf.size() < 20 || std::memcmp(buf.data(), "XPLNEDSF", 8) != 0) { err = "not a DSF file"; return false; }
+    // The header comes first, and can be longer than that: simHeaven's landmark packs hold up to 143 KB of
+    // exclusion zones over Germany. Read as far as it goes; cut off, an overlay looked like the ground itself.
+    uint32_t id, len;
+    std::memcpy(&id, buf.data() + 12, 4);
+    std::memcpy(&len, buf.data() + 16, 4);
+    if (id != atom_id("HEAD") || len < 8 || len > (1u << 28)) { err = "no DSF header"; return false; }
+    const size_t need = size_t(12) + len;
+    if (buf.size() < need) {
+        if (out.compressed) {
+            if (!load_dsf(path, buf, err, need)) return false;
+        } else if (!slurp(path, buf, need)) { err = "cannot open " + path; return false; }
+        if (buf.size() < need) { err = "DSF header cut off"; return false; }
+    }
+    parse_head(Atom{id, buf.data() + 20, buf.data() + need}, out);
     return true;
 }
 
