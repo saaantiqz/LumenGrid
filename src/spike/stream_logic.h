@@ -119,6 +119,12 @@ struct OffNear { std::string icao; float km; };
 std::vector<OffNear> parse_off_near(const std::string& text);
 std::string off_near_text(const std::vector<OffNear>& v);  // normalised: "EGLL KJFK:8"
 
+// ---- pieces: what costs an X-Plane call --------------------------------------------------
+// Whether showing detail level `band` on a piece that shows `cur` (-1: nothing) uses up one of the frame's
+// few X-Plane changes. By day nothing is set up, so it never does: pieces that were already down asked every
+// frame, used the changes up, and up to all the other pieces stayed up the whole day.
+inline bool costs_change(int band, int cur, bool day_off) { return !day_off && band >= 0 && band != cur; }
+
 // ---- quality: lights that overlap on screen are merged (1.2) -------------------------------------
 // Seen at a shallow angle, a city is squashed vertically: lamps one behind the other along the line of sight
 // land within a pixel or two of each other on screen. Those are merged into one light (summed intensity)

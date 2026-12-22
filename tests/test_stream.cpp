@@ -226,6 +226,25 @@ int main() {
         CHECK(cache_trim(d, one * 100, &removed) == left && removed == 0);
         fs::remove_all(dir);
     }
+    // --- daylight: every piece is taken down within a few frames, however many are down already. The rules of
+    // walk() and apply(): each tile first decides what its pieces show, then makes the changes, 48 a frame in all.
+    for (int down : {0, 20, 60, 200, 5000}) {
+        std::vector<int> cur(down, -1);
+        cur.resize(down + 800, 5);  // 800 pieces show detail level 5, and all 800 + down want it
+        int frames = 0;
+        for (; frames < 100 && std::count(cur.begin(), cur.end(), 5) > 0; ++frames) {
+            int budget = 48;
+            for (size_t t0 = 0; t0 < cur.size(); t0 += 100) {
+                const size_t t1 = std::min(t0 + 100, cur.size());
+                for (size_t i = t0; i < t1; ++i)
+                    if (costs_change(5, cur[i], true) && budget > 0) --budget;
+                for (size_t i = t0; i < t1; ++i)
+                    if (cur[i] >= 0 && budget > 0) { --budget; cur[i] = -1; }
+            }
+        }
+        CHECK(frames == 17);  // 800 / 48
+    }
+    CHECK(costs_change(5, -1, false) && costs_change(5, 4, false) && !costs_change(5, 5, false) && !costs_change(-1, 5, false));
     std::printf(g_fail ? "stream: %d failures\n" : "stream: all passed\n", g_fail);
     return g_fail ? EXIT_FAILURE : EXIT_SUCCESS;
 }

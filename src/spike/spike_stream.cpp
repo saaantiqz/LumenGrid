@@ -1142,7 +1142,7 @@ void deactivate(Node& n) {
 constexpr double kStaggerM = 25000.0;  // tiles further than this are walked every 4th frame
 constexpr double kWalkBudgetUs = 4000.0;
 int gate_band(Cell& c, int sb, bool force) {
-    if (sb == c.cur || sb < 0 || force || g_sync_load || c.must_show) return sb;
+    if (!spike::costs_change(sb, c.cur, g_day_off) || force || g_sync_load || c.must_show) return sb;
     if (g_switch_budget > 0) { --g_switch_budget; return sb; }
     ++g_switch_denied;
     return c.cur >= 0 && c.obj[c.cur] ? c.cur : -1;
@@ -1620,6 +1620,7 @@ void reload_all_tiles() {
 // tile's lights go: no gap, no double lights.
 // Everything the tile would show has its instance (made hidden while handing over).
 bool all_made(const Node& n) {
+    if (g_day_off) return true;  // daylight: nothing is set up, so there is nothing to wait for
     const Cell& c = g_cells[n.cell];
     if (n.sub) {
         for (const Node& k : n.kids)
