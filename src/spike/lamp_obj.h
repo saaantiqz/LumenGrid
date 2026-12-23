@@ -59,14 +59,18 @@ struct LodLight {
     float cd_far = 0;   // its other strength, past X-Plane's light on the ground (far_look.h); 0: it has only cd
 };
 struct LodLevel { float near_m, far_m; std::vector<LodLight> lights; };
-// A piece's lights as kept in RAM (1.2: 16 bytes a light instead of 32, so the lamp data in RAM halves):
-// positions in steps of `scale` metres (y in quarter metres), colour in 8 bits a channel, intensity on a log
-// scale (4 % steps), unpacked only while a light file is written.
-struct PackedLight { int16_t x, y, z; uint8_t r, g, b, flags, cd, rnd, dir, step, gap, block; };
+// A piece's lights as kept in RAM, 12 bytes each: positions in steps of `scale` metres (y in quarter metres), and which of
+// the piece's few kinds of light it is (colour in 8 bits a channel, intensity on a log scale of 4 % steps, class). Unpacked
+// only while a light file is written.
+struct PackedLight { int16_t x, y, z; uint8_t kind, rnd, dir, step, gap, block; };
+struct PackedKind { uint8_t r, g, b, flags, cd; };
 struct PackedLights {
     float scale = 1;
     std::vector<PackedLight> v;
+    std::vector<PackedKind> kinds;
+    std::vector<uint8_t> more;  // more than 256 kinds: the upper half of each light's number
     size_t size() const { return v.size(); }
+    size_t bytes() const { return v.size() * sizeof(PackedLight) + kinds.size() * sizeof(PackedKind) + more.size(); }
 };
 PackedLights pack_lights(const std::vector<LodLight>& in);
 std::vector<LodLight> unpack_lights(const PackedLights& p);

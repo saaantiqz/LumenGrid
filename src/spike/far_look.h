@@ -97,7 +97,7 @@ struct PieceSrc {
     double lat = 0, lon = 0, h = 0;
     PackedLights own;
     std::vector<std::shared_ptr<const PieceSrc>> parts;  // with lamps of their own
-    size_t bytes() const { return own.size() * sizeof(PackedLight) + parts.size() * sizeof(parts[0]); }
+    size_t bytes() const { return own.bytes() + parts.size() * sizeof(parts[0]); }
 };
 std::vector<LodLight> piece_lights(const PieceSrc& p);
 

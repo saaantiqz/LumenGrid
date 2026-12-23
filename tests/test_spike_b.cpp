@@ -614,19 +614,35 @@ int main(int argc, char** argv) {
             CHECK(lamp_light(r, 1, 2, 3, table).r == 1.0f && lamp_light(r, 1, 2, 3, table).rnd == l.rnd);
         }
     }
-    // --- 1.2 packed lights (16 bytes): positions, colour, intensity and counts survive the round trip
+    // --- packed lights (12 bytes): positions, colour, intensity and counts survive the round trip
     {
         std::vector<lg::spike::LodLight> ls = {{-12000.5f, 812.25f, 9000.0f, 1, 0.463f, 0.176f, 7500, 1, 3, 2, 77, 4, 90, 31, 7, 200},
                                                {35.2f, -40.0f, -11999, 0.62f, 0.07f, 1, 80000, 0, 1, 1, 255, 0, 0, 255, 2, 1}};
         auto p = lg::spike::pack_lights(ls);
         auto u = lg::spike::unpack_lights(p);
-        CHECK(sizeof(lg::spike::PackedLight) == 16 && u.size() == 2);
+        CHECK(sizeof(lg::spike::PackedLight) == 12 && u.size() == 2);
         bool ok = true;
         for (size_t i = 0; i < 2; ++i)
             ok = ok && std::fabs(u[i].x - ls[i].x) < 0.3f && std::fabs(u[i].z - ls[i].z) < 0.3f && std::fabs(u[i].y - ls[i].y) < 0.13f &&
                  std::fabs(u[i].g - ls[i].g) < 0.003f && std::fabs(u[i].cd / ls[i].cd - 1) < 0.025f && u[i].cls == ls[i].cls && u[i].far_only == ls[i].far_only &&
                  u[i].road == ls[i].road && u[i].dir == ls[i].dir && u[i].step == ls[i].step && u[i].gap == ls[i].gap && u[i].block == ls[i].block &&
                  u[i].pal == ls[i].pal && u[i].rnd == ls[i].rnd;
+        CHECK(ok);
+        // More kinds of light than one byte can number: each comes back as if it had been packed alone.
+        std::vector<lg::spike::LodLight> many;
+        for (int i = 0; i < 4000; ++i) {
+            const int k = i * 7 % 1000;
+            many.push_back({(float)i, (float)(i % 9), (float)-i, (k % 10) / 9.0f, (k / 10 % 10) / 9.0f, 1, 100.0f + 90 * (k / 100), (uint8_t)(k & 1), (uint8_t)(k % 4), (uint8_t)(k % 3), (uint8_t)i, 1, 2, 3, (uint8_t)(k % 8), (uint8_t)(i >> 3)});
+        }
+        p = lg::spike::pack_lights(many);
+        u = lg::spike::unpack_lights(p);
+        CHECK(p.kinds.size() > 256 && p.more.size() == many.size() && u.size() == many.size());
+        ok = true;
+        for (size_t i = 0; i < u.size(); ++i) {
+            const auto one = lg::spike::unpack_lights(lg::spike::pack_lights({many[i]}))[0];
+            ok = ok && std::fabs(u[i].x - many[i].x) < 0.3f && u[i].r == one.r && u[i].g == one.g && u[i].b == one.b && u[i].cd == one.cd && u[i].cls == one.cls &&
+                 u[i].far_only == one.far_only && u[i].road == one.road && u[i].pal == one.pal && u[i].rnd == many[i].rnd && u[i].dir == many[i].dir;
+        }
         CHECK(ok);
     }
     // --- 1.2 late-night state in the file: no hidden copies, no night animation

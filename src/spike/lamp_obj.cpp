@@ -340,35 +340,54 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
     return f.write(path);
 }
 
-static_assert(sizeof(PackedLight) == 16, "packed light is 16 bytes");
+static_assert(sizeof(PackedLight) == 12, "packed light is 12 bytes");
 PackedLights pack_lights(const std::vector<LodLight>& in) {
     PackedLights p;
     float ext = 0;
     for (const LodLight& l : in) ext = std::max({ext, std::fabs(l.x), std::fabs(l.z)});
     p.scale = std::max(0.002f, ext / 32000.0f);
     p.v.reserve(in.size());
+    std::unordered_map<uint64_t, uint32_t> known;
     auto q16 = [](float v) { return (int16_t)std::clamp((long)std::lround(v), -32767L, 32767L); };
     auto c8 = [](float v) { return (uint8_t)std::clamp((long)std::lround(v * 255.0f), 0L, 255L); };
     for (const LodLight& l : in) {
+        PackedKind k{};
+        k.r = c8(l.r); k.g = c8(l.g); k.b = c8(l.b);
+        k.flags = (uint8_t)((l.far_only ? 1 : 0) | ((l.cls & 3) << 1) | (l.road & 3) << 3 | (l.pal & 7) << 5);
+        k.cd = (uint8_t)std::clamp((long)std::lround(std::log2(std::max(16.0f, l.cd) / 16.0f) * 16.0f), 0L, 255L);  // 16 cd .. 1 million
+        const uint32_t n = std::min(65535u, known.emplace((uint64_t)k.r << 32 | (uint32_t)k.g << 24 | (uint32_t)k.b << 16 | (uint32_t)k.flags << 8 | k.cd, (uint32_t)known.size()).first->second);
+        if (n == p.kinds.size()) p.kinds.push_back(k);
+        if (n > 255 && p.more.empty()) { p.more.reserve(in.size()); p.more.resize(p.v.size(), 0); }
+        if (!p.more.empty()) p.more.push_back((uint8_t)(n >> 8));
         PackedLight q{};
         q.x = q16(l.x / p.scale);
         q.y = q16(l.y * 4.0f);
         q.z = q16(l.z / p.scale);
-        q.r = c8(l.r); q.g = c8(l.g); q.b = c8(l.b);
-        q.flags = (uint8_t)((l.far_only ? 1 : 0) | ((l.cls & 3) << 1) | (l.road & 3) << 3 | (l.pal & 7) << 5);
-        q.cd = (uint8_t)std::clamp((long)std::lround(std::log2(std::max(16.0f, l.cd) / 16.0f) * 16.0f), 0L, 255L);  // 16 cd .. 1 million
+        q.kind = (uint8_t)n;
         q.rnd = l.rnd;
         q.dir = l.dir; q.step = l.step; q.gap = l.gap; q.block = l.block;
         p.v.push_back(q);
     }
+    p.kinds.shrink_to_fit();
     return p;
 }
 std::vector<LodLight> unpack_lights(const PackedLights& p) {
-    std::vector<LodLight> out;
+    std::vector<LodLight> kinds, out;
+    for (const PackedKind& k : p.kinds) {
+        LodLight l{};
+        l.r = k.r / 255.0f; l.g = k.g / 255.0f; l.b = k.b / 255.0f;
+        l.cd = 16.0f * std::exp2(k.cd / 16.0f);
+        l.far_only = (uint8_t)(k.flags & 1); l.cls = (uint8_t)((k.flags >> 1) & 3); l.road = (uint8_t)((k.flags >> 3) & 3); l.pal = (uint8_t)(k.flags >> 5);
+        kinds.push_back(l);
+    }
     out.reserve(p.v.size());
-    for (const PackedLight& q : p.v)
-        out.push_back({q.x * p.scale, q.y * 0.25f, q.z * p.scale, q.r / 255.0f, q.g / 255.0f, q.b / 255.0f, 16.0f * std::exp2(q.cd / 16.0f), (uint8_t)(q.flags & 1),
-                       (uint8_t)((q.flags >> 1) & 3), (uint8_t)((q.flags >> 3) & 3), q.dir, q.step, q.gap, q.block, (uint8_t)(q.flags >> 5), q.rnd});
+    for (size_t i = 0; i < p.v.size(); ++i) {
+        const PackedLight& q = p.v[i];
+        LodLight l = kinds[q.kind | (p.more.empty() ? 0u : (uint32_t)p.more[i] << 8)];
+        l.x = q.x * p.scale; l.y = q.y * 0.25f; l.z = q.z * p.scale;
+        l.rnd = q.rnd; l.dir = q.dir; l.step = q.step; l.gap = q.gap; l.block = q.block;
+        out.push_back(l);
+    }
     return out;
 }
 
