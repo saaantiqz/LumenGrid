@@ -23,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <thread>
 #include <set>
 
 #include "common/geo.h"
@@ -503,6 +504,8 @@ const Placed& fake::placed(const void* i) { return ((const Inst*)i)->p; }
 XPLMInstanceRef XPLMCreateInstance(XPLMObjectRef o, const char** refs) {
     if (!g_objs.count((Obj*)o)) bad("an instance of an object that is not loaded");
     ++instances; ++calls.create;
+    static int blocked = -1;  // the first of a frame waits, the others go through: so it was in every slow frame of a real flight
+    if (cfg.create_blocks_ms > 0 && blocked != g_cycle) blocked = g_cycle, std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(cfg.create_blocks_ms));
     Inst* i = new Inst;
     i->p.obj = o;
     while (refs[i->n]) i->refs.push_back(refs[i->n++]);

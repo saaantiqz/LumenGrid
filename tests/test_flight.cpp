@@ -215,9 +215,11 @@ int main(int argc, char** argv) {
         {"standing still after it", 12, 0, [](double) { return Pose{0, 3300, 3000, 100}; }, 40},
         {"hills, swings up and down", 14, 1, [](double t) { return orbit(t, 1500, 700 - 660 * std::cos(t * 1.3), 400, 80); }, 40},
         {"hills, take-off", 14, 0, [](double) { return Pose{0, 0, 0, 74}; }, 45, 80, 12},
+        {"X-Plane loads scenery", 10, 1, [](double t) { return orbit(t, 6000, 7650, 2500, 83); }},  // for the first 6 s, and every new instance holds it for 60 ms
+        {"the same, without notice", 10, 1, [](double t) { return orbit(t, 9000, 8000, 5000, 83); }},
     };
     std::vector<Part> parts;
-    if (only) { for (const char* k = only; *k; ++k) if (*k >= '0' && *k < '0' + (int)std::size(all)) parts.push_back(all[*k - '0']); }
+    if (only) { for (const char* k = only; *k; ++k) if (const int i = *k >= 'a' ? *k - 'a' + 10 : *k - '0'; i >= 0 && i < (int)std::size(all)) parts.push_back(all[i]); }  // (a: the 11th)
     else parts.assign(std::begin(all), std::end(all));
     std::printf("lights off their real place: most, in metres and in pixels one frame later, share over 0.5 px (average / worst frame); glow wrong by 1.2 x, 1.35 x, 1.7 x: share of lights (average / worst frame);\njump: worst frame at 1.35 x in the first %.1f s, not in the others\n", kSettle);
     std::printf("%-28s | %7s %6s %11s | %11s %11s %11s %5s | %6s %6s %8s %7s | %s\n", "part", "metres", "px", "late", "1.2 x", "1.35 x", "1.7 x", "jump", "ms avg", "ms max", "places/f", "files/s", "lights");
@@ -230,8 +232,13 @@ int main(int argc, char** argv) {
         std::copy(g_why, g_why + 5, why0);
         film_from.push_back(film::frames.size());
         const size_t w0 = g_writes_done, p0 = fake::placements;
+        const bool loading = p.name == all[10].name || p.name == all[11].name;
+        const uint32_t stalls0 = g_hold.stalls;
         for (int i = 0; i < n; ++i) {
             if (i == n - (int)kFps) rest0 = g_writes_done;
+            const bool busy = loading && i * kFrame < 6;
+            fake::cfg.create_blocks_ms = busy ? 60 : 0;
+            fake::set("sim/graphics/scenery/async_scenery_load_in_progress", busy && p.name == all[10].name);
             const Pose v = p.at(i * kFrame);
             const double x = p.speed * i * kFrame, up = p.climb * i * kFrame;
             fake::set("sim/flightmodel/position/local_x", x);
@@ -267,6 +274,10 @@ int main(int argc, char** argv) {
 
         std::printf("    written again: lamps missing %zu, strength %zu, too many %zu, glow %zu; pieces taking over %zu\n", g_why[0] - why0[0], g_why[1] - why0[1], g_why[2] - why0[2], g_why[3] - why0[3], g_why[4] - why0[4]);
         std::printf("    loads a frame %.1f; waiting to load, average: nothing shown %zu, takes over %zu, seen %zu, other band %zu, ahead %zu\n", (double)(g_loads_done - l0) / n, asks[0] / n, asks[1] / n, asks[2] / n, asks[3] / n, asks[4] / n);
+        if (loading) {
+            std::printf("    X-Plane loading scenery froze %u times\n", g_hold.stalls - stalls0);
+            check(g_hold.stalls - stalls0 <= 2, "X-Plane is left alone while it loads scenery");
+        }
         if (ridge) {
             std::printf("    behind hills and not shown: %.0f %% of the lights; in sight but not shown: %.2f %%, at most %.1f %% in a frame\n", away, gone, gone_max);
             check(gone < 0.1 && gone_max < 1.5, "lights are back before they come into sight");

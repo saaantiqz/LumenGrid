@@ -282,6 +282,35 @@ int g_switch_denied = 0;    // switches put off this frame (budget): the picture
 double g_xp_frame_us = 0;   // this frame's object calls
 double g_xp_cost_us = 10;   // recent cost of one call: rises at once, falls slowly
 bool g_xp_busy = false;     // this frame: no more switches
+// While X-Plane loads scenery, making one instance held it for 0.1 to 3.5 s (2.0 test flights, five times in one of them).
+// It says when it loads, so nothing is changed then but what somebody would miss: pieces that show nothing, and those whose
+// lean file is of no use for where the camera is now. After a call that blocked, not even that for a while. Loading that
+// goes on and on (streamed ground pictures) must not hold the lights up for ever: after kHoldS they go on, a few a frame.
+constexpr double kHoldS = 20.0, kHoldEndS = 2.0;  // kHoldEndS without loading: the next one counts as a new one
+constexpr double kStallUs = 20000.0;              // a call this slow is a freeze one sees
+constexpr double kStallPauseS = 2.0;              // no changes for this long after one; twice that after the next, up to 8 times
+constexpr double kStallOverS = 10.0;              // no other one for this long after the pause: short pauses again
+constexpr int kHeldChanges = 8;                   // a frame, while it loads
+struct Hold {
+    bool loading = false, on = false;             // X-Plane loads scenery; we hold changes back
+    double from = -1, last = -1e18;               // when this loading began, when X-Plane last said so
+    double quiet_until = 0, pause_s = kStallPauseS;
+    int left = 0;                                 // changes left this frame while holding
+    uint32_t stalls = 0, stalls_loading = 0;      // since the start (log)
+    double on_s = 0, loading_s = 0;
+} g_hold;
+XPLMDataRef dr_scen_load = nullptr;
+void hold_tick(double now, double dt) {
+    g_hold.loading = dr_scen_load && XPLMGetDatai(dr_scen_load) != 0;
+    if (g_hold.loading) {
+        if (now - g_hold.last > kHoldEndS * 1e6) g_hold.from = now;
+        g_hold.last = now;
+    } else if (now - g_hold.last > kHoldEndS * 1e6 && now > g_hold.quiet_until + kStallOverS * 1e6) g_hold.pause_s = kStallPauseS;
+    g_hold.on = g_hold.loading && now - g_hold.from < kHoldS * 1e6;
+    g_hold.left = now < g_hold.quiet_until ? 0 : kHeldChanges;
+    if (g_hold.on) g_hold.on_s += dt;
+    if (g_hold.loading) g_hold.loading_s += dt;
+}
 struct XpStat { uint32_t n = 0, slow = 0; double us = 0, max = 0; };
 XpStat g_xps[4], g_xpf[4];  // create, destroy, position, unload: since the last status line / this frame
 const char* const kXpNames[4] = {"create", "destroy", "position", "unload"};
@@ -292,6 +321,16 @@ void xp_note(int k, double t0) {
     const double u = std::min(us, 5000.0);
     g_xp_cost_us = u > g_xp_cost_us ? 0.5 * (g_xp_cost_us + u) : 0.98 * g_xp_cost_us + 0.02 * u;
     if (us > kXpBlockUs || g_xp_frame_us > kXpFrameUs) g_xp_busy = true;
+    if (us > kStallUs) {
+        ++g_hold.stalls;
+        if (g_hold.loading) ++g_hold.stalls_loading;
+        const double now = qpc_us();
+        if (now > g_hold.quiet_until) {  // (several in one frame are one event)
+            g_hold.quiet_until = now + g_hold.pause_s * 1e6;
+            g_hold.pause_s = std::min(2 * g_hold.pause_s, 8 * kStallPauseS);
+        }
+        g_hold.left = 0;
+    }
     if (g_xp_busy) g_switch_budget = 0;
 }
 XPLMInstanceRef xp_create(XPLMObjectRef o, const char** drefs) { const double t = qpc_us(); XPLMInstanceRef i = XPLMCreateInstance(o, drefs); xp_note(0, t); return i; }
@@ -300,7 +339,8 @@ void xp_pos(XPLMInstanceRef i, const XPLMDrawInfoDouble_t* p, const float* fx) {
 void xp_unload(XPLMObjectRef o) { const double t = qpc_us(); XPLMUnloadObject(o); xp_note(3, t); }
 // Switches this frame may make: what ~2.5 ms of calls buys at the recent cost (a switch is ~2 calls), 1..48.
 int xp_switch_allowance() {
-    if (g_xp_busy) return 0;
+    if (g_xp_busy || g_hold.on || qpc_us() < g_hold.quiet_until) return 0;
+    if (g_hold.loading) return kHeldChanges;
     return std::clamp((int)(kXpFrameUs / std::max(10.0, 2.0 * g_xp_cost_us)), 1, kSwitchesPerFrame);
 }
 void xp_frame_start() {
@@ -1186,6 +1226,11 @@ int alloc_cell() {
 }
 
 void take_loaded(XPLMObjectRef obj, LoadRef* r);
+bool holding_back() { return !g_sync_load && (g_hold.on || qpc_us() < g_hold.quiet_until); }
+bool swaps_shown(const LoadRef& r) {  // this object takes the place of one that is on screen: a new instance at once
+    const Cell& c = g_cells[r.cell];
+    return c.alive && c.gen == r.gen && r.wg == c.wg[r.band] && c.obj[r.band] && c.cur == r.band && c.inst;
+}
 // Loads that came in while X-Plane was busy and would have swapped an instance: taken in a later frame.
 std::vector<std::pair<XPLMObjectRef, LoadRef*>> g_late_loads;
 void loaded_cb(XPLMObjectRef obj, void* ref) {
@@ -1194,12 +1239,17 @@ void loaded_cb(XPLMObjectRef obj, void* ref) {
     g_prof_objload_us += qpc_us() - r->t_req;
     ++g_prof_objloads;
     if (g_xp_busy && !g_sync_load && obj) { g_late_loads.push_back({obj, r}); return; }
+    if (holding_back() && obj && swaps_shown(*r)) { g_late_loads.push_back({obj, r}); return; }
     take_loaded(obj, r);
 }
 void take_late_loads() {
-    size_t i = 0;
-    for (; i < g_late_loads.size() && !g_xp_busy; ++i) take_loaded(g_late_loads[i].first, g_late_loads[i].second);
-    g_late_loads.erase(g_late_loads.begin(), g_late_loads.begin() + i);
+    size_t keep = 0;
+    for (size_t i = 0; i < g_late_loads.size(); ++i) {
+        const auto l = g_late_loads[i];
+        if (g_xp_busy || (holding_back() && swaps_shown(*l.second))) g_late_loads[keep++] = l;
+        else take_loaded(l.first, l.second);
+    }
+    g_late_loads.resize(keep);
 }
 void take_loaded(XPLMObjectRef obj, LoadRef* r) {
     bool mine = r->cell >= 0 && r->cell < (int)g_cells.size() && g_cells[r->cell].alive && g_cells[r->cell].gen == r->gen;
@@ -1915,6 +1965,7 @@ constexpr double kJoinS = 8.0;
 int gate_band(Cell& c, int sb, bool force) {
     if (!spike::costs_change(sb, c.cur, g_day_off) || force || g_sync_load || c.must_show) return sb;
     if (g_switch_budget > 0) { --g_switch_budget; return sb; }
+    if (g_hold.left > 0 && holding_back() && (c.cur < 0 || (c.cur == kLeanBand && sb == kFarBand))) { --g_hold.left; return sb; }  // somebody would miss it
     ++g_switch_denied;
     return c.cur >= 0 && c.obj[c.cur] ? c.cur : -1;
 }
@@ -2480,6 +2531,7 @@ void run_reveal() {
 // 1.2 freezes): it loads what it would show (deciding only); then its instances are made hidden, a few per
 // frame under the switch budget, while the old tile still shows; then the sweep shows it.
 bool try_swap(Tile& t) {
+    if (holding_back()) return false;
     Tile& r = *t.repl;
     bool go = r.state == T_EMPTY;
     if (r.state == T_READY && r.root.cell >= 0) {
@@ -3305,6 +3357,7 @@ float loop_cb(float, float, int, void*) {
     double t_start = qpc_us();
     ++g_frame;
     xp_frame_start();
+    hold_tick(qpc_us(), g_cam_dt);
     double cpu = plat::main_cpu_us();
     Sample s{};
     if (g_last_frame_qpc > 0 && cpu >= 0 && g_last_cpu_us >= 0) {
@@ -3462,6 +3515,7 @@ float loop_cb(float, float, int, void*) {
         }
         log("stream: plugin time per frame avg/max us: %s | origin resets %zu, cells %zu", steps.c_str(), g_origin_resets, g_cells.size() - g_free_cells.size());
         log("stream: X-Plane object calls n/avg/max us: %s", calls.c_str());
+        log("stream: since the start: X-Plane loaded scenery for %.0f s, changes held back for %.0f s of it; %u calls froze it, %u of them while it loaded", g_hold.loading_s, g_hold.on_s, g_hold.stalls, g_hold.stalls_loading);
         for (int k = 0; k < kSteps; ++k) g_step_sum[k] = g_step_max[k] = 0;
         g_origin_resets = 0;
         g_win.clear();
@@ -4668,6 +4722,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     dr_agl = XPLMFindDataRef("sim/flightmodel/position/y_agl");
     dr_elev = XPLMFindDataRef("sim/flightmodel/position/elevation");
     dr_vr = XPLMFindDataRef("sim/graphics/VR/enabled");
+    dr_scen_load = XPLMFindDataRef("sim/graphics/scenery/async_scenery_load_in_progress");
     dr_run_time = XPLMFindDataRef("sim/time/total_running_time_sec");
     dr_lat_ref = XPLMFindDataRef("sim/flightmodel/position/lat_ref");
     dr_lon_ref = XPLMFindDataRef("sim/flightmodel/position/lon_ref");
