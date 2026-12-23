@@ -410,7 +410,8 @@ void XPLMCommandOnce(XPLMCommandRef) {}
 void XPLMControlCamera(XPLMCameraControlDuration, XPLMCameraControl_f, void*) {}
 void XPLMDontControlCamera(void) {}
 void XPLMReadCameraPosition(XPLMCameraPosition_t* p) {
-    auto v = [](const char* name) { return XPLMGetDataf(XPLMFindDataRef(name)); };
+    static std::map<const char*, XPLMDataRef> refs;  // (looked up once: tests count the memory a frame takes)
+    auto v = [](const char* name) { XPLMDataRef& r = refs[name]; if (!r) r = XPLMFindDataRef(name); return XPLMGetDataf(r); };
     *p = XPLMCameraPosition_t{};
     p->x = v("sim/graphics/view/view_x"); p->y = v("sim/graphics/view/view_y"); p->z = v("sim/graphics/view/view_z");
     p->heading = v("sim/graphics/view/view_heading"); p->pitch = v("sim/graphics/view/view_pitch"); p->roll = v("sim/graphics/view/view_roll");

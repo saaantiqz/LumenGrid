@@ -9,10 +9,18 @@
 
 #include <filesystem>
 #include <fstream>
+#include <new>
 
 #include "fake_xp/fake_xplm.h"
 #include "lamps/streets.h"
 #include "lamp_film.h"
+#include "look_sim.h"
+
+// Memory taken by this thread: the plugin's part of a frame should not take any while nothing changes.
+static thread_local size_t t_news = 0;
+void* operator new(size_t n) { ++t_news; if (void* p = std::malloc(n ? n : 1)) return p; throw std::bad_alloc(); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 namespace fs = std::filesystem;
 // Nothing outside: no web, no clipboard, no windows of the system.
@@ -133,6 +141,57 @@ void unseen_late(size_t& late, size_t& all) {
         late += lights; all += lights;
     }
 }
+// What X-Plane has to draw, read from the light files themselves.
+struct Drawn { sim::Camera cam; size_t seen = 0, shown = 0, copies = 0, pieces = 0, blocks = 0; };
+Drawn drawn_now(double x, double y, double z, double pitch, double fov) {
+    Drawn d;
+    d.cam.x = x; d.cam.y = -z; d.cam.z = y; d.cam.pitch = pitch; d.cam.fov = fov;
+    d.cam.set();
+    std::vector<fake::DrawnInstance> list;
+    fake::each_light([](const fake::LightCall& l, void* ref) {
+        Drawn& o = *(Drawn*)ref;
+        if (l.hidden_by) { ++o.copies; return; }
+        ++o.shown;
+        double sx, sy, dist;
+        o.seen += o.cam.project(l.x, -l.z, l.y, sx, sy, dist) && sx >= 0 && sy >= 0 && sx < o.cam.W && sy < o.cam.H;
+    }, &d, &list);
+    d.pieces = list.size();
+    for (const auto& i : list) d.blocks += i.blocks;
+    return d;
+}
+// The light the far pieces in view show, as a multiple of what they should show from here (2.0's look: far_lights for the view
+// as it is). In 2.0 testing a lean file written for a place further on was up to four times too dark, with every strength right.
+struct Shine { double all = 0, low = 1e9, high = 0; int pieces = 0, off = 0; };
+Shine shine_now() {
+    std::map<const void*, double> has;
+    auto light = [](float cd) { return std::pow((double)cd, 1 / 1.4); };
+    fake::each_light([](const fake::LightCall& l, void* ref) { if (!l.hidden_by) (*(std::map<const void*, double>*)ref)[l.inst] += std::pow((double)l.cd, 1 / 1.4); }, &has);
+    Shine s;
+    double sum = 0, want_sum = 0;
+    for (int ci : g_live) {
+        const Cell& c = g_cells[ci];
+        if (!c.inst || !is_far(c.cur) || c.hidden || c.fade_step != 255 || c.ghosts || c.lights[c.cur] < 40 || !in_view(c, 0)) continue;
+        spike::FarView v = full_view(c);
+        v.states = spike::glow_states(c.near_m, c.near_m + 2 * c.radius, g_ground_mid);
+        std::vector<spike::LodLight> out;
+        spike::far_lights(spike::piece_lights(*c.src), v, out);
+        float b[4];
+        cell_box(c, b);
+        FarShown f;
+        f.states = v.states;
+        for (int i = 0; i < 4; ++i) spike::glow_range(v, b[i & 1], b[2 + (i >> 1)], &f.near_t[i], &f.far_t[i]);
+        glow_shares(c, f);
+        double want = 0;
+        for (const auto& l : out) want += light((l.cd_far > 0 && f.share[spike::glow_corner(l, b)] > spike::glow_on(l) ? l.cd_far : l.cd) * g_cd_scale.load());
+        const double k = has[c.inst] / std::max(want, 1e-9);
+        sum += has[c.inst]; want_sum += want;
+        s.low = std::min(s.low, k); s.high = std::max(s.high, k);
+        ++s.pieces;
+        s.off += k < 0.8 || k > 1.25;
+    }
+    s.all = sum / std::max(want_sum, 1e-9);
+    return s;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -155,6 +214,7 @@ int main(int argc, char** argv) {
     fake::cfg.lat0 = real ? 33.94 : 50.5; fake::cfg.lon0 = real ? -118.40 : 8.5;
     fake::cfg.load_frames = 1;  // as in the sim: a user's log shows up to 21 files a frame at 12 FPS (254 a second)
     fake::cfg.loads_a_frame = 21;
+    fake::cfg.read_objects = only && std::strchr(only, 'd');
     fake::begin();
     fake::load_asked = film::loaded;
     auto cam = [](double x, double y, double z) {
@@ -200,6 +260,71 @@ int main(int argc, char** argv) {
     std::printf("loaded in %.1f s: %zu lights held\n", now() - t0, held_lights());
     check(calm >= 90, "everything loads");
 
+    // The guard: the limits are a quarter above what it takes now (in brackets), so a change that brings lights, copies, files
+    // or work back fails here.
+    if (only && std::strchr(only, 'd')) {
+        double x = 0, high = 2500;
+        size_t w0 = 0, p0 = 0, c0 = 0, n0 = 0, news = 0, news_max = 0;
+        double ms = 0;
+        int frames = 0;
+        auto calls = [] { return fake::calls.load + fake::calls.unload + fake::calls.create + fake::calls.destroy; };
+        auto start = [&] { w0 = g_writes_done; p0 = fake::placements; c0 = calls(); news = news_max = 0; ms = 0; frames = 0; };
+        auto fly = [&](double seconds, double speed) {
+            for (int i = 0; i < (int)(seconds / kFrame); ++i, ++frames) {
+                x += speed * kFrame;
+                fake::set("sim/flightmodel/position/local_x", x);
+                cam(x, high, 0);
+                n0 = t_news;
+                const double t = now(), r0 = fake::read_ms;
+                frame(0);
+                ms += (now() - t) * 1000 - (fake::read_ms - r0);
+                news += t_news - n0; news_max = std::max(news_max, t_news - n0);
+                std::this_thread::sleep_for(std::chrono::duration<double>(std::max(0.0, kFrame - (now() - t))));
+            }
+        };
+        auto say = [&](const char* what, double seconds) {
+            std::printf("%-22s files/s %.1f | object calls/s %.1f | places a frame %.1f | memory taken %.1f times a frame, at most %zu | %.2f ms a frame\n", what,
+                        (g_writes_done - w0) / seconds, (calls() - c0) / seconds, (double)(fake::placements - p0) / frames, (double)news / frames, news_max, ms / frames);
+        };
+        fake::set("sim/flightmodel/position/local_y", 2500); fake::set("sim/flightmodel/position/y_agl", 2500);
+        fake::set("sim/graphics/view/view_pitch", -8); fake::set("sim/graphics/view/field_of_view_deg", fov = 74);
+        auto rest = [&] {  // until there is nothing left to do for 3 s
+            size_t seen = calls();
+            for (double quiet = now(), t1 = now(); now() - quiet < 1.5 && now() - t1 < 30;) {
+                fly(kFrame, 0);
+                if (calls() != seen || !stream_idle()) { seen = calls(); quiet = now(); }
+            }
+        };
+        rest();
+        const Drawn d = drawn_now(x, 2500, 0, -8, fov);
+        std::printf("drawn: %zu lights on screen, %zu in all, %zu hidden copies, %zu instances, %zu animation blocks\n", d.seen, d.shown, d.copies, d.pieces, d.blocks);
+        check(d.seen < 82000 && d.shown < 460000, "lights on screen, and in all (66,000, 368,000)");
+        check(d.copies < 500, "hidden copies of lamps (0)");
+        check(d.pieces < 1015 && d.blocks < 4100, "instances and animation blocks (812, 3,260)");
+        start(); fly(5, 0); say("camera still", 5);
+        check(g_writes_done == w0 && calls() == c0 && fake::placements == p0, "camera still: no file, no object, nothing moved");
+        check(news < 4 * (size_t)frames, "camera still: no memory taken (0; a log line or a look at the ground now and then)");
+        fly(8, 130);
+        size_t why0[5];
+        std::copy(g_why, g_why + 5, why0);
+        const size_t up0 = fake::calls.create;
+        start(); fly(12, 130); say("steady flight", 12);
+        check(g_writes_done - w0 < 85 * 12, "steady flight over a dense town: files a second (68)");
+        check(calls() - c0 < 310 * 12 && fake::placements - p0 < 52 * (size_t)frames, "steady flight: object calls a second, instances moved a frame (245, 41)");
+        std::printf("    lamps missing %zu, strength %zu, too many %zu, glow %zu; pieces taking over %zu; created %zu\n", g_why[0] - why0[0], g_why[1] - why0[1], g_why[2] - why0[2], g_why[3] - why0[3], g_why[4] - why0[4], fake::calls.create - up0);
+        // Low and towards the town: far pieces need more and more of their lamps.
+        x = -27000; high = 600;
+        fake::set("sim/flightmodel/position/local_y", high); fake::set("sim/flightmodel/position/y_agl", high);
+        fake::set("sim/graphics/view/view_heading", 90); fake::set("sim/graphics/view/view_pitch", -3);
+        fly(2, 0); rest();
+        for (int i = 0; i < 4; ++i) {
+            const Shine s = shine_now();
+            std::printf("towards the town, %2d s: light of %d far pieces in view %.2f times what it should be, from %.2f to %.2f; %d off by over a quarter\n", i * 7, s.pieces, s.all, s.low, s.high, s.off);
+            check(s.pieces > 60 && std::fabs(s.all - 1) < 0.06 && s.off <= 3, "in flight, every far piece shows the light it should");
+            if (i < 3) fly(7, 130);
+        }
+    }
+
     // Where the camera is, seconds into each part. The aircraft stays at 7,650 m above the middle.
     struct Pose { double x, y, z, fov; };
     struct Part { const char* name; double s; int fast; Pose (*at)(double); double craft = 7650, speed = 0, climb = 0; };  // craft: height of the aircraft; it flies east
@@ -220,7 +345,7 @@ int main(int argc, char** argv) {
         {"hills, parked, then away", 14, 1, [](double t) { const double s = std::max(0.0, t - 9); return Pose{2000 * s, 45 + 150 * s, 0, 74}; }, 45},
     };
     std::vector<Part> parts;
-    if (only) { for (const char* k = only; *k; ++k) if (const int i = *k >= 'a' ? *k - 'a' + 10 : *k - '0'; i >= 0 && i < (int)std::size(all)) parts.push_back(all[i]); }  // (a: the 11th)
+    if (only) { for (const char* k = only; *k; ++k) if (const int i = *k >= 'a' ? *k - 'a' + 10 : *k - '0'; *k != 'd' && i >= 0 && i < (int)std::size(all)) parts.push_back(all[i]); }  // (a: the 11th)
     else parts.assign(std::begin(all), std::end(all));
     std::printf("lights off their real place: most, in metres and in pixels one frame later, share over 0.5 px (average / worst frame); glow wrong by 1.2 x, 1.35 x, 1.7 x: share of lights (average / worst frame);\njump: worst frame at 1.35 x in the first %.1f s, not in the others\n", kSettle);
     std::printf("%-28s | %7s %6s %11s | %11s %11s %11s %5s | %6s %6s %8s %7s | %s\n", "part", "metres", "px", "late", "1.2 x", "1.35 x", "1.7 x", "jump", "ms avg", "ms max", "places/f", "files/s", "lights");
