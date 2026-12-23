@@ -347,11 +347,12 @@ int main(int argc, char** argv) {
                 CHECK(prev == 0 || (s / prev > 0.82 && s / prev < 1.05));
                 prev = s;
                 std::map<int64_t, float> now;
+                const float seen = (float)std::pow(13.0 / km, 1.1);  // a lamp of 10,000 cd at 13 km: 1 (dots go with (cd / km^2)^0.55)
                 for (const auto& l : o) now[key(l)] = std::pow(l.cd / 10000.0f, 0.55f);
-                if (km > 13) for (const auto& [k, b] : now) { auto it = before.find(k); jump = std::max(jump, b - (it == before.end() ? 0.0f : it->second)); }
+                if (km > 13) for (const auto& [k, b] : now) { auto it = before.find(k); const float was = it == before.end() ? 0.0f : it->second; jump = std::max(jump, (b - was) * seen); }
                 before.swap(now);
             }
-            CHECK(jump < 0.6f);
+            CHECK(jump < 0.5f);
         }
         // The same lamps whatever piece they are in, and none missing from a piece that keeps only what KeepRule says.
         {

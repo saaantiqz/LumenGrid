@@ -48,6 +48,9 @@ LodLight lamp_light(const lamps::RoadLamp& l, float x, float y, float z, const X
 // Rows kept by road class (path, side street, main road, motorway): the more important, the longer.
 static const float kRowsByRoad[4] = {1.3f, 1.0f, 0.65f, 0.3f};
 static const float kSideRgb[3] = {1.0f, 0.91f, 0.84f};  // mean colour of X-Plane's side-street lamps (LA, Paris: 0.95 0.87 0.80)
+// What takes each class from its strength close by (side 9,700, main 15,600, motorway 22,600 cd at the default
+// brightness) to 1 : 2.2 : 5.
+static const float kRealByRoad[4] = {1.0f, 1.0f, 1.37f, 2.14f};
 constexpr float kLampGapM = 30.0f;   // typical distance between lamps along a lit street, both sides together
 constexpr float kMinGraze = 0.018f;  // near the horizon the ground is seen at almost no angle
 constexpr double kEarthR = 6371000.0;
@@ -93,6 +96,9 @@ void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<L
         // X-Plane's lamps lie on ours up to where it stops drawing them (~21 km from 2,300 m); from there ours alone keep
         // their side streets as bright as both were together (X-Plane's look 0.45 x as bright, docs/07).
         if (l.road <= 1 && l.cls == kClsStreet) q.cd *= 1.0f + 0.45f * smooth(12000.0f, 26000.0f, (float)s.d);
+        // Real lamps: side street 1 : main road 2.2 : motorway 5 (lumens, docs/05). X-Plane's are 1 : 1.3 : 1.9, and ours
+        // match those where they take over close by; the real ratio comes in over the distance.
+        if (l.cls == kClsStreet || l.cls == kClsMotorway) q.cd *= 1.0f + (kRealByRoad[l.road & 3] - 1.0f) * smooth(6000.0f, 40000.0f, (float)s.d);
         if (l.step < 254) {
             const Need n = street_need(s.across, s.graze, street_cos(s, l.dir * (3.14159265f / 256.0f)), v.rows);
             if (n.on > 0) {
@@ -105,7 +111,7 @@ void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<L
                 const float stood = std::max(0.0f, n.s + std::log2(lamps::kLampStepM / kLampGapM)) + beside;
                 if (l.road >= 2) others = 1.0f - std::exp2(-beside * n.on);
                 // A little more of it far out, where the glow at the horizon is all there is to see.
-                const float power = v.power + 0.12f * smooth(45000.0f, 110000.0f, (float)s.d);
+                const float power = v.power + 0.25f * smooth(40000.0f, 110000.0f, (float)s.d);
                 q.cd *= std::exp2(stood * n.on * power) * std::pow(w, 1.8f);  // 1.8: X-Plane's dots go with intensity^0.55
             }
         }
