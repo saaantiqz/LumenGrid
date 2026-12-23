@@ -32,9 +32,11 @@ Features:
 - late-night switch-off and dimming, where that is the real practice
 - a few failing and burned-out lamps
 - preloading during X-Plane's loading screen, so flights start fully lit
-- far traffic, lit towns and suburbs, car parks and junction masts; in Europe, dark motorways and roads between towns
-- a settings window (Plugins → LumenGrid → Settings and presets): sliders for brightness, distance, traffic,
-  houses and car parks, plus presets you can save, share and import
+- far traffic, lit towns and suburbs, car parks and junction masts
+- motorways and roads between towns dark in Europe, the USA and Canada, as they really are (can be changed)
+- a settings window (Plugins → LumenGrid → Settings and presets): sliders for brightness, distance, lamp colour,
+  traffic, houses and car parks, four quality levels, plus presets you can save, share and import
+- an optional FPS guard that draws less far while your FPS is low
 - far lamps merged and streamed on background threads
 
 > **Give it time to load.** Lights are built in the background, nearest first. After a settings change,
@@ -46,8 +48,9 @@ User documentation: [release/README.txt](release/README.txt).
 
 ## Requirements
 
-- X-Plane 12 (Vulkan), Windows 64-bit
-- To build: CMake 3.20+, Ninja or Visual Studio, MSVC (C++17), and the X-Plane SDK (XPLM 4.x)
+- X-Plane 12 on Windows, Mac (Apple Silicon or Intel) or Linux, 64-bit. The Mac and Linux versions are new in 1.2
+  and have had little testing: please report problems
+- To build: CMake 3.24+, a C++17 compiler (MSVC, Clang or GCC), and the X-Plane SDK (XPLM 4.x)
 
 ## Building
 
@@ -57,9 +60,10 @@ cmake --build build
 ctest --test-dir build
 ```
 
-The plugin is written to `build/plugins/LumenGrid/win_x64/LumenGrid.xpl`. With X-Plane closed,
+The plugin is written to `build/plugins/LumenGrid/win_x64/LumenGrid.xpl` (`mac_x64` on a Mac, `lin_x64` on Linux; GitHub
+builds those two, see [build.yml](.github/workflows/build.yml)). With X-Plane closed,
 `cmake --build build --target deploy` copies it to `<XPLANE_ROOT>/Resources/plugins/LumenGrid`.
-The C runtime is linked statically: no redistributables are needed.
+On Windows the C runtime is linked statically: no redistributables are needed.
 
 ## Layout
 
