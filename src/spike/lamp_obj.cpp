@@ -118,6 +118,9 @@ static uint32_t pos_hash(const LodLight& l, uint32_t seed) {
 }
 
 int dusk_group(const LodLight& l) { return (int)(pos_hash(l, 0x1234u) % kDuskGroups); }
+// By switch-on group, so a dissolve and the glow need no more blocks than the glow alone. The values a piece gets are
+// quarters: never equal to one of these.
+float glow_on(const LodLight& l) { static const float on[kDuskGroups] = {0.375f, 0.875f, 0.125f, 0.625f}; return on[dusk_group(l)]; }
 
 bool write_lod_lights_obj_dusk(const std::string& path, const std::vector<LodLevel>& levels, const char* dusk_dataref) {
     FILE* f = std::fopen(path.c_str(), "wb");
@@ -162,8 +165,17 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
     };
     struct Item { LodLight l; float cd; };
     // Block key: dusk group, night mode (0 always, 1 off at night, 2 shown by day/evening only, 3 shown at
-    // night only), flicker phase bucket (-1 none).
-    std::map<std::tuple<int, int, int>, std::vector<Item>> blocks;
+    // night only), flicker phase bucket (-1 none), glow (0: one strength; 1-4 near, 5-8 far strength, by corner).
+    std::map<std::tuple<int, int, int, int>, std::vector<Item>> blocks;
+    auto corner = [&](const LodLight& l) {
+        const float u = (l.x - fx.box[0]) / (fx.box[1] - fx.box[0]), v = (l.z - fx.box[2]) / (fx.box[3] - fx.box[2]);
+        return (unit(pos_hash(l, 0x610Au)) < u ? 1 : 0) + (unit(pos_hash(l, 0x610Bu)) < v ? 2 : 0);
+    };
+    auto put = [&](const LodLight& l, const LodLight& c, int g, int mode, int flick, float k) {
+        const int co = l.cd_far > 0 && fx.glow_dataref[0] ? 1 + corner(l) : 0;
+        blocks[{g, mode, flick, co}].push_back({c, l.cd * k});
+        if (co) blocks[{g, mode, flick, co + 4}].push_back({c, l.cd_far * k});
+    };
     // X-Plane requires the first LOD to start at 0 and otherwise treats it as starting at 0 (the lights then
     // drew right on top of X-Plane's own lamps up close). A near gap is filled with one invisible, degenerate
     // triangle, so the lights really start at near_m.
@@ -197,22 +209,22 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
             if (fx.night_state >= 0) {  // one state in the file: no hidden copies, no night animation
                 ++cnt.lights;
                 if (mode == 1) { ++cnt.night_off; if (fx.night_state == 1) continue; }
-                float cd = l.cd;
-                if (mode == 2) { ++cnt.dimmed; if (fx.night_state == 1) cd *= fx.dim_factor; }
-                blocks[{g, 0, flick}].push_back({c, cd});
+                float k = 1;
+                if (mode == 2) { ++cnt.dimmed; if (fx.night_state == 1) k = fx.dim_factor; }
+                put(l, c, g, 0, flick, k);
                 continue;
             }
-            blocks[{g, mode, flick}].push_back({c, l.cd});
+            put(l, c, g, mode, flick, 1);
             ++cnt.lights;
             if (mode == 1) ++cnt.night_off;
             if (mode == 2) {
-                blocks[{g, 3, flick}].push_back({c, l.cd * fx.dim_factor});
+                put(l, c, g, 3, flick, fx.dim_factor);
                 ++cnt.dimmed;
             }
         }
         std::fprintf(f, "\nATTR_LOD %.0f %.0f\n", lv.near_m, lv.far_m);
         for (auto& [key, items] : blocks) {
-            auto [g, mode, flick] = key;
+            auto [g, mode, flick, glow] = key;
             int depth = 0;
             if (fx.dusk_dataref) {
                 const double on = (g + 0.5) / kDuskGroups;
@@ -222,6 +234,11 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
             if (mode == 1 || mode == 2) { std::fprintf(f, "ANIM_begin\nANIM_hide 0.5 9 %s\n", fx.night_dataref); ++depth; }
             if (mode == 3) { std::fprintf(f, "ANIM_begin\nANIM_hide -9 0.5 %s\n", fx.night_dataref); ++depth; }
             if (flick >= 0) { std::fprintf(f, "ANIM_begin\nANIM_hide %.3f %.3f %s\n", flick * 0.05, flick * 0.05 + 0.3, fx.flicker_dataref); ++depth; }
+            if (glow) {
+                const float on = glow_on(items.front().l);  // the same for the whole switch-on group
+                std::fprintf(f, glow > 4 ? "ANIM_begin\nANIM_hide -9 %.3f %s\n" : "ANIM_begin\nANIM_hide %.3f 9 %s\n", on, fx.glow_dataref[(glow - 1) & 3]);
+                ++depth;
+            }
             for (const Item& it : items) {
                 const LodLight& l = it.l;
                 if (fx.aim) {

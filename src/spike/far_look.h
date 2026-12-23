@@ -34,6 +34,8 @@ struct FarView {
     float power = 0.5f;          // drawn lamps stand for the ones left out: intensity x (lamps stood for)^power
     float unhaze = 0.6f;         // share of the haze's reddening taken back, so white lamps stay white far out
     float pull = 0;              // see pull_for
+    float ground_mid = 13600;    // see ground_light_mid
+    uint8_t states = 0;          // which of the two strengths of a lamp to give: kGlowNear | kGlowFar, see below; 0: as at this distance
 };
 
 // X-Plane draws the wires of its power lines at least a pixel thick out to 20 km: seen from above they cover the street
@@ -48,9 +50,20 @@ struct Pos3 { double x, y, z; };
 inline Pos3 pulled_origin(const Pos3& origin, const Pos3& camera, float pull) {
     return {origin.x + (camera.x - origin.x) * pull, origin.y + (camera.y - origin.y) * pull, origin.z + (camera.z - origin.z) * pull};
 }
-// How much light a side-street lamp gets for the light X-Plane no longer shows there (docs/07 section 9): 1 close by.
-// d: distance; down: sine of the angle one looks down at.
-float glow(double d, float down);
+
+// X-Plane's lamps light the ground under them, and that light ends at a distance (docs/07 section 9). Past it a lamp of
+// ours has to be stronger, or a dim line follows the camera across the city. The distance hangs on the camera, which an
+// outside view can move by kilometres in a second, much faster than files can be written: so a piece near the line holds
+// each lamp in both strengths, only one of them shown, and the plugin switches them lamp by lamp as the camera moves
+// (LodLight::cd and cd_far, LightFx::glow_dataref).
+double ground_light_mid(double hfov_deg);        // where half of the ground light is gone; a wide view ends it closer
+float glow_share(double d, double ground_mid);   // share of the lamps at distance d in their far strength, 0..1
+// Light of a side-street lamp as one sees it, as a multiple of the lamp alone. down: sine of the angle one looks down at.
+float glow_near(double d, float down);           // where X-Plane lights the ground
+float glow_far(double d, float down);            // past it
+enum : uint8_t { kGlowNear = 1, kGlowFar = 2 };
+uint8_t glow_states(double nearest, double farthest, double ground_mid);  // what a piece between these distances should hold
+bool glow_outdated(uint8_t states, double nearest, double farthest, double ground_mid);  // it is about to miss one it needs
 
 void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<LodLight>& out);
 

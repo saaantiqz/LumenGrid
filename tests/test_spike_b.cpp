@@ -429,8 +429,8 @@ int main(int argc, char** argv) {
                     CHECK(v.pull > 0.002f && v.pull <= 0.05f && !pull_outdated(v, v.pull) && pull_outdated(v, 0));
                     far_lights(town, v, p);
                     CHECK(a.size() == p.size());
-                    // The camera flies on until the piece is placed again (spike_stream.cpp: 0.0004 rad): still less than a pixel.
-                    for (double moved : {0.0, 0.0004 / v.pull * std::max(6000.0, km * 1000 - 9200)}) {  // from the nearest lamp
+                    // The camera flies on until the piece is placed again (spike_stream.cpp: 0.00012 rad): a fifth of a pixel.
+                    for (double moved : {0.0, 0.00012 / v.pull * std::max(6000.0, km * 1000 - 9200)}) {  // from the nearest lamp
                         const Pos3 cam{v.x + moved, v.y, v.z}, o = pulled_origin({0, 0, 0}, {v.x, v.y, v.z}, v.pull);
                         double off = 0, lift = 1e9;
                         for (size_t i = 0; i < std::min(a.size(), p.size()); ++i) {
@@ -442,7 +442,7 @@ int main(int argc, char** argv) {
                             off = std::max(off, std::sqrt(cx * cx + cy * cy + cz * cz) / (la * lp));
                             lift = std::min(lift, o.y + p[i].y - a[i].y);
                         }
-                        CHECK(off < (moved > 0 ? 0.0005 : 0.00001));
+                        CHECK(off < (moved > 0 ? 0.00015 : 0.00001));
                         CHECK(lift > 27);  // wires up to 36 m, lamps at 9 m
                     }
                 }
@@ -452,18 +452,119 @@ int main(int argc, char** argv) {
             v.x = 27000; CHECK(pull_for(v) == 0);  // X-Plane draws none there
             CHECK(!pull_outdated(v, 0));
         }
-        // What X-Plane's ground light and our glow add up to does not change where the ground light ends.
+        // The glow (far_look.h). Where X-Plane's ground light ends depends on the view: measured on three pictures.
         {
-            for (double h : {8200.0, 11400.0}) {
-                for (double d = h + 200; d < 17000; d += 100) {
-                    const float down = (float)(h / d), t = std::clamp(((float)d - 12000) / 3000, 0.0f, 1.0f), xp = 2.5f * down * (1 - t * t * (3 - 2 * t));
-                    const float all = glow(d, down) + xp * 1.56f;  // 1.56: X-Plane lights more lamps than we draw there
-                    const float want = 1 + 3.9f * down;  // what the angle alone makes of it
-                    CHECK(all > 0.95f * want && all < 1.15f * want);
+            CHECK(std::fabs(ground_light_mid(73.0) - 13550) < 250 && std::fabs(ground_light_mid(82.98) - 12350) < 250 && std::fabs(ground_light_mid(72.06) - 14000) < 450);
+            CHECK(ground_light_mid(0) <= 50000 && ground_light_mid(179) >= 5000);
+            // X-Plane's ground light and ours add up to the same on both sides of the line and across it.
+            for (double fov : {60.0, 73.0, 83.0, 100.0})
+                for (double h : {5000.0, 8200.0, 11400.0}) {
+                    const double mid = ground_light_mid(fov);
+                    for (double d = std::max(h + 200, 0.6 * mid); d < 1.4 * mid; d += 100) {
+                        const float down = (float)(h / d), p = glow_share(d, mid), lit = 2.5f * down * (1 - p) * std::clamp((down - 0.08f) / 0.3f, 0.0f, 1.0f);
+                        const float all = glow_near(d, down) * (1 - p) + lit + glow_far(d, down) * p, want = glow_near(d, down) + 2.6f * down * std::clamp((down - 0.08f) / 0.3f, 0.0f, 1.0f);
+                        CHECK(all > 0.87f * want && all < 1.13f * want);
+                    }
                 }
+            CHECK(glow_near(4500, 0.3f) == 1.0f);  // the lights of the nearer pieces have none: no edge between them
+            for (double d = 4500; d < 150000; d *= 1.05) CHECK(glow_near(d, (float)(1514 / d)) >= 1.0f && glow_far(d, (float)(1514 / d)) < 2.0f);
+            // A piece holds what it needs long before it needs it, and is not written again for nothing.
+            const double mid = 13000;
+            for (double d = 4000; d < 60000; d += 250) {
+                const uint8_t s = glow_states(d, d + 1500, mid);
+                CHECK(s != 0 && !glow_outdated(s, d, d + 1500, mid) && !glow_outdated(s, d * 0.97, d * 0.97 + 1500, mid) && !glow_outdated(s, d * 1.03, d * 1.03 + 1500, mid));
+                if (glow_share(d + 1500, mid) > 0) CHECK(s & kGlowFar);
+                if (glow_share(d, mid) < 1) CHECK(s & kGlowNear);
+                for (double e = 4000; e < 60000; e += 500)  // the camera went on: a lamp is missed only after the piece was asked for again
+                    CHECK(glow_outdated(s, e, e + 1500, mid) || ((glow_share(e + 1500, mid) <= 0 || (s & kGlowFar)) && (glow_share(e, mid) >= 1 || (s & kGlowNear))));
             }
-            CHECK(glow(4500, 0.3f) == 1.0f);  // the lights of the nearer pieces have none: no edge between them
-            for (double d = 4500; d < 150000; d *= 1.05) CHECK(glow(d, (float)(1514 / d)) >= 1.0f && glow(d, (float)(1514 / d)) < 2.0f);
+            // The same lamps in both strengths, and what they come to at a distance is what a piece without them has.
+            FarView v;
+            v.x = 9000; v.y = 9500; v.z = -3000;
+            std::vector<LodLight> both, near_only, far_only;
+            v.states = kGlowNear | kGlowFar; far_lights(town, v, both);
+            v.states = kGlowNear; far_lights(town, v, near_only);
+            v.states = kGlowFar; far_lights(town, v, far_only);
+            bool same = both.size() == near_only.size() && both.size() == far_only.size();
+            for (size_t i = 0; same && i < both.size(); ++i)
+                same = std::fabs(both[i].cd / near_only[i].cd - 1) < 1e-3f && std::fabs(both[i].cd_far / far_only[i].cd - 1) < 1e-3f && near_only[i].cd_far == 0 && both[i].cd_far > both[i].cd;
+            CHECK(same);
+
+            // The file: at any glow and at any step of a dissolve every lamp is shown exactly once, in one strength; the
+            // share in the far strength follows the corners smoothly, and neighbours agree along their common edge.
+            LightFx fx;
+            fx.dusk_dataref = "t/dusk"; fx.night_dataref = "t/night"; fx.aim = false; fx.night_dim = 0.3f;
+            const char* names[4] = {"t/g0", "t/g1", "t/g2", "t/g3"};
+            for (int i = 0; i < 4; ++i) fx.glow_dataref[i] = names[i];
+            const float box[4] = {-6400, 6400, -6400, 6400};
+            for (int i = 0; i < 4; ++i) fx.box[i] = box[i];
+            CHECK(write_lights_fx("glow_test.obj", {{0, 1000000, both}}, fx));
+            struct Hide { float a, b; std::string ref; };
+            struct Lamp { float x, z, cd; std::vector<Hide> hide; };
+            std::vector<Lamp> lamps;
+            {
+                std::ifstream f("glow_test.obj");
+                std::string line;
+                std::vector<std::vector<Hide>> stack;
+                while (std::getline(f, line)) {
+                    std::istringstream is(line);
+                    std::string w, name;
+                    is >> w;
+                    if (w == "ANIM_begin") stack.push_back({});
+                    else if (w == "ANIM_end") stack.pop_back();
+                    else if (w == "ANIM_hide") { Hide h; is >> h.a >> h.b >> h.ref; stack.back().push_back(h); }
+                    else if (w == "LIGHT_PARAM") {
+                        Lamp l; float y, r, g, b;
+                        is >> name >> l.x >> y >> l.z >> r >> g >> b >> l.cd;
+                        for (auto& s : stack) l.hide.insert(l.hide.end(), s.begin(), s.end());
+                        lamps.push_back(l);
+                    }
+                }
+                CHECK(stack.empty());
+            }
+            std::remove("glow_test.obj");
+            auto shown = [&](float dusk, float night, const float* g) {
+                std::map<int64_t, std::pair<int, float>> on;
+                for (const Lamp& l : lamps) {
+                    bool hide = false;
+                    for (const Hide& h : l.hide) {
+                        const float x = h.ref == "t/dusk" ? dusk : h.ref == "t/night" ? night : g[h.ref[3] - '0'];
+                        hide = hide || (x >= h.a && x <= h.b);
+                    }
+                    if (!hide) { auto& o = on[((int64_t)std::lround(l.x * 10) << 32) ^ (uint32_t)std::lround(l.z * 10)]; ++o.first; o.second = l.cd; }
+                }
+                return on;
+            };
+            std::map<int64_t, int> places;
+            std::map<int64_t, float> weak;
+            for (const auto& l : both) { ++places[key(l)]; weak[key(l)] = l.cd; }
+            const float quarter[5][4] = {{0, 0, 0, 0}, {1, 1, 1, 1}, {0.5f, 0.5f, 0.5f, 0.5f}, {0, 1, 0, 1}, {0.25f, 0.5f, 0.75f, 1}};
+            for (const auto& g : quarter)
+                for (float night : {0.0f, 1.0f}) {
+                    auto all = shown(1, night, g);
+                    bool once = all.size() == places.size();
+                    for (const auto& [k, n] : all) once = once && n.first == places[k];
+                    CHECK(once);
+                    for (int s = 1; s < 4; ++s) {  // a new file coming in, an old one leaving
+                        auto in = shown(s / 4.0f, night, g), out = shown(kLeaving + s / 4.0f, night, g);
+                        bool one = in.size() + out.size() == places.size();
+                        for (const auto& [k, n] : in) one = one && !out.count(k);
+                        CHECK(one);
+                    }
+                }
+            auto share = [&](const float* g, float x0, float x1) {
+                size_t n = 0, far_on = 0;
+                for (const auto& [k, o] : shown(1, 0, g)) {
+                    const float x = (float)(int32_t)(k >> 32) / 10;  // (z's sign borrows at most one step: 0.1 m)
+                    if (x < x0 || x > x1) continue;
+                    ++n; far_on += o.second > 1.02f * weak[k];
+                }
+                return (double)far_on / n;
+            };
+            CHECK(share(quarter[0], -7000, 7000) == 0 && share(quarter[1], -7000, 7000) > 0.95);
+            CHECK(std::fabs(share(quarter[2], -7000, 7000) - 0.5) < 0.08);
+            const double w = share(quarter[3], -6400, -5400), m = share(quarter[3], -500, 500), e = share(quarter[3], 5400, 6400);  // west 0, east 1
+            CHECK(w < 0.12 && e > 0.85 && std::fabs(m - 0.5) < 0.12);
         }
         // Each quality step draws more than the one below.
         size_t n[4];

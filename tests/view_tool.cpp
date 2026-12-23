@@ -10,6 +10,7 @@
 //             [--radius KM] [--expo K] [--haze KM] [--csv FILE]
 //             [--no-ground] without the light X-Plane's lamps throw on the ground; [--wires FILE] power lines in front of the
 //             lights, one per line: any word, then lat lon lat lon...; [--no-pull] lights not drawn in front of them
+//             [--ground KM] where half of X-Plane's ground light is gone (else from the field of view); [--no-glow] nothing for it past there
 //             [--all] every lamp, whatever the distance; [--alpha MRAD] [--rows N] [--unhaze S] to try other settings
 #include "common/png_write.h"
 #include "look_sim.h"
@@ -60,6 +61,8 @@ struct Tile { int la = 0, lo = 0; std::vector<lamps::RoadLamp> l; std::vector<fl
 int main(int argc, char** argv) {
     std::string cache, root = "D:/SteamLibrary/steamapps/common/X-Plane 12", out, csv;
     bool from_root = false, draw_xp = true, draw_lg = true, ground_light = true, pull = true;
+    double ground_mid = 0;
+    uint8_t states = spike::kGlowNear | spike::kGlowFar;
     std::string wires;
     double alpha = -1, rows = -1, unhaze = 0.6;
     double pose[7] = {}, xp_edge = 21000, radius = 0, expo = 0, haze = 100000, power = 0.55, boost = 0.25, bright = 0.8;
@@ -80,6 +83,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-lg") draw_lg = false;
         else if (a == "--no-ground") ground_light = false;
         else if (a == "--no-pull") pull = false;
+        else if (a == "--no-glow") states = spike::kGlowNear;
+        else if (a == "--ground") ground_mid = std::atof(val()) * 1000;
         else if (a == "--wires") wires = val();
         else if (a == "--all") alpha = 0;
         else if (a == "--alpha") alpha = std::atof(val()) / 1000;
@@ -94,6 +99,7 @@ int main(int argc, char** argv) {
     }
     if (out.empty() || pose[6] <= 0 || (cache.empty() && !from_root)) { std::printf("usage: see the top of tests/view_tool.cpp\n"); return 2; }
     const double clat = pose[0], clon = pose[1], calt = pose[2];
+    if (ground_mid <= 0) ground_mid = spike::ground_light_mid(pose[6]);
     const double vis = spike::radii_for(calt, 0).vis, rad = radius > 0 ? std::min(radius, vis) : vis;
     if (alpha < 0) alpha = spike::quality_spec(q).alpha;
     if (rows < 0) rows = spike::quality_spec(q).rows;
@@ -194,9 +200,9 @@ int main(int argc, char** argv) {
         ++n_view[src];
         if (cf) std::fprintf(cf, "%d,%.1f,%.1f,%.0f,%.0f,%d,%.2f,%.2f,%.2f\n", src, sx, sy, d, cd, road, c[0], c[1], c[2]);
         double A = (src ? K_lg : K_xp * xp_fade(d)) * std::pow(cd / (d * d) / 2.2e-4, power);
+        if (cd > 11000) A *= std::pow(cd / 11000, 0.14);  // strong lamps come out brighter than that (docs/07 section 9)
         if (!src && ground_light) {  // on the ground under a lamp: measured on two pictures (docs/07 section 9)
-            const double t = std::clamp((d - 12000.0) / 3000.0, 0.0, 1.0);
-            A += K_lg * std::pow(0.8 * cd / (d * d) / 2.2e-4, power) * 2.5 * std::max(0.0, cam.z - p.z) / d * (1 - t * t * (3 - 2 * t)) * (road <= 1 ? 1.0 : 0.25);
+            A += K_lg * std::pow(0.8 * cd / (d * d) / 2.2e-4, power) * 2.5 * std::max(0.0, cam.z - p.z) / d * (1 - spike::glow_share(d, ground_mid)) * (road <= 1 ? 1.0 : 0.25);
         }
         double a[3];
         for (int k = 0; k < 3; ++k) a[k] = A * c[k] * haze_t(d, k);
@@ -225,7 +231,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    size_t held = 0, by_dist[5] = {};
+    size_t held = 0, by_dist[5] = {}, both = 0, both_view = 0;
     // ---- LumenGrid: the plugin's own rule for which lamps are drawn (spike::far_lights), on the lamps themselves
     if (draw_lg) {
         spike::FarView fv;
@@ -254,6 +260,8 @@ int main(int argc, char** argv) {
                     in.push_back(spike::lamp_light(l, x, y, z, g_xpl));
                 }
                 fv.pull = pull ? spike::pull_for(fv) : 0.0f;
+                fv.ground_mid = (float)ground_mid;
+                fv.states = states;
                 if (alpha > 0) spike::far_lights(in, fv, res); else { res = in; fv.pull = 0; }
                 const spike::Pos3 o2 = spike::pulled_origin({O.x, O.y, O.z}, {O.x + cv.x, O.y + cv.y, O.z + cv.z}, fv.pull);
                 held += res.size();
@@ -262,8 +270,11 @@ int main(int argc, char** argv) {
                     const geo::Vec3 d = q0 - fr.o;
                     const float c[3] = {l.r, l.g, l.b};
                     const size_t v0 = n_view[1];
-                    draw(1, {d.dot(fr.e), d.dot(fr.n), d.dot(fr.u)}, l.cd * (float)bright, c, l.road);
-                    const double k = 1.0 - fv.pull, dd = std::hypot(l.x / k - fv.x, l.y / k - fv.y, l.z / k - fv.z) / 1000;
+                    const double dl = std::hypot(l.x / (1.0 - fv.pull) - fv.x, l.y / (1.0 - fv.pull) - fv.y, l.z / (1.0 - fv.pull) - fv.z);
+                    const double cd = l.cd_far > 0 && spike::glow_share(dl, ground_mid) > spike::glow_on(l) ? l.cd_far : l.cd;  // the plugin's switch
+                    draw(1, {d.dot(fr.e), d.dot(fr.n), d.dot(fr.u)}, cd * bright, c, l.road);
+                    const double dd = dl / 1000;
+                    if (l.cd_far > 0 && dl > 0.45 * ground_mid && dl < 1.9 * ground_mid) { ++both; both_view += n_view[1] - v0; }
                     by_dist[dd < 10 ? 0 : dd < 21 ? 1 : dd < 40 ? 2 : dd < 80 ? 3 : 4] += n_view[1] - v0;
                 }
             }
@@ -272,7 +283,7 @@ int main(int argc, char** argv) {
     if (cf) std::fclose(cf);
     std::printf("X-Plane lamps in view %zu, LumenGrid held %zu, in view %zu; in view up to 10/21/40/80 km and beyond:", n_view[0], held, n_view[1]);
     for (size_t v : by_dist) std::printf(" %zu", v);
-    std::printf("\n");
+    std::printf("\nX-Plane's ground light half gone at %.1f km; lamps near there held in two strengths: %zu, in view %zu\n", ground_mid / 1000, both, both_view);
 
     // ---- picture: night background plus lights, filmic-ish curve, display gamma
     // Background: black ground near the aircraft, air glowing in the city's light further out, a sky that gets dark

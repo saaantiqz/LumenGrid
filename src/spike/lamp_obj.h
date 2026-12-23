@@ -56,6 +56,7 @@ struct LodLight {
     uint8_t road = 0, dir = 0, step = 255, gap = 255, block = 255;  // its street (lamps::RoadLamp); defaults: never left out
     uint8_t pal = 255;  // the region's own colour for this lamp (lamp_color), blended in with distance; 255: none
     uint8_t rnd = 0;    // the lamp's random number (switch-on order, night switch-off); used when step != 255
+    float cd_far = 0;   // its other strength, past X-Plane's light on the ground (far_look.h); 0: it has only cd
 };
 struct LodLevel { float near_m, far_m; std::vector<LodLight> lights; };
 // A piece's lights as kept in RAM (1.2: 16 bytes a light instead of 32, so the lamp data in RAM halves):
@@ -80,6 +81,8 @@ constexpr int kDuskGroups = 4;
 // value s/kDuskGroups. A new file coming in and the one it replaces so show each lamp once between them, at every step.
 constexpr float kLeaving = 2.0f;
 int dusk_group(const LodLight& l);
+// Two strengths (LodLight::cd_far): the far one shows where the piece's glow value is above this, else the near one.
+float glow_on(const LodLight& l);
 bool write_lod_lights_obj_dusk(const std::string& path, const std::vector<LodLevel>& levels, const char* dusk_dataref);
 
 // Night effects, all driven by per-instance datarefs (null = effect off):
@@ -107,6 +110,11 @@ struct LightFx {
     // hwy_off the share of motorway lamps (class 3) switched off.
     double lat0 = 0, lon0 = 0;
     float night_half = 1.0f, hwy_off = 0.0f;
+    // Lamps with two strengths: four values per piece, 0..1, one for each corner of its box (west, east, west, east; north
+    // first), say how far the change has come there. Each lamp follows one corner, the nearer the likelier, so from piece
+    // to piece and across each of them the change is smooth.
+    const char* glow_dataref[4] = {};
+    float box[4] = {-1, 1, -1, 1};  // west, east (x), north, south (z)
 };
 // Light classes (LodLight::cls): 0 street lamp, 1 traffic, 2 house light, 3 motorway lamp.
 constexpr uint8_t kClsStreet = 0, kClsTraffic = 1, kClsHouse = 2, kClsMotorway = 3;

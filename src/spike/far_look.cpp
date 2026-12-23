@@ -87,20 +87,36 @@ static inline Seen see(double dx, double dy, double dz, float alpha) {
 static inline float rows_at(double d, float rows) { return rows * (1.0f - 0.4f * smooth(14000.0f, 21000.0f, (float)d) * (1.0f - smooth(24000.0f, 48000.0f, (float)d))); }
 static inline float street_cos(const Seen& s, float th) { return s.sx * std::sin(th) - s.sz * std::cos(th); }
 
-// X-Plane's lamps also light the ground under them. From above, that light is most of what a side street shows, 2.5 x
-// the lamp itself seen straight from above and less the flatter one looks; it fades from 12 km and is gone at 15 km
-// (measured on two pictures from 8 and 11 km up). Seen flat, from 5,000 ft, a side street loses two thirds of its light
-// between 3 and 7 km. Our lamps make up for both, so a city glows the same near and far. 3.9, not 2.5: fewer of ours
-// are drawn there than X-Plane lights. Towards the horizon, where the streets run together, less.
-float glow(double d, float down) {
-    const float dm = (float)d;
-    const float ground = 3.9f * down * smooth(12000.0f, 15000.0f, dm);
-    const float flat = 0.5f * smooth(4600.0f, 8500.0f, dm) * std::max(0.0f, 1.0f - 1.5f * down);
-    return 1.0f + ground + flat * (1.0f - 0.6f * smooth(20000.0f, 60000.0f, dm));
+// Both measured on three pictures from 8 to 11 km up: with a view 72, 73 and 83 degrees wide the ground light is half gone
+// at 14.0, 13.5 and 12.35 km. That goes with the square root of the zoom, as if X-Plane weighed how large and how bright
+// a patch of light looks.
+double ground_light_mid(double hfov_deg) {
+    const double half = std::clamp(hfov_deg, 10.0, 150.0) * (3.14159265358979 / 360.0);
+    return std::clamp(13600.0 * std::sqrt(std::tan(0.6327) / std::tan(half)), 5000.0, 50000.0);  // 0.6327: half of 72.5 degrees
 }
-// By road class: main roads and motorways hardly change where the ground light ends, but have to stay the brighter ones.
-static const float kGlowByRoad[4] = {1.0f, 1.0f, 0.45f, 0.35f};
-constexpr float kDotPower = 0.55f;  // light of a dot on screen: intensity^0.55 (docs/07)
+constexpr float kGroundFull = 0.87f, kGroundGone = 1.13f;  // of that distance: all there / none left
+float glow_share(double d, double ground_mid) { return smooth(kGroundFull, kGroundGone, (float)(d / ground_mid)); }
+
+// Seen flat, a side street loses light even where the ground is lit, because houses and trees hide the ground.
+float glow_near(double d, float down) {
+    const float dm = (float)d;
+    return 1.0f + 0.5f * smooth(4600.0f, 8500.0f, dm) * std::max(0.0f, 1.0f - 1.5f * down) * (1.0f - 0.6f * smooth(20000.0f, 60000.0f, dm));
+}
+// The lit ground adds up to 2.5 x the lamp itself seen straight from above, less the flatter one looks.
+float glow_far(double d, float down) { return glow_near(d, down) + 2.7f * down * smooth(0.08f, 0.4f, down); }
+// By road class: main roads and motorways hardly change where the ground light ends.
+static const float kGlowByRoad[4] = {1.0f, 1.0f, 0.25f, 0.15f};
+// Intensity for a lamp that has to look `times` as bright. Measured on lamps made 7 x stronger; weak ones follow a power
+// of 0.55 (docs/07), these came out 1.7 x brighter than that.
+static inline float cd_for(float times) { return std::pow(times, 1.45f); }
+
+// Held long before it is needed (the camera covers 2 to 3 km until a lamp is missed), and asked for again a little later.
+uint8_t glow_states(double nearest, double farthest, double ground_mid) {
+    return (uint8_t)((nearest < 1.9 * ground_mid ? kGlowNear : 0) | (farthest > 0.45 * ground_mid ? kGlowFar : 0));
+}
+bool glow_outdated(uint8_t states, double nearest, double farthest, double ground_mid) {
+    return states && ((!(states & kGlowNear) && nearest < 1.4 * ground_mid) || (!(states & kGlowFar) && farthest > 0.65 * ground_mid));
+}
 
 float pull_for(const FarView& v) {
     const double r2 = v.x * v.x + v.z * v.z, d = std::sqrt(r2 + v.y * v.y), h = v.y + r2 / (2.0 * kEarthR);
@@ -122,8 +138,13 @@ void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<L
         const float rows = rows_at(s.d, v.rows);
         LodLight q = l;
         float others = 0;  // share of this lamp's light that is really that of streets left out beside it
-        if (l.step < 254 && (l.cls == kClsStreet || l.cls == kClsMotorway))  // not car parks: X-Plane has none there
-            q.cd *= std::pow(1.0f + kGlowByRoad[l.road & 3] * (glow(s.d, s.down) - 1.0f), 1.0f / kDotPower);
+        float stronger = 0;   // far strength / near strength, if the piece holds both
+        if (l.step < 254 && (l.cls == kClsStreet || l.cls == kClsMotorway)) {  // not car parks: X-Plane has none there
+            const float part = kGlowByRoad[l.road & 3];
+            const float a = cd_for(1.0f + part * (glow_near(s.d, s.down) - 1.0f)), b = cd_for(1.0f + part * (glow_far(s.d, s.down) - 1.0f));
+            if (v.states == (kGlowNear | kGlowFar)) { q.cd *= a; stronger = b / a; }
+            else q.cd *= v.states == kGlowNear ? a : v.states == kGlowFar ? b : a * std::pow(b / a, glow_share(s.d, v.ground_mid));
+        }
         // Real lamps: side street 1 : main road 2.2 : motorway 5 (lumens, docs/05). X-Plane's are 1 : 1.3 : 1.9, and ours
         // match those where they take over close by; the real ratio comes in over the distance.
         if (l.cls == kClsStreet || l.cls == kClsMotorway) q.cd *= 1.0f + (kRealByRoad[l.road & 3] - 1.0f) * smooth(6000.0f, 40000.0f, (float)s.d);
@@ -166,6 +187,7 @@ void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<L
             q.x *= k; q.y *= k; q.z *= k;
             q.cd *= k * k;
         }
+        q.cd_far = q.cd * stronger;
         out.push_back(q);
     }
 }
@@ -181,8 +203,11 @@ float view_change(const FarView& a, const FarView& b) {
         const float dr = std::max(0.0f, na.r - base) * na.on - std::max(0.0f, nb.r - base) * nb.on;
         sum += std::max(ds * ds, dr * dr);
     }
-    const float dg = 0.7f * std::log2(glow(sa.d, sa.down) / glow(sb.d, sb.down));
-    return std::max(std::sqrt(sum / 8), std::fabs(dg));
+    // A piece whose lamps should be 1.2 x brighter or dimmer by now: neighbours written at other times would show it.
+    // Its far strength counts a little before the line gets there, or it would come up wrong after a zoom.
+    const float past = glow_share(sb.d, b.ground_mid) > 0 ? 1.52f : sb.d > 0.6 * b.ground_mid ? 0.9f : 0.0f, near_side = glow_share(sb.d, b.ground_mid) < 1 ? 1.52f : 0.0f;
+    const float dg = std::max(past * std::fabs(std::log2(glow_far(sa.d, sa.down) / glow_far(sb.d, sb.down))), near_side * std::fabs(std::log2(glow_near(sa.d, sa.down) / glow_near(sb.d, sb.down))));
+    return std::max(std::sqrt(sum / 8), dg);
 }
 
 std::vector<LodLight> piece_lights(const PieceSrc& p) {
