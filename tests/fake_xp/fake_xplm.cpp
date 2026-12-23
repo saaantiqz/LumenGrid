@@ -225,6 +225,7 @@ void frame() {
             uint8_t* p = &g_fb[((size_t)y * W + x) * 4];
             const int g = y < H / 2 ? 40 + 50 * y / H : 90;
             p[0] = (uint8_t)(g * 7 / 10); p[1] = (uint8_t)(g * 8 / 10); p[2] = (uint8_t)g; p[3] = 255;
+            if (cfg.flat >= 0) { p[0] = (uint8_t)(cfg.flat >> 16); p[1] = (uint8_t)(cfg.flat >> 8); p[2] = (uint8_t)cfg.flat; }
         }
     const std::vector<Win*> order = g_wins;
     for (Win* w : order) {

@@ -14,6 +14,7 @@ struct Config {
     int sdk = 440, build = 124419;
     bool panel_graphics = true;
     bool gl_flipped = true;       // OpenGL pictures upside down with face culling on, as a Vulkan bridge may do it
+    int flat = -1;                // background: one colour (0xRRGGBB) instead of a night sky
     std::string plugin_path;      // what XPLMGetPluginInfo reports
     std::string system_path;
 };

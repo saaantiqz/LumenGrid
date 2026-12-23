@@ -95,6 +95,8 @@ endif()
 # ---- LumenGrid's windows: Dear ImGui (third_party) plus our own look; no X-Plane calls in this library ----
 add_library(lg_ui STATIC
   src/ui/ui_core.cpp
+  src/ui/kit.cpp
+  src/ui/settings_view.cpp
   third_party/imgui/imgui.cpp
   third_party/imgui/imgui_draw.cpp
   third_party/imgui/imgui_tables.cpp
@@ -140,13 +142,15 @@ add_executable(test_scenery tests/test_scenery.cpp)
 target_link_libraries(test_scenery PRIVATE lg_core)
 add_test(NAME scenery COMMAND test_scenery)
 # The windows, in a stand-in for X-Plane (tests/fake_xp): X-Plane's own drawing at three UI sizes, OpenGL, no font files.
-add_executable(test_ui tests/test_ui.cpp tests/fake_xp/fake_xplm.cpp src/uitest/ui_test.cpp src/ui/xp_window.cpp src/ui/gl_min.cpp)
-target_include_directories(test_ui PRIVATE src tests)
-target_link_libraries(test_ui PRIVATE lg_ui lg_core)
-target_include_directories(test_ui PRIVATE "${XPLANE_SDK}/CHeaders/XPLM" "${XPLANE_SDK}/CHeaders/Widgets")
-target_compile_definitions(test_ui PRIVATE XPLM=1 XPWIDGETS=1 XPLM200=1 XPLM210=1 XPLM300=1 XPLM301=1 XPLM302=1 XPLM303=1 XPLM400=1 XPLM410=1 XPLM420=1
+add_library(fake_xp STATIC tests/fake_xp/fake_xplm.cpp src/ui/xp_window.cpp src/ui/gl_min.cpp)
+target_include_directories(fake_xp PUBLIC src tests "${XPLANE_SDK}/CHeaders/XPLM" "${XPLANE_SDK}/CHeaders/Widgets")
+target_compile_definitions(fake_xp PUBLIC XPLM=1 XPWIDGETS=1 XPLM200=1 XPLM210=1 XPLM300=1 XPLM301=1 XPLM302=1 XPLM303=1 XPLM400=1 XPLM410=1 XPLM420=1
   $<$<BOOL:${WIN32}>:IBM=1> $<$<BOOL:${APPLE}>:APL=1> $<$<NOT:$<OR:$<BOOL:${WIN32}>,$<BOOL:${APPLE}>>>:LIN=1>)
-target_link_libraries(test_ui PRIVATE ${CMAKE_DL_LIBS})
+target_link_libraries(fake_xp PUBLIC lg_ui lg_core ${CMAKE_DL_LIBS})
+add_executable(test_ui tests/test_ui.cpp src/uitest/ui_test.cpp)
+target_link_libraries(test_ui PRIVATE fake_xp)
+add_executable(ui_pictures tests/ui_pictures.cpp)
+target_link_libraries(ui_pictures PRIVATE fake_xp)
 add_dependencies(test_ui LumenGridUITest)
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/ui_pics")
 foreach(v "1.0;panel" "1.25;panel" "2.0;panel" "1.0;nofont")
