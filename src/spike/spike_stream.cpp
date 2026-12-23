@@ -3124,7 +3124,9 @@ int info_icon_cb(XPWidgetMessage msg, XPWidgetID id, intptr_t, intptr_t) {
     int l, t, r, b;
     XPGetWidgetGeometry(id, &l, &t, &r, &b);
     bool hot = g_tip_shown >= 0 && g_tips[g_tip_shown].icon == id;
-    // A small dark badge with a white "i" (X-Plane's own UI drawing: OpenGL shapes do not show in X-Plane 12).
+    // A small dark badge with a white "i" drawn with X-Plane's own UI calls. (OpenGL shapes do show in
+    // X-Plane 12, but X-Plane leaves face culling on and draws upside down: a shape needs glDisable(GL_CULL_FACE), or
+    // it is skipped. Seen on 2026-12-23 with the UI test plugin's "OpenGL check".)
     const int n = hot ? 4 : 3;
     for (int k = 0; k < n; ++k) XPLMDrawTranslucentDarkBox(l, t, r, b);
     float col[3] = {1, 1, 1};
