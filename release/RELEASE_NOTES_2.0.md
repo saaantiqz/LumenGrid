@@ -13,7 +13,9 @@
 - The Quality setting now sets how many far streets are drawn.
 
 **Same picture, much less work for X-Plane**
-- Lights that fall on the same pixel of your screen are drawn once, by one real lamp. Over Los Angeles that is 64 to 79 % fewer lights on screen on Ultra than earlier 2.0 test versions, with the same look; it follows your screen size and zoom.
+- Lights that fall on the same pixel of your screen are drawn once, by one real lamp. Over Los Angeles that is 64 to 79 % fewer lights on screen on Ultra than earlier 2.0 test versions, with the same look (with a calm camera; 30 to 54 % while it swings); it follows your screen size and zoom.
+- Moving an outside camera costs hardly more than keeping it still, and the city keeps its look when you stop.
+- With a drawing distance set by hand, streets at its edge no longer switch off as soon as the camera moves back a little.
 - Lights behind hills are not drawn. On the ground at an airport, lamps you cannot see are left out one by one.
 - Medium and Low are clearly lighter than High and still show real streets.
 - Fewer small freezes: nothing is changed while X-Plane loads scenery, and the work is spread over more frames.

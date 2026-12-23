@@ -42,9 +42,8 @@ for about where the camera is. A lean file made for "now" and used for 45 s of f
 ahead; a file with the lamps for 60 s ahead was up to 1.6 times too bright. [C] So the way a file is for is shortened until the lamps
 wanted at both ends differ by no more than the old build allowed anyway (`same_look`), and the lamps are those for its middle.
 
-The lean file is good for places around the camera (3 % of the distance) and that far ahead along the flight path. When the camera leaves them,
-zooms in or swings around, the piece shows its wide file at once, and gets a new lean file when the camera is calm. So a fast swing looks
-like before.
+The lean file is written for places around the camera (3 % of the distance) and that far ahead along the flight path. What happens when an
+outside camera swings: see "When the camera moves" at the end.
 
 **Hills.** A worker works out the skyline seen from the camera: how high the ground reaches in 1,440 directions. A piece that is behind it as a whole
 is not shown, but stays loaded. When in doubt it counts as in sight. It is looked at from the camera and from where it will be in 4 s,
@@ -115,7 +114,7 @@ The picture [C]: total light −0.3 to −2.9 %, half of all blocks of the pictu
 camera turns by a quarter of a pixel (Los Angeles 5.0–6.0 levels against 4.1–4.3; elsewhere about that or less). The worst single block is 1.6–19.4 levels off.
 
 In flight [C]: New York 600 m 246,497 → 132,804, Los Angeles 2,500 m 319,878 → 178,855, cockpit along the coast 147,746 → 55,940. In fast
-swings the wide files are shown, so there it costs what it did.
+swings the wide files are shown; what that costs: "When the camera moves" at the end.
 
 **Memory** [M, whole test program, shot 1 on a second visit]: 533 â†’ 462 MB. Two loops of 380 km: 402 MB in use after the first, 407 after the second at the same
 place (134 more files loaded then), 309 and 318 at the far end: nothing piles up.
@@ -147,3 +146,33 @@ average and 6â€“10 at worst, as before.
 - Files in steady low flight over a dense city: 60–100 a second, as before (cockpit along the coast 8–19). They are written by a worker, not in the frame.
   Fewer would need lamps chosen by X-Plane while it draws, which the public SDK cannot do for the cheap kind of light.
 - Not tested: VR, Mac and Linux in the simulator. What the new build does to the frame rate in X-Plane itself is an estimate until it is flown.
+
+## When the camera moves (after the first flight, 2026-12-23)
+**What went wrong** [M, the user's log and pictures]. The first version of all this saved lights only while the camera was calm. As soon as an outside view
+moved, every piece went back to its wide file: 1.1 to 1.3 million lights held on Ultra instead of 365,000 to 480,000, 20 to 25 ms more for each frame. On
+Low the two files even look different (326,000 lights against 73,000 joined ones), so the city changed its look seconds after every move. The report before
+that flight gave the calm numbers without saying so.
+
+**Now**
+- A lean file stays on screen while the camera moves by itself, up to 15 % of the distance beside its place or 1.5 times higher or lower, until the next
+  one is there. Those furthest off are written first. In flight the strict limits stay: there a piece that keeps an old file gets up to 1.7 times too bright.
+- Fast swings leave these places before a new file is loaded, so no lean file is asked for that would last less than 2 s. For them the wide file is lighter:
+  lamps that share a spot from **every** place the camera may swing to are one light. High and Ultra 1.2 pixels, Medium 1.5, Low 1.8.
+- With a distance set by hand its edge runs through the city and moves with the camera. What is on screen stays up to 1.2 times that distance.
+- The main thread never waits for a worker: jobs are handed over, and results taken, when the list is free, else in the next frame. The user's log had frames
+  of 53 to 1,030 ms in our code without one X-Plane call. A low-priority worker that holds the list while all cores are busy explains them, but that is
+  not proven: such a frame now logs which part took the time and how much of it the processor worked.
+
+| Lights on screen, view like the user's (400 m/s, 5,600 m) [C] | still | swinging | still again |
+|---|---|---|---|
+| Ultra, locked look | 645,596 | 545,228 to 624,603 | 545,228 |
+| Ultra, first version | 287,635 | 407,683 to 480,283 | 267,521 |
+| Ultra, now | 287,642 | 251,541 to 284,590 | 248,608 |
+| Low (50 km), first version | 87,573 | 178,918 to 184,692 | 85,702 |
+| Low (50 km), now | 87,577 | 82,345 to 85,813 | 82,634 |
+
+Swings of 3 and 9 km/s and up and down, against the locked look: 30 to 47 % fewer on screen, held 460,000 to 860,000 instead of 750,000 to 1,250,000.
+Difference of the pictures 3.8 to 4.9 levels, where a quarter of a pixel gives 3.8 to 4.5. The change when the camera stops: Low 8.7 levels before, 3.0 now
+(a quarter of a pixel: 4.3); Ultra 4.0 before, 1.1 now. Guard: `flight_e` fails with the first version's rules.
+Not measured yet: the time per frame of this version in X-Plane. In the user's flight even 73,000 to 92,000 lights left 35 to 72 ms of CPU, so most of that
+is X-Plane and other plugins.
