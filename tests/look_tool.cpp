@@ -160,6 +160,7 @@ int main(int argc, char** argv) {
         fake::cfg.system_path = std::string(argv[2]) + "/";
         fake::cfg.lat0 = g_lat0; fake::cfg.lon0 = g_lon0;
         fake::cfg.load_frames = 1;
+        fake::cfg.create_us = 130;
         fake::begin();
         fake::set("sim/graphics/scenery/sun_pitch_degrees", -79); fake::set("sim/graphics/scenery/percent_lights_on", 1);
         fake::set("sim/time/local_time_sec", 23 * 3600 + 50 * 60); fake::set("sim/graphics/view/visibility_effective_m", 100000);

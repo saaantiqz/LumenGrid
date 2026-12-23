@@ -507,6 +507,7 @@ XPLMInstanceRef XPLMCreateInstance(XPLMObjectRef o, const char** refs) {
     ++instances; ++calls.create;
     static int blocked = -1;  // the first of a frame waits, the others go through: so it was in every slow frame of a real flight
     if (cfg.create_blocks_ms > 0 && blocked != g_cycle) blocked = g_cycle, std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(cfg.create_blocks_ms));
+    if (cfg.create_us > 0) for (const auto t = std::chrono::steady_clock::now(); std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count() < cfg.create_us;) {}
     Inst* i = new Inst;
     i->p.obj = o;
     while (refs[i->n]) i->refs.push_back(refs[i->n++]);

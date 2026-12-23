@@ -25,6 +25,7 @@ struct Config {
     int load_frames = 0;          // frames until an object asked for is loaded (0: at once), then 8 a frame
     int loads_a_frame = 8;        // at most this many of them finish in one frame
     double create_blocks_ms = 0;  // while X-Plane loads scenery, making the first instance of a frame holds it this long
+    double create_us = 0;         // making an instance takes this long (in X-Plane 96-187 us on average, in real flights' logs)
     bool read_objects = false;    // read the lights of every object that is loaded, for each_light()
 };
 extern Config cfg;

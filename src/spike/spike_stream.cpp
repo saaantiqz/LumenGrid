@@ -292,12 +292,15 @@ size_t g_fx_clean = 0;   // live cells checked in a row with nothing to update (
 // number of switches a frame may make follows what the calls have cost lately.
 constexpr int kSwitchesPerFrame = 48;
 constexpr double kXpBlockUs = 2000.0;  // a single call this slow: X-Plane is busy
-constexpr double kXpFrameUs = 2500.0;  // all object calls of one frame
+constexpr double kXpFrameUs = 2500.0;  // all object calls of one frame,
+constexpr double kXpSeenUs = 4000.0;   // and while pieces on screen are waiting (a fast swing of an outside view)
 int g_switch_budget = 0;
 int g_switch_denied = 0;    // switches put off this frame (budget): the picture is not settled yet
 int g_seen_denied = 0, g_seen_first = 0;  // of those, pieces the camera sees or that show nothing: this frame and the last
 double g_xp_frame_us = 0;   // this frame's object calls
-double g_xp_cost_us = 10;   // recent cost of one call: rises at once, falls slowly
+double g_xp_limit_us = kXpFrameUs;  // and how long they may take
+double g_xp_make_us = 130;  // what making an instance costs lately; after one that blocked, at once more. (The other calls cost next to
+                            // nothing: with all of them in it, hundreds of moves hid what a new instance costs, and 48 a frame took 7 ms)
 bool g_xp_busy = false;     // this frame: no more switches
 // While X-Plane loads scenery, making one instance held it for 0.1 to 3.5 s (2.0 test flights, five times in one of them).
 // It says when it loads, so nothing is changed then but what somebody would miss: pieces that show nothing, and those whose
@@ -335,9 +338,8 @@ void xp_note(int k, double t0) {
     const double us = qpc_us() - t0;
     for (XpStat* s : {&g_xps[k], &g_xpf[k]}) { ++s->n; s->us += us; s->max = std::max(s->max, us); if (us > kXpBlockUs) ++s->slow; }
     g_xp_frame_us += us;
-    const double u = std::min(us, 5000.0);
-    g_xp_cost_us = u > g_xp_cost_us ? 0.5 * (g_xp_cost_us + u) : 0.98 * g_xp_cost_us + 0.02 * u;
-    if (us > kXpBlockUs || g_xp_frame_us > kXpFrameUs) g_xp_busy = true;
+    if (k == 0) g_xp_make_us += (std::min(us, 5000.0) - g_xp_make_us) * (us > kXpBlockUs ? 0.5 : 0.05);
+    if (us > kXpBlockUs || g_xp_frame_us > g_xp_limit_us) g_xp_busy = true;
     if (us > kStallUs) {
         ++g_hold.stalls;
         if (g_hold.loading) ++g_hold.stalls_loading;
@@ -354,14 +356,15 @@ XPLMInstanceRef xp_create(XPLMObjectRef o, const char** drefs) { const double t 
 void xp_destroy(XPLMInstanceRef i) { const double t = qpc_us(); XPLMDestroyInstance(i); xp_note(1, t); }
 void xp_pos(XPLMInstanceRef i, const XPLMDrawInfoDouble_t* p, const float* fx) { const double t = qpc_us(); XPLMInstanceSetPositionDouble(i, p, fx); xp_note(2, t); }
 void xp_unload(XPLMObjectRef o) { const double t = qpc_us(); XPLMUnloadObject(o); xp_note(3, t); }
-// Switches this frame may make: what ~2.5 ms of calls buys at the recent cost (a switch is ~2 calls), 1..48.
+// Switches this frame may make: what g_xp_limit_us buys at the recent cost, 1..48.
 int xp_switch_allowance() {
     if (g_xp_busy || g_hold.on || qpc_us() < g_hold.quiet_until) return 0;
     if (g_hold.loading) return kHeldChanges;
-    return std::clamp((int)(kXpFrameUs / std::max(10.0, 2.0 * g_xp_cost_us)), 1, kSwitchesPerFrame);
+    return std::clamp((int)(g_xp_limit_us / (10 + g_xp_make_us)), 1, kSwitchesPerFrame);
 }
 void xp_frame_start() {
     g_xp_frame_us = 0;
+    g_xp_limit_us = g_seen_denied > 0 ? kXpSeenUs : kXpFrameUs;
     g_xp_busy = false;
     for (XpStat& s : g_xpf) s = XpStat{};
 }
@@ -444,6 +447,7 @@ struct SkyWork {
     spike::Skyline sky[2];
     struct Piece { int cell; uint32_t gen; double south, west, size; float top; uint8_t hid; };  // hid: 0 in sight, 1 just hidden, 2 with room to spare
     std::vector<Piece> pieces;
+    std::vector<uint32_t> changed;  // those whose `hid` is not what it was
     uint8_t hidden(const Piece& p) const {
         for (const double spare : {kSkySpare, kSkySpareStay}) {
             bool hid = true;
@@ -451,6 +455,11 @@ struct SkyWork {
             if (hid) return spare == kSkySpare ? 2 : 1;
         }
         return 0;
+    }
+    void look() {
+        for (int k = 0; k < n; ++k) sky[k].look(tiles, eye[k].lat, eye[k].lon, eye[k].h, far_m);
+        for (size_t i = 0; i < pieces.size(); ++i)
+            if (const uint8_t h = hidden(pieces[i]); h != pieces[i].hid) { pieces[i].hid = h; changed.push_back((uint32_t)i); }
     }
 };
 // A look at what the ground hides, lamp by lamp, from everywhere near the camera (tick_cut).
@@ -974,7 +983,8 @@ void worker_main(int id) {
                 if (best < 0 || g_jobs[i].prio < g_jobs[best].prio) best = i;
             }
             j = std::move(g_jobs[best]);
-            g_jobs.erase(g_jobs.begin() + best);
+            if (best + 1 < (int)g_jobs.size()) g_jobs[best] = std::move(g_jobs.back());  // (the order of the list means nothing)
+            g_jobs.pop_back();
             ++g_jobs_running;
         }
         const double tj = qpc_us();
@@ -984,10 +994,7 @@ void worker_main(int id) {
             case J_WRITE: job_write(j); break;
             case J_DELETE_DIR: delete_dir(j.path); j.ok = true; break;
             case J_FREE: j.trash.reset(); break;
-            case J_SKY:
-                for (int k = 0; k < j.sky->n; ++k) j.sky->sky[k].look(j.sky->tiles, j.sky->eye[k].lat, j.sky->eye[k].lon, j.sky->eye[k].h, j.sky->far_m);
-                for (SkyWork::Piece& p : j.sky->pieces) p.hid = j.sky->hidden(p);
-                break;
+            case J_SKY: j.sky->look(); break;
             case J_CUT: j.look->look(); break;
             case kJobTypes: break;
         }
@@ -1662,7 +1669,8 @@ uint32_t g_hills_ver = 1;       // goes up when ground was added
 std::shared_ptr<const SkyWork> g_sky;
 bool g_sky_busy = false;
 int g_sky_new = 0;              // pieces not looked at before that may be looked at here this frame
-std::vector<int> g_sky_cells;   // pieces the walk asked about: each look goes through all of them
+std::vector<SkyWork::Piece> g_sky_pieces;  // pieces the walk asked about: each look goes through all of them (and has them meanwhile;
+                                           // those asked about for the first time wait here for the next)
 SkyWork::Piece sky_piece(int ci) {
     const Cell& c = g_cells[ci];
     const double n = 1 << c.level;
@@ -1679,19 +1687,26 @@ bool behind_hill(int ci) {
         if (!g_sky || g_sync_load || g_sky_new <= 0) return false;
         --g_sky_new;
         c.sky = true;
-        g_sky_cells.push_back(ci);
-        sky_result(c, g_sky->hidden(sky_piece(ci)));
+        SkyWork::Piece p = sky_piece(ci);
+        p.hid = g_sky->hidden(p);
+        sky_result(c, p.hid);
+        g_sky_pieces.push_back(p);
     }
+    if (c.hill == kBack && c.cur >= 0) c.hill = kInSight;
     if (c.hill == kMaybe && g_walk_t - c.hill_t > kSkyHideS * 1e6 && g_stir < 20) c.hill = kBehind;
     return c.hill == kBehind && !g_sync_load;
 }
-void take_sky(std::shared_ptr<const SkyWork> w) {
+void take_sky(std::shared_ptr<SkyWork> w) {
     g_sky_busy = false;
-    for (const SkyWork::Piece& p : w->pieces) {
+    for (const uint32_t i : w->changed) {  // (going through all of them, thousands, was up to 3 ms)
+        const SkyWork::Piece& p = w->pieces[i];
         Cell& c = g_cells[p.cell];
         if (c.alive && c.gen == p.gen) sky_result(c, p.hid);
     }
-    g_sky = std::move(w);
+    w->pieces.insert(w->pieces.end(), g_sky_pieces.begin(), g_sky_pieces.end());
+    g_sky_pieces = std::move(w->pieces);
+    w->pieces.clear();
+    g_trash.push_back(std::exchange(g_sky, std::move(w)));  // (megabytes: a worker frees them)
 }
 // Asks for a new look at the ground whenever the camera has moved.
 void tick_sky(double now) {
@@ -1726,15 +1741,19 @@ void tick_sky(double now) {
         e.h += up;
         w->n = 2;
     }
-    size_t m2 = 0;
-    for (int ci : g_sky_cells) {
-        Cell& c = g_cells[ci];
-        if (!c.alive || !c.sky) continue;
-        if (now - c.sky_t > 2e6) { c.sky = false; c.hill = kInSight; continue; }  // not asked about any more
-        g_sky_cells[m2++] = ci;
-        w->pieces.push_back(sky_piece(ci));
+    // Those nobody asks about any more go, an eighth of them looked at each time.
+    static size_t cursor = 0;
+    for (size_t k = g_sky_pieces.size() / 8 + 1; k > 0 && !g_sky_pieces.empty(); --k) {
+        SkyWork::Piece& p = g_sky_pieces[cursor % g_sky_pieces.size()];
+        Cell& c = g_cells[p.cell];
+        const bool same = c.alive && c.gen == p.gen;
+        if (same && now - c.sky_t < 2e6) { ++cursor; continue; }
+        if (same) { c.sky = false; c.hill = kInSight; }
+        p = g_sky_pieces.back();
+        g_sky_pieces.pop_back();
     }
-    g_sky_cells.resize(m2);
+    w->pieces = std::move(g_sky_pieces);
+    g_sky_pieces.clear();
     Job j;
     j.type = J_SKY;
     j.prio = -1;
@@ -1791,7 +1810,7 @@ void take_cut(std::shared_ptr<const CutWork> w) {
         Cell& c = g_cells[p.cell];
         if (p.worth && c.alive && c.gen == p.gen && c.lean) c.lean->cut_new = w->ver;
     }
-    g_cut = std::move(w);
+    g_trash.push_back(std::exchange(g_cut, std::move(w)));
 }
 bool cut_usable() { return g_cut && cut_off() < 0.9; }
 // Would a new lean file of this piece leave lamps out that the one it has does not?
@@ -2147,7 +2166,7 @@ void deactivate(Node& n) {
 // the rest wait a frame and keep showing what they show, so nothing goes dark or doubles meanwhile.
 constexpr double kStaggerM = 25000.0;  // tiles further than this are walked every 4th frame
 constexpr double kWalkM = 15.0;          // so are nearer ones with nothing to do, until the camera has moved this far
-constexpr double kWalkBudgetUs = 4000.0;
+constexpr double kWalkBudgetUs = 1500.0;   // the walk itself
 constexpr double kJoinS = 8.0;
 // May this piece change now? What the camera sees goes first, and what shows nothing yet: while some of it had to wait in the
 // last frame, the rest waits. (After a jump of the camera, hundreds of pieces behind it used up what X-Plane can take.)
@@ -2347,7 +2366,7 @@ void select_lamps() {
     int swaps_left = g_sync_load ? (1 << 30) : 1;  // tile replacements taking over: one per frame
     int ti = 0;
     for (auto& [k, t] : g_tiles) {
-        if (!g_sync_load && qpc_us() - t_sel0 > kWalkBudgetUs) g_switch_budget = 0;  // over time: all keep what they show
+        if (!g_sync_load && qpc_us() - t_sel0 > kWalkBudgetUs + g_xp_limit_us) g_switch_budget = 0;  // over time: all keep what they show
         if (t.repl && swaps_left > 0 && try_swap(t)) --swaps_left;
         if (t.state != T_READY || !t.tree || t.revealing) continue;
         // Far tiles change slowly: each is walked every 4th frame (in turn). So are near ones with nothing left to do, until
