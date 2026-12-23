@@ -119,6 +119,36 @@ void icon(ImDrawList* dl, Fonts& f, Icon i, ImVec2 c, float size, float stroke, 
     dl->AddImage(atlas->TexRef, p, ImVec2(p.x + cell, p.y + cell), r.uv0, r.uv1, color);
 }
 
+void film_grain(ImDrawList* dl, Fonts& f, ImVec2 a, ImVec2 b) {
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    constexpr int n = 128;
+    ImFontAtlasRect r;
+    if (f.grain < 0) {
+        f.grain = atlas->AddCustomRect(n, n);
+        if (f.grain < 0 || !atlas->GetCustomRect(f.grain, &r)) return;
+        unsigned seed = 0x1D872B41;
+        auto rnd = [&] { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return (seed >> 8) / 16777216.0f; };
+        for (int y = 0; y < n; ++y) {
+            unsigned char* o = (unsigned char*)atlas->TexData->GetPixelsAt(r.x, r.y + y);
+            for (int x = 0; x < n; ++x) {
+                const float v = (rnd() + rnd() + rnd()) / 1.5f - 1;  // -1..1, mostly near 0: lighter or darker
+                const unsigned char alpha = (unsigned char)std::lround(std::fabs(v) * (v > 0 ? 12 : 50));
+                if (atlas->TexData->BytesPerPixel == 1) { o[x] = v > 0 ? alpha : 0; continue; }
+                o[4 * x] = o[4 * x + 1] = o[4 * x + 2] = v > 0 ? 255 : 0;
+                o[4 * x + 3] = alpha;
+            }
+        }
+        ImFontAtlasTextureBlockQueueUpload(atlas, atlas->TexData, r.x, r.y, n, n);
+    }
+    if (!atlas->GetCustomRect(f.grain, &r)) return;
+    const float du = (r.uv1.x - r.uv0.x) / n, dv = (r.uv1.y - r.uv0.y) / n;
+    for (float y = a.y; y < b.y; y += n)
+        for (float x = a.x; x < b.x; x += n) {
+            const float w = std::min<float>(n, b.x - x), h = std::min<float>(n, b.y - y);
+            dl->AddImage(atlas->TexRef, {x, y}, {x + w, y + h}, r.uv0, {r.uv0.x + du * w, r.uv0.y + dv * h});
+        }
+}
+
 void text(ImDrawList* dl, const Fonts& f, Weight w, float px, ImVec2 pos, ImU32 color, const char* s) {
     dl->AddText(f.face[w], px, ImVec2(std::round(pos.x), std::round(pos.y)), color, s);
 }

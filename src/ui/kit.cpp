@@ -57,6 +57,22 @@ bool wheel_for(ImGuiID me, bool hovered) {
     return true;
 }
 
+// Recolours what was drawn since `from` (in white): a..b between two points; keeps the soft edges.
+void shade(ImDrawList* dl, int from, ImVec2 p, ImVec2 q, ImU32 a, ImU32 b) {
+    const float dx = q.x - p.x, dy = q.y - p.y, l2 = std::max(1e-3f, dx * dx + dy * dy);
+    for (int i = from; i < dl->VtxBuffer.Size; ++i) {
+        ImDrawVert& v = dl->VtxBuffer[i];
+        const ImU32 c = mix(a, b, std::clamp(((v.pos.x - p.x) * dx + (v.pos.y - p.y) * dy) / l2, 0.0f, 1.0f));
+        const ImU32 alpha = ((c >> IM_COL32_A_SHIFT) * (v.col >> IM_COL32_A_SHIFT) + 127) / 255;
+        v.col = (c & ~IM_COL32_A_MASK) | alpha << IM_COL32_A_SHIFT;
+    }
+}
+void amber_fill(Ui& u, Rect r, float radius, float x_end) {  // deeper on the left, lighter towards x_end
+    const int from = u.dl->VtxBuffer.Size;
+    box(u, r, radius, IM_COL32_WHITE);
+    shade(u.dl, from, {r.x0, 0}, {x_end, 0}, IM_COL32(0xE8, 0x9C, 0x35, 255), IM_COL32(0xFA, 0xCB, 0x80, 255));
+}
+
 }  // namespace
 
 ImU32 mix(ImU32 a, ImU32 b, float t) {
@@ -120,10 +136,59 @@ void box(Ui& u, Rect r, float radius, ImU32 color, ImU32 border) {
     u.dl->AddRectFilled({r.x0, r.y0}, {r.x1, r.y1}, color, u.P(radius));
     if (border) u.dl->AddRect({r.x0, r.y0}, {r.x1, r.y1}, border, u.P(radius), std::max(1.0f, std::floor(u.s)));
 }
+void card(Ui& u, Rect r) {
+    box(u, r, 10, col::kGlass);
+    const int from = u.dl->VtxBuffer.Size;
+    u.dl->AddRect({r.x0, r.y0}, {r.x1, r.y1}, IM_COL32_WHITE, u.P(10), std::max(1.0f, std::floor(u.s)));
+    shade(u.dl, from, {0, r.y0}, {0, r.y0 + std::min(r.h(), u.P(70))}, IM_COL32(0xFF, 0xD2, 0x96, 44), IM_COL32(0xFF, 0xE8, 0xCC, 12));
+}
+void title(Ui& u, float em, float x, float cy, const char* s) {
+    const int from = u.dl->VtxBuffer.Size;
+    label(u, kBold, em, x, cy, IM_COL32_WHITE, s);
+    const float w = width(u, kBold, em, s);
+    shade(u.dl, from, {x + w * 0.25f, 0}, {x + w, 0}, col::kText, col::kCream);
+}
+void backdrop(Ui& u, float side) {
+    const float W = u.size.x, H = u.size.y, r = u.P(12);
+    u.dl->AddRectFilled({0, 0}, {side, H}, col::kSidebar, r, ImDrawFlags_RoundTopLeft | ImDrawFlags_RoundBottomLeft);
+    u.dl->AddRectFilled({side, 0}, {W, H}, col::kMain, r, ImDrawFlags_RoundTopRight | ImDrawFlags_RoundBottomRight);
+    // The glow, strongest just outside the bottom right corner. A net of coloured points; its rows get shorter in the
+    // round corners, so nothing sticks out.
+    constexpr int kCols = 28, kRows = 20, kCorner = 6;
+    float ys[kRows + 2 * kCorner + 1];
+    int rows = 0;
+    for (int i = 0; i < kCorner; ++i) ys[rows++] = r * i / kCorner;
+    for (int i = 0; i <= kRows; ++i) ys[rows++] = r + (H - 2 * r) * i / kRows;
+    for (int i = 1; i <= kCorner; ++i) ys[rows++] = H - r + r * i / kCorner;
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+    u.dl->PrimReserve((rows - 1) * kCols * 6, rows * (kCols + 1));
+    const ImDrawIdx base = (ImDrawIdx)u.dl->_VtxCurrentIdx;
+    for (int j = 0; j < rows; ++j) {
+        const float y = ys[j], d = std::max(0.0f, std::max(r - y, y - (H - r)));
+        const float inset = r - std::sqrt(std::max(0.0f, r * r - d * d));
+        for (int i = 0; i <= kCols; ++i) {
+            const float x = inset + (W - 2 * inset) * i / kCols;
+            const float ex = (x / W - 1.02f) / 0.42f, ey = (y / H - 1.08f) / 0.50f;
+            u.dl->PrimWriteVtx({x, y}, uv, IM_COL32(0xB0, 0x70, 0x2A, (int)std::lround(std::max(0.0f, 156 * std::exp(-(ex * ex + ey * ey)) - 6))));
+        }
+    }
+    for (int j = 0; j + 1 < rows; ++j)
+        for (int i = 0; i < kCols; ++i) {
+            const int a = base + j * (kCols + 1) + i, b = a + kCols + 1;
+            for (int k : {a, a + 1, b + 1, a, b + 1, b}) u.dl->PrimWriteIdx((ImDrawIdx)k);
+        }
+    film_grain(u.dl, *u.fonts, {r, 0}, {W - r, r});
+    film_grain(u.dl, *u.fonts, {0, r}, {W, H - r});
+    film_grain(u.dl, *u.fonts, {r, H - r}, {W - r, H});
+    // Thin edge, amber towards the glow.
+    const int from = u.dl->VtxBuffer.Size;
+    u.dl->AddRect({0, 0}, {W, H}, IM_COL32_WHITE, r, std::max(1.0f, std::floor(u.s)));
+    shade(u.dl, from, {W * 0.25f, 0}, {W, H * 0.6f}, IM_COL32(0xFF, 0xF0, 0xE0, 18), IM_COL32(0xF5, 0xB1, 0x4C, 120));
+}
 bool button(Ui& u, const char* id, Rect r, const char* t, bool enabled, Icon ic) {
     const Hit h = hit(u, id, r, enabled);
-    ImU32 bg = mix(col::kButton, col::kButtonHot, fade(id, h.hovered && !h.held));
-    if (h.held) bg = IM_COL32(0x2F, 0x2F, 0x2F, 255);
+    ImU32 bg = mix(col::kGlassButton, col::kGlassHot, fade(id, h.hovered && !h.held));
+    if (h.held) bg = col::kGlass;
     const ImU32 fg = enabled ? col::kText : IM_COL32(0x6A, 0x6A, 0x6A, 255);
     box(u, r, 8, bg);
     const float tw = width(u, kSemiBold, 13, t), iw = ic == Icon::kCount ? 0 : u.P(24);
@@ -135,7 +200,7 @@ bool button(Ui& u, const char* id, Rect r, const char* t, bool enabled, Icon ic)
 bool icon_button(Ui& u, const char* id, Rect r, Icon ic, float size, ImU32 color) {
     const Hit h = hit(u, id, r);
     const float t = fade(id, h.hovered);
-    if (t > 0) box(u, r, 8, (h.held ? col::kButton : col::kCard) & ~IM_COL32_A_MASK | (ImU32)std::lround(255 * t) << IM_COL32_A_SHIFT);
+    if (t > 0) box(u, r, 8, mix(col::kNoGlass, h.held ? col::kGlassHot : col::kGlassButton, t));
     line_icon(u, ic, r.cx(), r.cy(), size, mix(color, col::kText, t));
     return h.clicked;
 }
@@ -152,7 +217,7 @@ bool toggle(Ui& u, const char* id, float x1, float cy, bool& on) {
     return h.clicked;
 }
 bool segments(Ui& u, const char* id, Rect r, const char* const* names, int n, int& sel) {
-    box(u, r, 8, col::kMain);
+    box(u, r, 8, IM_COL32(0, 0, 0, 80));
     const float gap = u.P(3), w = (r.w() - gap * 2) / n;
     bool changed = false;
     for (int i = 0; i < n; ++i) {
@@ -164,7 +229,7 @@ bool segments(Ui& u, const char* id, Rect r, const char* const* names, int n, in
         const float hot = fade(b, h.hovered || h.held);
         std::snprintf(b, sizeof b, "%s/%d/on", id, i);
         const float t = fade(b, sel == i);
-        if (t > 0) box(u, c, 6, mix(col::kMain, col::kButton, t));
+        if (t > 0) box(u, c, 6, mix(col::kNoGlass, col::kGlassHot, t));
         label(u, sel == i ? kSemiBold : kMedium, 13, c.cx(), c.cy(), mix(mix(col::kMenuText, col::kText, hot), col::kText, t), names[i], 0.5f);
     }
     return changed;
@@ -174,7 +239,7 @@ bool nav_item(Ui& u, const char* id, Rect r, Icon ic, const char* t, bool select
     char b[80];
     std::snprintf(b, sizeof b, "%s/on", id);
     const float hot = fade(id, h.hovered), on = fade(b, selected);
-    if (std::max(hot * 0.5f, on) > 0) box(u, r, 8, mix(col::kSidebar, h.held ? col::kButton : col::kCard, std::max(hot * 0.6f, on)));
+    if (std::max(hot * 0.5f, on) > 0) box(u, r, 8, mix(col::kNoGlass, h.held ? col::kGlassHot : IM_COL32(0xFF, 0xF6, 0xEA, 20), std::max(hot * 0.6f, on)));
     const float k = std::max(on, hot * 0.7f);
     line_icon(u, ic, r.x0 + u.P(21), r.cy(), 18, mix(col::kIcon, col::kText, k));
     label(u, selected ? kSemiBold : kMedium, 13, r.x0 + u.P(42), r.cy(), mix(col::kMenuText, col::kText, k), t);
@@ -193,8 +258,8 @@ bool slider(Ui& u, const char* id, Rect r, int& v, int lo, int hi, int def) {
     v = std::clamp(v, lo, hi);
     const float x = a + (b - a) * (float)(v - lo) / (float)(hi - lo), cy = r.cy(), t = u.P(4) / 2;
     const float hot = fade(id, h.hovered || h.held);
-    box(u, {r.x0, cy - t, r.x1, cy + t}, 2, IM_COL32(0x42, 0x42, 0x42, 255));
-    box(u, {r.x0, cy - t, x, cy + t}, 2, col::kAmber);
+    box(u, {r.x0, cy - t, r.x1, cy + t}, 2, IM_COL32(0xFF, 0xF6, 0xEA, 38));
+    amber_fill(u, {r.x0, cy - t, x, cy + t}, 2, r.x1);
     if (hot > 0) u.dl->AddCircleFilled({x, cy}, knob + u.P(5) * hot, IM_COL32(255, 255, 255, (int)(28 * hot)), 32);
     u.dl->AddCircleFilled({x, cy}, knob, col::kText, 32);
     return v != before;
@@ -213,22 +278,22 @@ void draw_tip(Ui& u) {
     if (t <= 0 || !shown) { shown = nullptr; return; }
     ImDrawList* keep = u.dl;
     u.dl = ImGui::GetForegroundDrawList();
-    const float pad = u.P(12), w = std::min(u.P(320), u.size.x - u.P(32));
+    const float pad = u.P(12), w = std::min(u.P(340), u.size.x - u.P(32));
     const float h = paragraph(u, kRegular, 12, 0, 0, w - 2 * pad, 0, shown, false) + 2 * pad;
     float x = std::clamp(at.cx() - w / 2, u.P(16), u.size.x - u.P(16) - w), y = at.y1 + u.P(6);
     if (y + h > u.size.y - u.P(16)) y = at.y0 - u.P(6) - h;  // no room below: above it
     y = std::max(y, u.P(8));
     auto a = [&](ImU32 c) { return (c & ~IM_COL32_A_MASK) | (ImU32)std::lround(255 * t) << IM_COL32_A_SHIFT; };
     x = std::round(x);
-    box(u, {x, y, x + w, y + h}, 8, a(col::kPopup), a(IM_COL32(0x3A, 0x3A, 0x3A, 255)));
+    box(u, {x, y, x + w, y + h}, 8, a(col::kPopup), a(IM_COL32(0x4A, 0x42, 0x38, 255)));
     paragraph(u, kRegular, 12, x + pad, y + pad, w - 2 * pad, a(IM_COL32(0xD0, 0xD0, 0xD0, 255)), shown);
     u.dl = keep;
 }
 void progress(Ui& u, Rect r, float t) {
     const float rad = r.h() / 2 / u.s;
-    box(u, r, rad, IM_COL32(0x42, 0x42, 0x42, 255));
+    box(u, r, rad, IM_COL32(0xFF, 0xF6, 0xEA, 38));
     t = std::clamp(t, 0.0f, 1.0f);
-    if (t > 0) box(u, {r.x0, r.y0, r.x0 + std::max(r.h(), std::round(r.w() * t)), r.y1}, rad, col::kAmber);
+    if (t > 0) amber_fill(u, {r.x0, r.y0, r.x0 + std::max(r.h(), std::round(r.w() * t)), r.y1}, rad, r.x1);
 }
 float row(Ui& u, const char* id, Rect card, float y, float ctl_w, const char* name, const char* desc, const char* tip, bool draw) {
     const float pad = u.P(20), x = card.x0 + pad, tw = card.w() - 2 * pad - u.P(ctl_w) - u.P(24);

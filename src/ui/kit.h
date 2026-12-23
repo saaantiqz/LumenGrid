@@ -45,7 +45,9 @@ void line_icon(Ui& u, Icon i, float cx, float cy, float size, ImU32 color);
 struct Hit { bool clicked, hovered, held; };
 Hit hit(Ui& u, const char* id, Rect r, bool enabled = true);
 void box(Ui& u, Rect r, float radius, ImU32 color, ImU32 border = 0);
-enum class Look { kButton, kGhost };  // kGhost: no background until the mouse is over it
+void card(Ui& u, Rect r);                                                                  // glass with a thin warm light on its top edge
+void title(Ui& u, float em, float x, float cy, const char* s);                              // bold, white fading to cream
+void backdrop(Ui& u, float side);                                                           // the whole window: two greys, amber glow, grain, edge
 bool button(Ui& u, const char* id, Rect r, const char* text, bool enabled = true, Icon ic = Icon::kCount);
 bool icon_button(Ui& u, const char* id, Rect r, Icon ic, float size = 18, ImU32 color = col::kIcon);
 bool toggle(Ui& u, const char* id, float x1, float cy, bool& on);  // right edge at x1

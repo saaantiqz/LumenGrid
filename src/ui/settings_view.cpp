@@ -37,7 +37,7 @@ std::string short_status(const Model& m) {
 void sidebar(Ui& u, View& v, Model& m, Actions& a) {
     const float L = u.P(16), R = u.P(kSide - 16), H = u.size.y;
     lumengrid_icon(u.dl, {u.P(24), u.P(36) - u.P(22) / 2}, u.P(22));
-    label(u, kBold, 17, u.P(56), u.P(36), col::kText, "LumenGrid");
+    title(u, 17, u.P(56), u.P(36), "LumenGrid");
     icon_button(u, "more", {R - u.P(32), u.P(20), R, u.P(52)}, Icon::kEllipsis);
 
     float y = u.P(72);
@@ -50,7 +50,7 @@ void sidebar(Ui& u, View& v, Model& m, Actions& a) {
 
     // From the bottom up: lamps card, what's new card; the presets get the room in between.
     const Rect lamps{L, H - u.P(16 + 60), R, H - u.P(16)};
-    box(u, lamps, 10, col::kCard);
+    card(u, lamps);
     label(u, kSemiBold, 13, lamps.x0 + u.P(16), lamps.y0 + u.P(21), col::kText, m.on ? "Lamps on" : "Lamps off");
     const std::string st = short_status(m);
     label(u, kRegular, 12, lamps.x0 + u.P(16), lamps.y0 + u.P(41), col::kDim, st.c_str());
@@ -58,7 +58,7 @@ void sidebar(Ui& u, View& v, Model& m, Actions& a) {
     float bottom = lamps.y0 - u.P(12);
     if (!m.news_title.empty()) {
         const Rect c{L, bottom - u.P(112), R, bottom};
-        box(u, c, 10, col::kCard);
+        card(u, c);
         label(u, kSemiBold, 13, c.x0 + u.P(16), c.y0 + u.P(22), col::kText, m.news_title.c_str());
         label(u, kRegular, 12, c.x0 + u.P(16), c.y0 + u.P(43), col::kDim, m.news_line.c_str());
         const Hit h = hit(u, "news_x", {c.x1 - u.P(36), c.y0 + u.P(8), c.x1 - u.P(8), c.y0 + u.P(36)});
@@ -82,7 +82,7 @@ void sidebar(Ui& u, View& v, Model& m, Actions& a) {
         const Rect r{L, y, R, y + rh};
         const Hit h = hit(u, id, r);
         const float hot = fade(id, h.hovered);
-        if (hot > 0) box(u, r, 8, mix(col::kSidebar, h.held ? col::kButton : col::kCard, hot * 0.6f));
+        if (hot > 0) box(u, r, 8, mix(col::kNoGlass, h.held ? col::kGlassHot : col::kGlassButton, hot * 0.7f));
         line_icon(u, ic, r.x0 + u.P(21), r.cy(), 14, on ? col::kText : IM_COL32(0x5A, 0x5A, 0x5A, 255));
         u.dl->PushClipRect({r.x0, r.y0}, {r.x1 - u.P(12), r.y1}, true);
         label(u, kMedium, 13, r.x0 + u.P(42), r.cy(), mix(col::kMenuText, col::kText, std::max(on ? 1.0f : 0.0f, hot * 0.7f)), t);
@@ -109,7 +109,7 @@ void sidebar(Ui& u, View& v, Model& m, Actions& a) {
 // ---- pages: each draws from `y` down and returns where it ends ----
 struct Area { float x0, x1; };  // of the cards
 
-void divider(Ui& u, const Rect& c, float y) { u.dl->AddRectFilled({c.x0 + u.P(20), y}, {c.x1 - u.P(20), y + std::max(1.0f, std::floor(u.s))}, IM_COL32(0x32, 0x32, 0x32, 255)); }
+void divider(Ui& u, const Rect& c, float y) { u.dl->AddRectFilled({c.x0 + u.P(20), y}, {c.x1 - u.P(20), y + std::max(1.0f, std::floor(u.s))}, IM_COL32(0xFF, 0xF0, 0xE0, 14)); }
 
 struct SliderRow { const char* id; const char* name; const char* desc; const char* tip; int* v; int lo, hi, def; const char* unit; float w = 188; };
 constexpr float kValue = 60;
@@ -134,7 +134,7 @@ float overview(Ui& u, View&, Model& m, Actions& a, Area ar, float y) {
     const bool loading = m.on && (!m.ready || m.areas_done < m.areas);
     const float notes = (m.guard_fps > 0 ? 1.0f : 0) + (m.dimmed > 0 ? 1.0f : 0);
     Rect c{ar.x0, y, ar.x1, y + u.P(134) + (notes > 0 ? u.P(20) + notes * u.P(24) : 0)};
-    box(u, c, 10, col::kCard);
+    card(u, c);
     char b[120];
     if (!m.on) std::snprintf(b, sizeof b, "Lamps are off");
     else if (!m.ready) std::snprintf(b, sizeof b, "Reading the scenery library and airports");
@@ -175,14 +175,14 @@ float overview(Ui& u, View&, Model& m, Actions& a, Area ar, float y) {
     const float hh = row(u, "preset", {ar.x0, 0, ar.x1, 0}, 0, ctl, "", d0, nullptr, false), qh = row(u, "quality", {ar.x0, 0, ar.x1, 0}, 0, ctl, "", d1, nullptr, false);
     const float bh = slider_row(u, {ar.x0, 0, ar.x1, 0}, 0, br, a, false);
     c = {ar.x0, y, ar.x1, y + hh + qh + bh + u.P(8)};
-    box(u, c, 10, col::kCard);
+    card(u, c);
     ry += u.P(4);
     row(u, "preset", c, ry, ctl, "Preset", d0, nullptr);
     {
         const float x1 = c.x1 - u.P(20), cy = std::round(ry + hh / 2);
         const Rect r{x1 - u.P(ctl), cy - u.P(18), x1, cy + u.P(18)};
         const Hit h = hit(u, "preset_open", r);
-        box(u, r, 8, mix(col::kButton, col::kButtonHot, fade("preset_open", h.hovered)));
+        box(u, r, 8, mix(col::kGlassButton, col::kGlassHot, fade("preset_open", h.hovered)));
         label(u, kMedium, 13, r.x0 + u.P(14), cy, col::kText, preset_name(m).c_str());
         if (m.modified) label(u, kRegular, 12, r.x1 - u.P(36), cy, col::kMenuText, "Modified", 1);
         line_icon(u, Icon::kChevronDown, r.x1 - u.P(20), cy, 16, col::kMenuText);
@@ -200,7 +200,7 @@ float overview(Ui& u, View&, Model& m, Actions& a, Area ar, float y) {
     const char* ud = "Asks GitHub once. Nothing about you is sent.";
     const char* ut = "When X-Plane starts, LumenGrid asks GitHub once whether a newer version is out, and shows a small notice if there is. Nothing about you or your PC is sent.";
     c = {ar.x0, y, ar.x1, y + row(u, "update", {ar.x0, 0, ar.x1, 0}, 0, 60, un, ud, ut, false)};
-    box(u, c, 10, col::kCard);
+    card(u, c);
     row(u, "update", c, y, 60, un, ud, ut);
     if (toggle(u, "update", c.x1 - u.P(20), std::round(c.cy()), m.update_check)) a.update_check = true;
     return c.y1;
@@ -210,7 +210,7 @@ float rows_card(Ui& u, Area ar, float y, const SliderRow* r, int n, Actions& a) 
     float h = u.P(8);
     for (int i = 0; i < n; ++i) h += slider_row(u, {ar.x0, 0, ar.x1, 0}, 0, r[i], a, false);
     const Rect c{ar.x0, y, ar.x1, y + h};
-    box(u, c, 10, col::kCard);
+    card(u, c);
     y += u.P(4);
     for (int i = 0; i < n; ++i) {
         if (i) divider(u, c, y);
@@ -241,7 +241,7 @@ float lights(Ui& u, View&, Model& m, Actions& a, Area ar, float y) {
 
 float coming(Ui& u, Area ar, float y) {
     const Rect c{ar.x0, y, ar.x1, y + u.P(64)};
-    box(u, c, 10, col::kCard);
+    card(u, c);
     label(u, kRegular, 12, c.x0 + u.P(20), c.cy(), col::kDim, "This page comes in the next step.");
     return c.y1;
 }
@@ -257,7 +257,7 @@ void toast(Ui& u, const Model& m) {
     auto a = [&](ImU32 c) { return (c & ~IM_COL32_A_MASK) | (ImU32)std::lround(255 * t) << IM_COL32_A_SHIFT; };
     const float w = u.P(44) + width(u, kMedium, 13, s) + u.P(16), x1 = u.size.x - u.P(24), y1 = u.size.y - u.P(20) + u.P(6) * (1 - t);
     const Rect r{std::round(x1 - w), std::round(y1 - u.P(40)), x1, std::round(y1)};
-    box(u, r, 10, a(col::kButton), a(IM_COL32(0x44, 0x44, 0x44, 255)));
+    box(u, r, 10, a(IM_COL32(0x33, 0x2E, 0x28, 255)), a(IM_COL32(0x5A, 0x4C, 0x3A, 255)));
     const ImVec2 c{r.x0 + u.P(24), r.cy()};
     if (shown == Model::kApplying) {
         const float t0 = (float)std::fmod(ImGui::GetTime() * 5.0, 6.2831853);
@@ -281,8 +281,7 @@ Actions draw_settings(Ui& u, View& v, Model& m) {
     u.dl = ImGui::GetWindowDrawList();
     u.tip = nullptr;
     const float side = u.P(kSide), W = u.size.x, H = u.size.y;
-    u.dl->AddRectFilled({0, 0}, {side, H}, col::kSidebar, u.P(12), ImDrawFlags_RoundTopLeft | ImDrawFlags_RoundBottomLeft);
-    u.dl->AddRectFilled({side, 0}, {W, H}, col::kMain, u.P(12), ImDrawFlags_RoundTopRight | ImDrawFlags_RoundBottomRight);
+    backdrop(u, side);
 
     // The top strip moves the window; the buttons on it come after, so they win.
     ImGui::SetNextItemAllowOverlap();
@@ -293,7 +292,7 @@ Actions draw_settings(Ui& u, View& v, Model& m) {
     sidebar(u, v, m, a);
 
     const int p = (int)v.page;
-    label(u, kBold, 20, side + u.P(32), u.P(36), col::kText, kPages[p].name);
+    title(u, 20, side + u.P(32), u.P(36), kPages[p].name);
     label(u, kRegular, 12, side + u.P(32), u.P(61), col::kDim, kPages[p].line);
 
     // The page, scrolled by hand: smooth, with a slim bar.
