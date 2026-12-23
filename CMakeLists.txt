@@ -62,6 +62,7 @@ add_library(lg_core STATIC
   src/scenery/scenery.cpp
   src/scenery/airports.cpp
   src/lamps/placer.cpp
+  src/lamps/streets.cpp
 )
 target_include_directories(lg_core PUBLIC src)
 target_link_libraries(lg_core PUBLIC Threads::Threads)

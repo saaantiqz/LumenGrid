@@ -16,15 +16,17 @@ namespace lg::spike {
 
 namespace {
 constexpr char kMagic[4] = {'L', 'G', 'T', 'C'};
-constexpr uint32_t kFormat = 1;
+constexpr uint32_t kFormat = 2;
 #pragma pack(push, 1)
 struct PackedLamp {
     int32_t dlat, dlon;  // 1e-7 degree from the tile's south-west corner
     float ground, head;
-    uint8_t kind, color, level, far_only;
+    uint8_t kind, color, level;
+    uint8_t far_road;  // bit 0: far_only, bits 1-2: road class
+    uint8_t dir, step, gap, block;
 };
 #pragma pack(pop)
-static_assert(sizeof(PackedLamp) == 20, "packed lamp");
+static_assert(sizeof(PackedLamp) == 24, "packed lamp");
 
 bool put(FILE* f, const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; }
 bool get(FILE* f, void* p, size_t n) { return std::fread(p, 1, n, f) == n; }
@@ -86,7 +88,7 @@ bool cache_save(const std::string& path, const std::string& key, int lat, int lo
     for (size_t i = 0; ok && i < n; ++i) {
         const auto& l = lamps[i];
         buf.push_back({(int32_t)std::lround((l.lat - lat) * 1e7), (int32_t)std::lround((l.lon - lon) * 1e7), ground[i], l.head_m, l.kind, l.color,
-                       l.level, l.far_only});
+                       l.level, (uint8_t)((l.far_only ? 1 : 0) | (l.road & 3) << 1), l.dir, l.step, l.gap, l.block});
         if (buf.size() == 65536 || i + 1 == n) {
             ok = put(f, buf.data(), buf.size() * sizeof(PackedLamp));
             buf.clear();
@@ -142,7 +144,12 @@ bool cache_load(const std::string& path, const std::string& key, int lat, int lo
             l.kind = p.kind;
             l.color = p.color;
             l.level = p.level;
-            l.far_only = p.far_only;
+            l.far_only = p.far_road & 1;
+            l.road = (p.far_road >> 1) & 3;
+            l.dir = p.dir;
+            l.step = p.step;
+            l.gap = p.gap;
+            l.block = p.block;
             t.ground[(size_t)i] = p.ground;
         }
     }

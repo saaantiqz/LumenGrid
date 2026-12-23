@@ -276,7 +276,8 @@ int main() {
         std::vector<lg::lamps::RoadLamp> ls;
         std::vector<float> gr;
         for (int i = 0; i < 1000; ++i) {
-            ls.push_back({50 + i * 0.000731, 8 + i * 0.000977, 8.5f + (i % 3), (uint8_t)(i % 8), (uint8_t)(i % 4), (uint8_t)(i % 4), (uint8_t)(i & 1)});
+            ls.push_back({50 + i * 0.000731, 8 + i * 0.000977, 8.5f + (i % 3), (uint8_t)(i % 8), (uint8_t)(i % 4), (uint8_t)(i % 4), (uint8_t)(i & 1),
+                          (uint8_t)(i % 4), (uint8_t)(i * 7), (uint8_t)(i % 13), (uint8_t)(i * 3), (uint8_t)(i * 5)});
             gr.push_back(100.25f + i);
         }
         CHECK(cache_file_name(50, 8, "key A") != cache_file_name(50, 8, "key B") && cache_file_name(50, 8, "k").rfind("+50+008_", 0) == 0);
@@ -289,7 +290,8 @@ int main() {
         for (int i = 0; i < 1000; ++i) {
             worst = std::max({worst, std::fabs(t.lamps[i].lat - ls[i].lat), std::fabs(t.lamps[i].lon - ls[i].lon)});
             same = same && t.ground[i] == gr[i] && t.lamps[i].head_m == ls[i].head_m && t.lamps[i].kind == ls[i].kind && t.lamps[i].color == ls[i].color &&
-                   t.lamps[i].level == ls[i].level && t.lamps[i].far_only == ls[i].far_only;
+                   t.lamps[i].level == ls[i].level && t.lamps[i].far_only == ls[i].far_only && t.lamps[i].road == ls[i].road &&
+                   t.lamps[i].dir == ls[i].dir && t.lamps[i].step == ls[i].step && t.lamps[i].gap == ls[i].gap && t.lamps[i].block == ls[i].block;
         }
         CHECK(same && worst < 1e-7);  // ~1 cm
         CHECK(!cache_load(path, "key B", 50, 8, t, &why) && why == "other settings or scenery");

@@ -2,6 +2,7 @@
 // LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 // Unit tests: DSF network reader (synthetic file), .net lamp-rule parser, lamp placer, noise equalisation.
 #include "lamps/placer.h"
+#include "lamps/streets.h"
 #include "scenery/airports.h"
 #include "scenery/dsf.h"
 #include "scenery/netdef.h"
@@ -334,6 +335,56 @@ int main(int argc, char** argv) {
         o3.clear();
         lamps::place_lamps(vil, [](double, double) { return true; }, o3, s3, nullptr, {}, &bm);
         CHECK(count(o3, true) >= 5);
+
+        // Streets put together from their pieces (lamps/streets.h): a 3 x 3 km town, a side street every 100 m east-west
+        // and every 200 m north-south, one of them (the middle one) a main road; every piece ends at a junction.
+        scen::TileNetworks town = vil;
+        auto two = std::make_shared<scen::NetDef>(*withcars);
+        town.defs = {withcars, two};
+        two->types[701].cls = scen::ROAD_MAIN;
+        town.dsf.net_defs.push_back("main.net");
+        town.dsf.pts.clear();
+        town.dsf.chains.clear();
+        const double la0 = 48.30, lo0 = 11.30, dla = 100 / 110574.0, dlo = 100 / (111320.0 * std::cos(48.3 * 0.017453292519943295));
+        auto piece = [&](int x0, int y0, int x1, int y1, uint32_t def) {
+            scen::Chain c = vil.dsf.chains[0];
+            c.def = def; c.first = (uint32_t)town.dsf.pts.size(); c.count = 2;
+            town.dsf.pts.push_back({lo0 + x0 * dlo, la0 + y0 * dla});
+            town.dsf.pts.push_back({lo0 + x1 * dlo, la0 + y1 * dla});
+            town.dsf.chains.push_back(c);
+        };
+        for (int y = 0; y <= 30; ++y)
+            for (int x = 0; x < 30; x += 2) (x & 2) ? piece(x + 2, y, x, y, y == 15) : piece(x, y, x + 2, y, y == 15);  // every other piece runs backwards
+        const size_t ew = town.dsf.chains.size();
+        for (int x = 0; x <= 30; x += 2) for (int y = 0; y < 30; ++y) piece(x, y, x, y + 1, 0);
+        lamps::Streets st = lamps::find_streets(town);
+        CHECK(st.length.size() == 31 + 16);  // straight on through every junction: whole streets
+        for (float L : st.length) CHECK(std::fabs(L - 3000) < 30);
+        bool ends_meet = true;
+        for (size_t i = 0; i + 1 < ew; ++i)
+            if (st.part[i].street == st.part[i + 1].street) ends_meet = ends_meet && std::fabs(std::fabs(st.part[i].from - st.part[i + 1].from) - 200) < 3;
+        CHECK(ends_meet);
+        // Ranking: the main road stands far from the next one as important; side streets get very different ranks
+        // (so they go one after the other), and none ranks closer than the streets really are.
+        const auto& main = st.part[15 * 15];
+        float lo_gap = 1e9f, hi_gap = 0;
+        for (const auto& p : st.part) {
+            CHECK(p.gap >= p.block);
+            if (p.street != main.street) { lo_gap = std::min(lo_gap, lamps::gap_m(p.gap)); hi_gap = std::max(hi_gap, lamps::gap_m(p.gap)); }
+        }
+        CHECK(lamps::gap_m(main.gap) > 900 && lo_gap < 150 && hi_gap > 3 * lo_gap);
+        // Lamps: numbered so that each fuller set holds the sparser one, evenly along every street.
+        auto bt = lamps::built_map({town});
+        o3.clear();
+        lamps::place_lamps(town, [](double, double) { return true; }, o3, s3, nullptr, notraffic, &bt);
+        size_t at[14] = {}, street_lamps = 0;
+        for (const auto& l : o3) if (l.kind < lamps::kKindHeadlights) { ++street_lamps; for (int k = 0; k <= l.step && k < 14; ++k) ++at[k]; }
+        CHECK(street_lamps > 1500);
+        for (int k = 2; k <= 5; ++k) CHECK(at[k + 1] > at[k] * 0.35 && at[k + 1] < at[k] * 0.68);  // each step about half
+        CHECK(at[10] < at[2] / 60);  // and they really do get few: no street keeps a lamp for ever
+        bool dirs = true;
+        for (const auto& l : o3) if (l.kind < lamps::kKindHeadlights) dirs = dirs && (std::min<int>(l.dir, 256 - l.dir) <= 1 || std::abs((int)l.dir - 128) <= 1);
+        CHECK(dirs);  // north-south or east-west, as the streets run
     }
 
     // --- airport ground from apt.dat: a boundary polygon and a runway; the second copy of the same airport

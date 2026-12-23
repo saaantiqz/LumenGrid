@@ -15,7 +15,7 @@
 
 namespace lg::sim {
 
-// A lamp cache file (.lgc, format 1: spike/tile_cache.cpp) read without checking its key: for looking at what a
+// A lamp cache file (.lgc, format 2, or 1 from before 1.3: spike/tile_cache.cpp) read without checking its key: for looking at what a
 // flight showed, whatever the settings were then.
 inline bool load_lgc(const std::string& path, int lat, int lon, std::vector<lamps::RoadLamp>& lamps_out, std::vector<float>& ground) {
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -25,7 +25,7 @@ inline bool load_lgc(const std::string& path, int lat, int lon, std::vector<lamp
     char magic[4];
     uint32_t fmt = 0, len = 0, nd = 0;
     std::string s;
-    if (!get(magic, 4) || std::memcmp(magic, "LGTC", 4) || !get(&fmt, 4) || fmt != 1 || !get(&len, 4) || len > (1u << 20)) return false;
+    if (!get(magic, 4) || std::memcmp(magic, "LGTC", 4) || !get(&fmt, 4) || (fmt != 1 && fmt != 2) || !get(&len, 4) || len > (1u << 20)) return false;
     s.resize(len);
     if (!get(&s[0], len) || !get(&nd, 4) || nd > 100000) return false;
     for (uint32_t i = 0; i < nd; ++i) {
@@ -37,11 +37,11 @@ inline bool load_lgc(const std::string& path, int lat, int lon, std::vector<lamp
     uint64_t n = 0;
     if (!get(&road_km, 8) || !get(&n, 8) || n > 50000000ull) return false;
 #pragma pack(push, 1)
-    struct P { int32_t dlat, dlon; float ground, head; uint8_t kind, color, level, far_only; };
+    struct P { int32_t dlat, dlon; float ground, head; uint8_t kind, color, level, far_road, dir, step, gap, block; };
 #pragma pack(pop)
-    std::vector<P> buf((size_t)n);
-    if (n && !get(buf.data(), (size_t)n * sizeof(P))) return false;
-    for (const P& p : buf) {
+    for (uint64_t i = 0; i < n; ++i) {
+        P p{};
+        if (!get(&p, fmt == 1 ? 20 : sizeof(P))) return false;
         lamps::RoadLamp l{};
         l.lat = lat + p.dlat * 1e-7;
         l.lon = lon + p.dlon * 1e-7;
@@ -49,7 +49,9 @@ inline bool load_lgc(const std::string& path, int lat, int lon, std::vector<lamp
         l.kind = p.kind;
         l.color = p.color;
         l.level = p.level;
-        l.far_only = p.far_only;
+        l.far_only = p.far_road & 1;
+        l.road = (p.far_road >> 1) & 3;
+        l.dir = p.dir; l.step = p.step; l.gap = p.gap; l.block = p.block;
         lamps_out.push_back(l);
         ground.push_back(p.ground);
     }

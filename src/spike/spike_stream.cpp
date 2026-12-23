@@ -364,7 +364,7 @@ std::string hex64(uint64_t v) { char b[20]; std::snprintf(b, sizeof b, "%016llx"
 std::string tile_cache_key(const TileWork& w, bool probe) {
     if (!g_airports_ready || g_scen_fp.empty() || g_apt_fp.empty()) return "";  // the flag first: it publishes the strings
     char b[256];
-    std::snprintf(b, sizeof b, "LumenGrid %s lamps 3|X-Plane %d|tile %+03d%+04d|probe %d|motorway %d country %d traffic %.3f houses %.3f extras %.3f|",
+    std::snprintf(b, sizeof b, "LumenGrid %s lamps 4|X-Plane %d|tile %+03d%+04d|probe %d|motorway %d country %d traffic %.3f houses %.3f extras %.3f|",
                   kVersion, g_xp_ver, w.lat, w.lon, probe ? 1 : 0, w.opt.motorway, w.opt.country, w.opt.traffic, w.opt.houses, w.opt.extras);
     std::string k = b;
     for (const auto& z : w.zones) { std::snprintf(b, sizeof b, "off %.5f %.5f %.0f|", z.lat, z.lon, z.r_m); k += b; }

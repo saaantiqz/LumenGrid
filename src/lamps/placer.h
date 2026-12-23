@@ -19,6 +19,11 @@ struct RoadLamp {
     uint8_t color;     // 0 HPS, 1 LED 3000 K, 2 LED 4000 K, 3 LED cool 5000-5700 K
     uint8_t level;     // 0..3 brightness variant
     uint8_t far_only;  // 1 = not drawn in the nearest band (X-Plane draws its own cars and buildings up close)
+    // Its street (lamps/streets.h): what decides from how far away it is still drawn.
+    uint8_t road = 0;    // scen::RoadClass
+    uint8_t dir = 0;     // bearing of the street, 0-255 = 0-180 degrees
+    uint8_t step = 0;    // place in the every-2nd, 4th, 8th... numbering along the street
+    uint8_t gap = 0, block = 0;  // distance between streets at least as important, and between all streets (gap_code)
 };
 // Light kinds beyond scen::LampKind (street lamps 0-2): far traffic and roadside commercial lighting.
 // Also: house and window light in built-up areas, and high-mast lighting at motorway junctions.

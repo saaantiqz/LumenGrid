@@ -2,6 +2,8 @@
 // LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #include "lamps/placer.h"
 
+#include "lamps/streets.h"
+
 #include <cstdio>
 #include <cstring>
 
@@ -330,7 +332,11 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                 if (bm.at(lat + i * kCellDeg, lon + j * kCellDeg) >= kNearBuiltKm) return true;
         return false;
     };
-    for (const scen::Chain& c : tn.dsf.chains) {
+    const Streets streets = find_streets(tn);
+    const size_t first_lamp = out.size();
+    std::vector<LampSpot> spots;  // where each lamp added here is along its street
+    for (size_t ci = 0; ci < tn.dsf.chains.size(); ++ci) {
+        const scen::Chain& c = tn.dsf.chains[ci];
         if (c.count < 2) continue;
         ++st.chains;
         if (c.def >= tn.defs.size() || !tn.defs[c.def]) continue;
@@ -352,6 +358,18 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
         }
         const double len = cum.back();
         st.road_km += len / 1000.0;
+        // Adds a lamp at `s` metres along this road piece, with its street's data.
+        auto add = [&](RoadLamp& L, double s, double dx, double dy) {
+            double a = std::atan2(dx, dy);
+            if (a < 0) a += 3.14159265358979;
+            L.road = (uint8_t)rt->cls;
+            L.dir = (uint8_t)((int)std::lround(a / 3.14159265358979 * 256.0) & 255);
+            L.gap = streets.part[ci].gap;
+            L.block = streets.part[ci].block;
+            out.push_back(L);
+            spots.push_back({streets.part[ci].street, streets.along(ci, s, len)});
+            ++st.lamps;
+        };
         const uint32_t chain_seed = hash2((int32_t)std::lround(px[0] * 8), (int32_t)std::lround(py[0] * 8), c.subtype);
         // Lamps between towns: kept or dropped by the options (auto: by region). Inside built-up areas always kept.
         const bool dark = rural_roads_dark(lat0 + py[0] / kDegLat, lon0 + px[0] / kx);
@@ -415,8 +433,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                         if (unit(hash32(h ^ 0x5DEECE66u)) < kDeadShare) { h = hash32(h + 1); s += r.dist_min + (r.dist_max - r.dist_min) * unit(h); continue; }
                         L.level = (uint8_t)(hash32(h ^ (uint32_t)std::lround(s * 4)) & 3);
                         if (head.nlights) L.level |= (uint8_t)(head.lights[hash32(h ^ 0x11A7u) % head.nlights] << 2);  // X-Plane picks a variant per lamp
-                        out.push_back(L);
-                        ++st.lamps;
+                        add(L, s, dx, dy);
                     }
                 }
                 h = hash32(h + 1);
@@ -430,6 +447,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
         const int top = hwy_road ? scen::LAMP_HIGHWAY : main_rd ? scen::LAMP_PRIMARY : scen::LAMP_RESIDENTIAL;
         const bool hwy = hwy_road;
         size_t seg = 0;
+        double at_s = 0, at_dx = px[1] - px[0], at_dy = py[1] - py[0];
         // Point on the chain at arc length s, pushed `side` metres to the right of travel.
         auto at = [&](double s, double side, double& x, double& y) {
             while (seg + 2 < c.count && cum[seg + 1] < s) ++seg;
@@ -438,6 +456,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
             double dx = px[seg + 1] - px[seg], dy = py[seg + 1] - py[seg], dl = std::hypot(dx, dy);
             x = px[seg] + dx * t; y = py[seg] + dy * t;
             if (dl > 1e-6) { x += dy / dl * side; y -= dx / dl * side; }
+            at_s = s; at_dx = dx; at_dy = dy;
         };
         auto emit = [&](double x, double y, uint8_t kind, uint8_t color, float head, uint32_t hh, uint8_t far_only = 1) {
             double lat = lat0 + y / kDegLat, lon = lon0 + x / kx;
@@ -445,8 +464,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
             RoadLamp L{};
             L.lat = lat; L.lon = lon; L.kind = kind; L.color = color; L.head_m = head;
             L.level = (uint8_t)(hh & 3); L.far_only = far_only;
-            out.push_back(L);
-            ++st.lamps;
+            add(L, at_s, at_dx, at_dy);
         };
         auto is_built = [&](double x, double y) { return built(lat0 + y / kDegLat, lon0 + x / kx); };
         const RegionMix rmix = region_mix(lat0 + py[0] / kDegLat, lon0 + px[0] / kx);
@@ -463,6 +481,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                 const double dl = std::hypot(dx, dy);
                 if (dl < 1e-6) continue;
                 dx /= dl; dy /= dl;
+                at_s = end ? len : 0; at_dx = dx; at_dy = dy;
                 const double r = halfw * 1.4 + 4.0;
                 uint32_t jh = hash32((uint32_t)(key ^ (key >> 32)) ^ 0x1C7u);
                 const float hps = 0.4f * rmix.res_hps + 0.6f * rmix.hwy_hps, u = unit(jh);
@@ -570,6 +589,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
             }
         }
     }
+    number_lamps(out, first_lamp, spots, streets.length.size());
 }
 
 FilterStats filter_lamps(std::vector<RoadLamp>& out, size_t from, int lat, int lon, const TileMasks& m) {
