@@ -98,7 +98,7 @@ void sidebar(Ui& u, View& v, Model& m, Actions& a) {
         const Rect r{L, y, R, y + rh};
         const Hit h = hit(u, id, r);
         const float hot = fade(id, h.hovered);
-        if (hot > 0) box(u, r, 8, mix(col::kNoGlass, h.held ? col::kGlassHot : col::kGlassButton, hot * 0.7f));
+        if (hot > 0) glass(u, r, 8, mix(col::kNoGlass, h.held ? col::kGlassHot : col::kGlassButton, hot * 0.7f));
         line_icon(u, ic, r.x0 + u.P(21), r.cy(), 14, on ? col::kText : IM_COL32(0x5A, 0x5A, 0x5A, 255));
         u.dl->PushClipRect({r.x0, r.y0}, {r.x1 - u.P(12), r.y1}, true);
         label(u, kMedium, 13, r.x0 + u.P(42), r.cy(), mix(col::kMenuText, col::kText, std::max(on ? 1.0f : 0.0f, hot * 0.7f)), t);
@@ -125,7 +125,7 @@ void sidebar(Ui& u, View& v, Model& m, Actions& a) {
 // ---- pages: each draws from `y` down and returns where it ends ----
 struct Area { float x0, x1; };  // of the cards
 
-void divider(Ui& u, const Rect& c, float y) { u.dl->AddRectFilled({c.x0 + u.P(20), y}, {c.x1 - u.P(20), y + std::max(1.0f, std::floor(u.s))}, IM_COL32(0xFF, 0xF0, 0xE0, 14)); }
+void divider(Ui& u, const Rect& c, float y) { glass(u, {c.x0 + u.P(20), y, c.x1 - u.P(20), y + std::max(1.0f, std::floor(u.s))}, 0, IM_COL32(0xFF, 0xF0, 0xE0, 14)); }
 
 using Show = std::string (*)(int v);
 std::string percent(int v) { return std::to_string(v) + "%"; }
@@ -232,7 +232,7 @@ float overview(Ui& u, View&, Model& m, Actions& a, Area ar, float y) {
         const Rect r{x1 - u.P(ctl), cy - u.P(18), x1, cy + u.P(18)};
         const Hit h = hit(u, "preset_open", r);
         if (h.clicked) open_popup("preset_menu");
-        box(u, r, 8, mix(col::kGlassButton, col::kGlassHot, fade("preset_open", h.hovered)));
+        glass(u, r, 8, mix(col::kGlassButton, col::kGlassHot, fade("preset_open", h.hovered)));
         label(u, kMedium, 13, r.x0 + u.P(14), cy, col::kText, preset_name(m).c_str());
         if (m.modified) label(u, kRegular, 12, r.x1 - u.P(36), cy, col::kMenuText, "Modified", 1);
         line_icon(u, Icon::kChevronDown, r.x1 - u.P(20), cy, 16, col::kMenuText);
@@ -338,7 +338,7 @@ float colour(Ui& u, View&, Model& m, Actions& a, Area ar, float y) {
         const int kind = main ? 2 : rnd() < 0.55f ? 0 : rnd() < 0.5f ? 1 : 2;  // a street has one sort of lamp
         for (float d = step * rnd(); d < len; d += step) {
             const float px = c.x0 + (ax + (bx - ax) * d / len) * s, py = c.y0 + (ay + (by - ay) * d / len) * s;
-            u.dl->AddCircleFilled({px, py}, (size + 2.6f) * s, lamp(kind, m.color, 0.13f), 10);
+            u.dl->AddCircleFilled({px, py}, (size + 2.6f) * s, lamp(kind, m.color, u.fonts->linear ? 0.03f : 0.13f), 10);
             u.dl->AddCircleFilled({px, py}, size * s, lamp(kind, m.color, 0.95f), 8);
         }
     };
@@ -354,7 +354,7 @@ float colour(Ui& u, View&, Model& m, Actions& a, Area ar, float y) {
     street(W * 0.10f, 178, W * 0.90f, 104, 11, 1.1f, 0);
     street(W * 0.30f, 186, W * 0.96f, 126, 11, 1.1f, 0);
     u.dl->PopClipRect();
-    u.dl->AddRect({c.x0, c.y0}, {c.x1, c.y1}, IM_COL32(0xFF, 0xE8, 0xCC, 22), u.P(10), std::max(1.0f, std::floor(u.s)));
+    u.dl->AddRect({c.x0, c.y0}, {c.x1, c.y1}, IM_COL32(0x20, 0x1E, 0x1D, 255), u.P(10), std::max(1.0f, std::floor(u.s)));
     return c.y1;
 }
 
@@ -421,7 +421,7 @@ float regions(Ui& u, View& v, Model& m, Actions& a, Area ar, float y) {
             if (x > x0 && x + w > x1) { x = x0; yy += th + gap; }
             if (draw) {
                 const Rect r{x, yy, x + w, yy + th};
-                box(u, r, 8, col::kGlassButton);
+                glass(u, r, 8, col::kGlassButton);
                 if (dot > 0) u.dl->AddCircleFilled({x + u.P(16), r.cy()}, u.P(8) / 2, col::kRed, 24);
                 label(u, kSemiBold, 13, x + u.P(12) + dot, r.cy(), col::kText, p.code.c_str());
                 label(u, kRegular, 12, x + u.P(12) + dot + cw + gap, r.cy(), col::kDim, km);

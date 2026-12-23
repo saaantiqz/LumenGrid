@@ -24,7 +24,7 @@ constexpr ImU32 kText = IM_COL32(0xFF, 0xFF, 0xFF, 255);
 constexpr ImU32 kMenuText = IM_COL32(0xBD, 0xB8, 0xB0, 255);
 constexpr ImU32 kDim = IM_COL32(0xA8, 0xA0, 0x96, 255);  // warm grey: readable on the glow
 constexpr ImU32 kIcon = IM_COL32(0x96, 0x90, 0x88, 255);
-// Dark glass: lets the window's glow and grain through. Over kMain these give about 282828, 363636 and 424242.
+// Dark glass over the window's glow; drawn by glass(), which works out the finished colour. Over kMain about 282828, 363636, 424242.
 constexpr ImU32 kGlass = IM_COL32(0xFF, 0xF6, 0xEA, 14);
 constexpr ImU32 kGlassButton = IM_COL32(0xFF, 0xF6, 0xEA, 18);
 constexpr ImU32 kGlassHot = IM_COL32(0xFF, 0xF6, 0xEA, 32);
@@ -45,6 +45,10 @@ struct Fonts {
     float em[kWeights] = {1, 1, 1, 1};  // ImGui counts a font's whole line height, designs its "em": the factor between them
     struct IconSlot { Icon icon; int px; int rect; };
     int grain = -1;  // film grain tile in the font picture
+    // How see-through colours are mixed. X-Plane 12.4.4's own drawing does it in linear light: a little white over a dark
+    // window comes out far brighter than in OpenGL or a picture editor. So our surfaces are drawn in finished, solid
+    // colours (kit.cpp: glass()), and the few see-through things left (grain, halos) use this.
+    bool linear = false;
     std::vector<IconSlot> icons;  // line icons already drawn into the font picture, one per size used
 };
 
@@ -61,8 +65,10 @@ float font_px(const Fonts& f, Weight w, float em_px);
 // A Lucide line icon centred at `c`, `size` screen pixels wide, lines `stroke` pixels wide. Drawn once per size, at that size.
 void icon(ImDrawList* dl, Fonts& f, Icon i, ImVec2 c, float size, float stroke, ImU32 color);
 
-// Fine film grain over a rectangle, one grain per screen pixel.
-void film_grain(ImDrawList* dl, Fonts& f, ImVec2 a, ImVec2 b);
+// Fine film grain over a rectangle, one grain per screen pixel. It only darkens, by a share of the colour below: even on
+// every surface, no bright specks. kGrainMean is how much darker the surface gets on average.
+constexpr float kGrain = 0.30f, kGrainMean = kGrain / 2;
+void film_grain(ImDrawList* dl, Fonts& f, ImVec2 a, ImVec2 b, int row = 0);  // row: first row of the tile, for thin strips
 
 // Text with its top-left corner at `pos`, on whole pixels, `px` high.
 void text(ImDrawList* dl, const Fonts& f, Weight w, float px, ImVec2 pos, ImU32 color, const char* s);

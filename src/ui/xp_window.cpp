@@ -105,6 +105,7 @@ bool Window::create(int left, int top, int width, int height, const std::string&
     XPLMSetWindowPositioningMode(id_, xplm_WindowPositionFree, -1);
     ImGuiContext* before = ImGui::GetCurrentContext();
     ctx_ = create_context(font_dir, xp_font_dir, fonts_);
+    fonts_.linear = panel_;
     ImGui::SetCurrentContext(before);
     if (log_) {
         char b[700];

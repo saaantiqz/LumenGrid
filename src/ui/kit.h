@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <string>
+#include <vector>
 
 namespace ui {
 
@@ -28,6 +29,12 @@ struct Ui {
     // One tooltip at a time, drawn last, over everything.
     const char* tip = nullptr;
     Rect tip_at{};
+
+    // What the window looks like under the thing being drawn: greys, glow, and the glass drawn so far (glass()).
+    float side = -1;  // width of the sidebar; below 0: no backdrop() yet
+    struct Surface { Rect r; ImU32 color; bool grain; };
+    std::vector<Surface> below;
+    ImU32 halo(int a) const { return IM_COL32(255, 255, 255, fonts->linear ? a * 0.3f : a); }  // soft ring round a knob
 };
 
 ImU32 mix(ImU32 a, ImU32 b, float t);
@@ -47,6 +54,8 @@ struct Hit { bool clicked, hovered, held; };
 Hit hit(Ui& u, const char* id, Rect r, bool enabled = true);
 extern void (*g_hit_probe)(const char* id, Rect r);  // tests only: where every control is
 void box(Ui& u, Rect r, float radius, ImU32 color, ImU32 border = 0);
+// A see-through colour over what is below, drawn as the finished solid colour: looks the same however X-Plane mixes.
+void glass(Ui& u, Rect r, float radius, ImU32 color, ImU32 border = 0, bool grain = false);
 void card(Ui& u, Rect r);                                                                  // glass with a thin warm light on its top edge
 void title(Ui& u, float em, float x, float cy, const char* s);                              // bold, white fading to cream
 void backdrop(Ui& u, float side);                                                           // the whole window: two greys, amber glow, grain, edge

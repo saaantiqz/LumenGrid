@@ -128,7 +128,7 @@ void icon(ImDrawList* dl, Fonts& f, Icon i, ImVec2 c, float size, float stroke, 
     dl->AddImage(atlas->TexRef, p, ImVec2(p.x + cell, p.y + cell), r.uv0, r.uv1, color);
 }
 
-void film_grain(ImDrawList* dl, Fonts& f, ImVec2 a, ImVec2 b) {
+void film_grain(ImDrawList* dl, Fonts& f, ImVec2 a, ImVec2 b, int row) {
     ImFontAtlas* atlas = ImGui::GetIO().Fonts;
     constexpr int n = 128;
     ImFontAtlasRect r;
@@ -140,10 +140,10 @@ void film_grain(ImDrawList* dl, Fonts& f, ImVec2 a, ImVec2 b) {
         for (int y = 0; y < n; ++y) {
             unsigned char* o = (unsigned char*)atlas->TexData->GetPixelsAt(r.x, r.y + y);
             for (int x = 0; x < n; ++x) {
-                const float v = (rnd() + rnd() + rnd()) / 1.5f - 1;  // -1..1, mostly near 0: lighter or darker
-                const unsigned char alpha = (unsigned char)std::lround(std::fabs(v) * (v > 0 ? 12 : 50));
-                if (atlas->TexData->BytesPerPixel == 1) { o[x] = v > 0 ? alpha : 0; continue; }
-                o[4 * x] = o[4 * x + 1] = o[4 * x + 2] = v > 0 ? 255 : 0;
+                const float dark = kGrain * (rnd() + rnd() + rnd()) / 3;  // share of brightness taken away, mostly near the middle
+                const unsigned char alpha = (unsigned char)std::lround(255 * (f.linear ? 1 - std::pow(1 - dark, 2.2f) : dark));
+                if (atlas->TexData->BytesPerPixel == 1) { o[x] = alpha; continue; }
+                o[4 * x] = o[4 * x + 1] = o[4 * x + 2] = 255;
                 o[4 * x + 3] = alpha;
             }
         }
@@ -154,7 +154,7 @@ void film_grain(ImDrawList* dl, Fonts& f, ImVec2 a, ImVec2 b) {
     for (float y = a.y; y < b.y; y += n)
         for (float x = a.x; x < b.x; x += n) {
             const float w = std::min<float>(n, b.x - x), h = std::min<float>(n, b.y - y);
-            dl->AddImage(atlas->TexRef, {x, y}, {x + w, y + h}, r.uv0, {r.uv0.x + du * w, r.uv0.y + dv * h});
+            dl->AddImage(atlas->TexRef, {x, y}, {x + w, y + h}, {r.uv0.x, r.uv0.y + dv * row}, {r.uv0.x + du * w, r.uv0.y + dv * (row + h)}, IM_COL32_BLACK);
         }
 }
 
@@ -168,8 +168,8 @@ void lumengrid_icon(ImDrawList* dl, ImVec2 pos, float size) {
     static const float kAt[3] = {80, 256, 432};
     for (int row = 0; row < 3; ++row)
         for (int c = 0; c < 3; ++c) {
-            const bool lit = c == 0 || row == 2;  // the L
-            dl->AddCircleFilled(ImVec2(pos.x + kAt[c] * k, pos.y + kAt[row] * k), (lit ? 72 : 36) * k, lit ? col::kAmber : IM_COL32(255, 255, 255, 115), 32);
+            const bool lit = c == 0 || row == 2;  // the L; the others: 45 % white over the dark window, as a finished colour
+            dl->AddCircleFilled(ImVec2(pos.x + kAt[c] * k, pos.y + kAt[row] * k), (lit ? 72 : 36) * k, lit ? col::kAmber : IM_COL32(0x81, 0x81, 0x81, 255), 32);
         }
 }
 

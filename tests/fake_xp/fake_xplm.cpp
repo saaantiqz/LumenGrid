@@ -52,6 +52,15 @@ void scale(float sx, float sy) { Xf& t = g_xf.back(); t.a *= sx; t.d *= sy; }
 void* tex_make(const unsigned char* p, int w, int h) { Tex* t = new Tex{w, h, {p, p + (size_t)w * h * 4}}; g_tex.insert(t); return t; }
 void tex_drop(void* p) { if (!g_tex.erase((Tex*)p)) bad("DestroyTexture with an unknown texture"); else delete (Tex*)p; }
 
+float to_linear(float v) {
+    static const std::vector<float> t = [] { std::vector<float> o(4097); for (int i = 0; i <= 4096; ++i) { const float c = i / 4096.0f; o[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); } return o; }();
+    return t[(int)(std::clamp(v, 0.0f, 1.0f) * 4096 + 0.5f)];
+}
+uint8_t to_srgb(float v) {
+    static const std::vector<uint8_t> t = [] { std::vector<uint8_t> o(65537); for (int i = 0; i <= 65536; ++i) { const float c = i / 65536.0f; o[i] = (uint8_t)std::lround(255 * (c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f)); } return o; }();
+    return t[(int)(std::clamp(v, 0.0f, 1.0f) * 65536 + 0.5f)];
+}
+
 struct V { double x, y; float u, v; float c[4]; };
 void sample(const Tex& t, float u, float v, float* o) {
     const float x = u * t.w - 0.5f, y = v * t.h - 0.5f;
@@ -92,7 +101,9 @@ void tri(V a, V b, V c, const Tex& t, int cx0, int cy0, int cx1, int cy1) {
             sample(t, u, tv, s);
             const float al = col[3] * s[3];
             uint8_t* d = &g_fb[((size_t)y * W + x) * 4];
-            for (int k = 0; k < 3; ++k) d[k] = (uint8_t)std::lround(std::clamp((col[k] * s[k] * al + d[k] / 255.0f * (1 - al)) * 255.0f, 0.0f, 255.0f));
+            // X-Plane 12.4.4 mixes see-through colours in linear light (measured on a screenshot, 2026-12-23): thin white over
+            // a dark window comes out much brighter than in a picture editor.
+            for (int k = 0; k < 3; ++k) d[k] = to_srgb(to_linear(col[k] * s[k]) * al + to_linear(d[k] / 255.0f) * (1 - al));
         }
 }
 void draw(const ui::PanelMesh* m, int n, const ui::PanelDrawCall* dc) {
