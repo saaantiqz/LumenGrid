@@ -34,7 +34,7 @@ void loaded(const void* obj, void* ref) {
     File f;
     f.src = c.src; f.band = r.band; f.cell = r.cell;
     f.near_m = r.band <= 1 ? kXpLampLodM + c.radius : 0;
-    f.view = written_view(c, far_view(c));
+    f.view = r.band == kLeanBand ? full_view(c) : written_view(c, far_view(c));  // (a lean file: the same lamps, their light on fewer; test_spike_b)
     no_glow(f.view);
     file_of[obj] = (int)files.size();
     files.push_back(std::move(f));
@@ -83,7 +83,7 @@ void develop() {  // which lamps the files hold, by name
         const File& f = files[done + i];
         Raw& r = raw[i];
         for (const auto& l : spike::piece_lights(*f.src)) if (l.rnd < kSample && l.rnd) r.in.push_back(l);
-        if (f.band == kFarBand) spike::far_lights(r.in, f.view, r.out);
+        if (is_far(f.band)) spike::far_lights(r.in, f.view, r.out);
         else r.out = r.in;
     });
     for (size_t i = 0; i < raw.size(); ++i) {

@@ -23,6 +23,7 @@ struct Config {
     bool echo = true;             // log lines to the console
     double lat0 = 0, lon0 = 0;    // origin of the local coordinates on a round earth; 0, 0: a flat world around 52 N 4 E
     int load_frames = 0;          // frames until an object asked for is loaded (0: at once), then 8 a frame
+    int loads_a_frame = 8;        // at most this many of them finish in one frame
     bool read_objects = false;    // read the lights of every object that is loaded, for each_light()
 };
 extern Config cfg;

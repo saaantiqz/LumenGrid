@@ -65,6 +65,22 @@ bool glow_outdated(uint8_t states, double nearest, double farthest, double groun
 
 void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<LodLight>& out);
 
+// ---- one light for each spot on screen (docs/07-optimization.md) ----
+// Lamps that fall on the same spot of the screen, seen from every one of these places, need only one light: a lamp that close
+// to a more important one gives its light to it. The lamps that stay keep their real place; there is no grid.
+struct SpotView {
+    static constexpr int kMaxEyes = 9;
+    FarView::At eye[kMaxEyes] = {};  // camera places, in the lights' frame
+    int n = 0;
+    float spot = 0;                  // radians
+};
+constexpr float kSpotPx = 0.8f;      // spot size in pixels (at 1.0 the streets look a little coarser at 4 x zoom)
+constexpr float kSpotMost = 6.0f;    // no lamp carries more than this many times its own light, so none becomes a big dot
+// Lights that fall on one pixel add up as candela ^ (1 / this): between cd_for's power and the 0.55 of weak lamps (compared for
+// powers from 0.55 to 0.85, docs/07-optimization.md).
+constexpr float kSpotPower = 1.4f;
+void share_spots(std::vector<LodLight>& lights, const SpotView& v);
+
 // How far the lamps of a piece written for one view are from those another one wants, both with all their places (0: not at
 // all; 1: twice as many on some street). The piece's origin stands for all of it.
 struct ViewChange {

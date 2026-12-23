@@ -120,6 +120,11 @@ struct LightFx {
 constexpr uint8_t kClsStreet = 0, kClsTraffic = 1, kClsHouse = 2, kClsMotorway = 3;
 struct FxCounts { size_t lights = 0, night_off = 0, dimmed = 0, flicker = 0; };
 bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& levels, const LightFx& fx, FxCounts* counts = nullptr);
+// The lights as they are in the evening (late = false) or late at night: lamps that are off by then left out, dimmed ones
+// dimmed. For a file that is only shown in one of the two, written without the night part of `fx`.
+void night_lights(std::vector<LodLight>& lights, const LightFx& fx, bool late);
+// Which corner's glow value a lamp with two strengths follows: 0..3, as LightFx::glow_dataref.
+int glow_corner(const LodLight& l, const float box[4]);
 
 // ---- Far carpet (hybrid v2) ----------------------------------------------------------------------
 // One small emissive octahedron per merged light, for distances where X-Plane's own lights cost too

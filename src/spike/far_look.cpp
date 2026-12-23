@@ -204,6 +204,92 @@ void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<L
     }
 }
 
+void share_spots(std::vector<LodLight>& ls, const SpotView& v) {
+    const size_t n = ls.size();
+    if (n < 2 || v.n == 0 || v.spot <= 0) return;
+    // Each lamp's place on the screen, in spots, from every eye: on a plane that looks at the middle of the piece.
+    const int E = v.n;
+    geo::Vec3 mid{0, 0, 0};
+    for (const LodLight& l : ls) mid = mid + geo::Vec3{l.x, l.y, l.z};
+    mid = mid * (1.0 / n);
+    std::vector<float> at(n * E * 2);
+    for (int e = 0; e < E; ++e) {
+        const float ex = v.eye[e].x, ey = v.eye[e].y, ez = v.eye[e].z;
+        double fx = mid.x - ex, fz = mid.z - ez;
+        const double g = std::max(1.0, std::hypot(fx, fz));
+        const float c = (float)(fx / g), s = (float)(fz / g);  // level direction to the piece
+        double fy = mid.y - ey;
+        const double d = std::max(1.0, std::hypot(g, fy));
+        const float up = (float)(g / d), down = (float)(fy / d);
+        for (size_t i = 0; i < n; ++i) {
+            const float x = ls[i].x - ex, y = ls[i].y - ey, z = ls[i].z - ez;
+            const float k = 1.0f / (std::sqrt(x * x + y * y + z * z) * v.spot + 1e-9f);
+            at[(i * E + e) * 2] = (z * c - x * s) * k;
+            at[(i * E + e) * 2 + 1] = (y * up - (x * c + z * s) * down) * k;
+        }
+    }
+    // The most important first: motorways, main roads, side streets; of those the lamps far_lights would keep longest.
+    auto rank = [](const LodLight& l) {
+        const bool lamp = l.cls == kClsStreet || l.cls == kClsMotorway;
+        return (uint32_t)lamp << 17 | (uint32_t)(l.road & 3) << 15 | (uint32_t)(l.gap / 12) << 9 | (uint32_t)std::min<int>(l.step, 15) << 4;
+    };
+    std::vector<uint64_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = (uint64_t)(0xFFFFFFFFu - rank(ls[i])) << 32 | i;
+    std::sort(order.begin(), order.end());
+    size_t slots = 16;
+    while (slots < 2 * n) slots *= 2;
+    std::vector<int32_t> head(slots, -1), next(n, -1);  // kept lamps by their square on the first eye's screen
+    auto slot = [&](int x, int y) { uint32_t h = (uint32_t)x * 0x9E3779B1u ^ (uint32_t)y * 0x85EBCA77u; h ^= h >> 15; return h & (uint32_t)(slots - 1); };
+    auto light = [](float cd) { return std::pow(std::max(cd, 0.0f), 1 / kSpotPower); };
+    struct Sum { float own, near_l, far_l, r, g, b; bool two; };
+    std::vector<Sum> sum(n);
+    std::vector<uint32_t> kept;
+    kept.reserve(n);
+    for (uint64_t o : order) {
+        const uint32_t i = (uint32_t)o;
+        const LodLight& l = ls[i];
+        const bool two = l.cd_far > 0;
+        const float a = light(l.cd), b = two ? light(l.cd_far) : a;
+        const float* p = &at[(size_t)i * E * 2];
+        const int gx = (int)std::floor(p[0]), gy = (int)std::floor(p[1]);
+        float best = 1;
+        int32_t to = -1;
+        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx)
+            for (int32_t k = head[slot(gx + dx, gy + dy)]; k >= 0; k = next[k]) {
+                if (sum[k].near_l + a > kSpotMost * sum[k].own) continue;
+                const float* q = &at[(size_t)k * E * 2];
+                float far2 = 0;
+                for (int e = 0; e < E && far2 < best; ++e) { const float u = p[2 * e] - q[2 * e], w = p[2 * e + 1] - q[2 * e + 1]; far2 = std::max(far2, u * u + w * w); }
+                if (far2 < best) { best = far2; to = k; }
+            }
+        if (to < 0) {
+            const uint32_t s = slot(gx, gy);
+            next[i] = head[s]; head[s] = (int32_t)i;
+            sum[i] = {a, a, b, l.r * a, l.g * a, l.b * a, two};
+            kept.push_back(i);
+        } else {
+            Sum& s = sum[to];
+            s.near_l += a; s.far_l += b;
+            s.r += l.r * a; s.g += l.g * a; s.b += l.b * a;
+            s.two |= two;
+        }
+    }
+    std::sort(kept.begin(), kept.end());
+    size_t m = 0;
+    for (uint32_t i : kept) {
+        LodLight l = ls[i];
+        const Sum& s = sum[i];
+        if (s.near_l > s.own) {
+            l.cd = std::pow(s.near_l, kSpotPower);
+            l.cd_far = s.two ? std::pow(s.far_l, kSpotPower) : 0;
+            const float top = std::max({s.r, s.g, s.b, 1e-6f});
+            l.r = s.r / top; l.g = s.g / top; l.b = s.b / top;
+        }
+        ls[m++] = l;
+    }
+    ls.resize(m);
+}
+
 // Octaves left out along the street and beside it, for eight directions of a street.
 constexpr int kDirs = 8;
 struct Needs { float s[kDirs], r[kDirs]; };

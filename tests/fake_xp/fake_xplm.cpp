@@ -408,7 +408,13 @@ void XPLMUnregisterCommandHandler(XPLMCommandRef c, XPLMCommandCallback_f, int, 
 void XPLMCommandOnce(XPLMCommandRef) {}
 void XPLMControlCamera(XPLMCameraControlDuration, XPLMCameraControl_f, void*) {}
 void XPLMDontControlCamera(void) {}
-void XPLMReadCameraPosition(XPLMCameraPosition_t* p) { *p = XPLMCameraPosition_t{}; p->zoom = 1; }
+void XPLMReadCameraPosition(XPLMCameraPosition_t* p) {
+    auto v = [](const char* name) { return XPLMGetDataf(XPLMFindDataRef(name)); };
+    *p = XPLMCameraPosition_t{};
+    p->x = v("sim/graphics/view/view_x"); p->y = v("sim/graphics/view/view_y"); p->z = v("sim/graphics/view/view_z");
+    p->heading = v("sim/graphics/view/view_heading"); p->pitch = v("sim/graphics/view/view_pitch"); p->roll = v("sim/graphics/view/view_roll");
+    p->zoom = 1;
+}
 namespace {
 struct Cond { int ref; bool hide; float a, b; };           // ANIM_hide / ANIM_show on one of Obj::refs
 struct ObjBlock { int parent; std::vector<Cond> cond; };   // ANIM_begin .. ANIM_end; block 0 is the file itself
@@ -518,7 +524,7 @@ void XPLMLoadObjectAsync(const char* path, XPLMObjectLoaded_f f, void* r) {
     if (fake::load_asked) fake::load_asked(o, r);
     if (cfg.load_frames > 0) g_loads.push_back({f, r, g_cycle + cfg.load_frames, o}); else f(o, r);
 }
-void fake::finish_loads() { for (int n = 0; n < 8 && !g_loads.empty() && g_loads.front().due <= g_cycle; ++n) { const Load l = g_loads.front(); g_loads.pop_front(); l.f(l.o, l.r); } }
+void fake::finish_loads() { for (int n = 0; n < cfg.loads_a_frame && !g_loads.empty() && g_loads.front().due <= g_cycle; ++n) { const Load l = g_loads.front(); g_loads.pop_front(); l.f(l.o, l.r); } }
 void XPLMUnloadObject(XPLMObjectRef o) {
     ++calls.unload;
     for (const Inst* i : g_insts) if (i->p.obj == o) { bad("an object unloaded while it is shown"); break; }

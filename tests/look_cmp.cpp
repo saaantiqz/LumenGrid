@@ -5,6 +5,7 @@
 // Lights behind hills are left out (X-Plane's own ground mesh). How bright a light looks: docs/07 sections 3 and 9; that lights in one
 // pixel add up, and the brightness curve after it, were checked against three real screenshots (docs/07-optimization.md).
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -69,9 +70,11 @@ struct Ground {
             mesh.heights(la, lo, at, t);
             for (float& h : t) if (!(h == h)) h = -500;
         }
-        std::ofstream o(cache + name, std::ios::binary);
         if (t.empty()) t.assign(kN * kN, -500.0f);
-        o.write((const char*)t.data(), kN * kN * 4);
+        const std::string part = cache + name + std::to_string((size_t)std::chrono::steady_clock::now().time_since_epoch().count());  // several may run at the same time
+        { std::ofstream o(part, std::ios::binary); o.write((const char*)t.data(), kN * kN * 4); }
+        std::error_code ec;
+        std::filesystem::rename(part, cache + name, ec);
         return t;
     }
 };
@@ -128,7 +131,8 @@ int main(int argc, char** argv) {
         static const std::vector<float> sea(kN * kN, -500.0f);
         r.t.push_back(std::hypot(dla, dlo) * 111 < 260 ? g.tile(r.la0 + i, r.lo0 + j).data() : sea.data());
     }
-    if (r.at(cla, clo) < -400) { std::printf("no ground found under the camera: is the X-Plane folder right?\n"); return 2; }
+    const auto& under = g.tile((int)std::floor(cla), (int)std::floor(clo));
+    if (std::none_of(under.begin(), under.end(), [](float h) { return h > -400; })) { std::printf("no ground found under the camera: is the X-Plane folder right?\n"); return 2; }
     std::vector<uint8_t> seen[2];
     size_t on[2] = {}, hidden[2] = {};
     for (int s = 0; s < 2; ++s) {
