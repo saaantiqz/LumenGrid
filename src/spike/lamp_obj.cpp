@@ -111,7 +111,7 @@ bool write_lod_lights_obj(const std::string& path, const std::vector<LodLevel>& 
 
 // A light's own random number: from the lamp itself (the same in every piece it is part of), or from its place.
 static uint32_t pos_hash(const LodLight& l, uint32_t seed) {
-    uint32_t h = l.step != 255 ? (l.rnd + 1u) * 0x9E3779B1u ^ seed * 0x85EBCA77u
+    uint32_t h = l.step != 255 || l.rnd ? (l.rnd + 1u) * 0x9E3779B1u ^ seed * 0x85EBCA77u
                                : (uint32_t)(int32_t)std::lround(l.x * 4) * 0x9E3779B1u ^ ((uint32_t)(int32_t)std::lround(l.z * 4) + seed) * 0x85EBCA77u;
     h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
     return h;
@@ -147,7 +147,7 @@ bool write_lod_lights_obj_dusk(const std::string& path, const std::vector<LodLev
 }
 
 // Failing lamps are 1 in 300: too few for the lamp's own random byte, and only drawn up close, in one piece.
-static uint32_t place_hash(LodLight l, uint32_t seed) { l.step = 255; return pos_hash(l, seed); }
+static uint32_t place_hash(LodLight l, uint32_t seed) { l.step = 255; l.rnd = 0; return pos_hash(l, seed); }
 
 bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& levels, const LightFx& fx, FxCounts* counts) {
     FILE* f = std::fopen(path.c_str(), "wb");

@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
     uint8_t states = spike::kGlowNear | spike::kGlowFar;
     std::string wires;
     double alpha = -1, rows = -1, unhaze = 0.6;
-    double pose[7] = {}, xp_edge = 21000, radius = 0, expo = 0, haze = 100000, power = 0.55, boost = 0.25, bright = 0.8;
+    double pose[7] = {}, xp_edge = 21000, radius = 0, round_m = 0, expo = 0, haze = 100000, power = 0.55, boost = 0.25, bright = 0.8;
     int W = 1920, H = 1080, q = 2;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -90,6 +90,7 @@ int main(int argc, char** argv) {
         else if (a == "--alpha") alpha = std::atof(val()) / 1000;
         else if (a == "--rows") rows = std::atof(val());
         else if (a == "--unhaze") unhaze = std::atof(val());
+        else if (a == "--round") round_m = std::atof(val()) * 1000;  // an outside view this far from the aircraft (spike_stream.cpp, tick_been)
         else if (a == "--radius") radius = std::atof(val()) * 1000;
         else if (a == "--expo") expo = std::atof(val());
         else if (a == "--pow") power = std::atof(val());
@@ -248,6 +249,20 @@ int main(int argc, char** argv) {
                 geo::enu_axes(la, lo, e, no, u);
                 const geo::Vec3 O = geo::to_ecef(la, lo, 0), cv = geo::to_ecef(clat, clon, calt) - O;
                 fv.x = cv.dot(e); fv.y = cv.dot(u); fv.z = -cv.dot(no);
+                fv.n_also = 0;
+                if (round_m > 0) {
+                    geo::Vec3 ce, cn, cu;
+                    geo::enu_axes(clat, clon, ce, cn, cu);
+                    const double craft = std::max(40.0, calt - 0.7 * round_m), side = std::max(0.34 * round_m - craft, -0.34 * round_m);
+                    auto place = [&](const geo::Vec3& to, double up) { const geo::Vec3 p = cv + cu * (craft - calt + up) + to; return spike::FarView::At{(float)p.dot(e), (float)p.dot(u), (float)-p.dot(no)}; };
+                    fv.round = true;
+                    fv.alpha = (float)alpha * (round_m < 4000 ? 1.25f : round_m < 8000 ? 1.35f : 1.45f);
+                    const geo::Vec3 none{0, 0, 0};
+                    fv.mid = place(none, 0.5 * (round_m + side));
+                    fv.also[fv.n_also++] = place(none, round_m);
+                    fv.also[fv.n_also++] = place(none, 0);
+                    for (const geo::Vec3& to : {ce, ce * -1.0, cn, cn * -1.0}) fv.also[fv.n_also++] = place(to * (0.94 * round_m), side);
+                }
                 in.clear();
                 for (uint32_t i : idx[ci]) {
                     const auto& l = t.l[i];

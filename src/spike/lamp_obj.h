@@ -55,7 +55,7 @@ struct LodLight {
     uint8_t far_only = 0, cls = 0;
     uint8_t road = 0, dir = 0, step = 255, gap = 255, block = 255;  // its street (lamps::RoadLamp); defaults: never left out
     uint8_t pal = 255;  // the region's own colour for this lamp (lamp_color), blended in with distance; 255: none
-    uint8_t rnd = 0;    // the lamp's random number (switch-on order, night switch-off); used when step != 255
+    uint8_t rnd = 0;    // the lamp's random number (switch-on order, night switch-off); 0 with step 255: none, its place counts
     float cd_far = 0;   // its other strength, past X-Plane's light on the ground (far_look.h); 0: it has only cd
 };
 struct LodLevel { float near_m, far_m; std::vector<LodLight> lights; };

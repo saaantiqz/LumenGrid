@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -405,15 +406,60 @@ int main(int argc, char** argv) {
         {
             FarView a, b;
             a.x = 30000; a.y = 2000;
-            CHECK(view_change(a, a) == 0);
+            auto change = [](const FarView& w, const FarView& n) { return view_change(w, n); };
+            CHECK(change(a, a).more == 0 && change(a, a).less == 0);
             b = a; b.x *= 1.04;
-            CHECK(view_change(a, b) < kViewChange);
-            b = a; b.x *= 1.6;
-            CHECK(view_change(a, b) > kViewChange);
-            b = a; b.y *= 2;
-            CHECK(view_change(a, b) > kViewChange);
+            CHECK(change(a, b).more < kViewMore && change(a, b).less < kViewMore);
+            b = a; b.x *= 1.6;  // further away: fewer lamps are enough, and back again they are missing
+            CHECK(change(a, b).more == 0 && change(a, b).less > kViewMore && change(b, a).more > kViewMore);
+            b = a; b.y *= 2;  // higher: more streets apart from each other
+            CHECK(change(a, b).more > kViewMore);
             a.x = 3000; a.y = 600; b = a; b.z = 2500;
-            CHECK(view_change(a, b) == 0);
+            CHECK(change(a, b).more == 0 && change(a, b).less == 0);
+        }
+        // A piece written for a whole round of an outside view: it has every lamp each of the places wants, and does not
+        // depend on where the camera is in it. Written for one place only, it lacks lamps from the others.
+        {
+            std::vector<LodLight> in;
+            for (int row = 0; row < 40; ++row)
+                for (int i = 0; i < 120; ++i) {
+                    LodLight l{};
+                    l.x = (float)(row % 2 ? i * 33 : row * 50); l.z = (float)(row % 2 ? row * 50 : i * 33); l.y = 9;
+                    l.r = l.g = l.b = 1; l.cd = 9000; l.cls = kClsStreet; l.road = 1; l.dir = (uint8_t)(row % 2 ? 128 : 0);
+                    l.step = (uint8_t)(1 + (i ^ 11) % 9); l.gap = lamps::gap_code(100.0 * (1 << (row / 2) % 6)); l.block = lamps::gap_code(100);
+                    l.rnd = (uint8_t)(1 + i);
+                    in.push_back(l);
+                }
+            FarView r;
+            r.round = true;
+            const FarView::At places[] = {{25000, 7500, 0}, {25000, 40, 0}, {18000, 2500, 0}, {32000, 2500, 0}, {25000, 2500, 7000}, {25000, 2500, -7000}};
+            for (const auto& p : places) r.also[r.n_also++] = p;
+            r.mid = {25000, 5000, 0};
+            r.x = 25000; r.y = 800;
+            std::vector<LodLight> all, one, again;
+            far_lights(in, r, all);
+            size_t fewer = 0;
+            for (const auto& p : places) {
+                FarView v;
+                v.x = p.x; v.y = p.y; v.z = p.z;
+                far_lights(in, v, one);
+                std::set<std::pair<float, float>> has;
+                for (const auto& l : all) has.insert({l.x, l.z});
+                for (const auto& l : one) CHECK(has.count({l.x, l.z}));
+                fewer += one.size() < all.size();
+                CHECK(view_change(r, v).more < 1e-3f);
+            }
+            CHECK(fewer >= 4);
+            FarView below, above;
+            below.x = 25000; below.y = 40; above.x = 25000; above.y = 7500;
+            CHECK(view_change(below, above).more > kViewMore && view_change(below, r).more > kViewMore);
+            FarView moved = r;
+            moved.x = 21000; moved.y = 6000; moved.z = 3000;
+            CHECK(view_change(r, moved).more == 0 && view_change(r, moved).less == 0);
+            moved.states = r.states = kGlowNear | kGlowFar;
+            far_lights(in, r, all);
+            far_lights(in, moved, again);
+            CHECK(all.size() == again.size() && !all.empty() && all.size() < in.size());
         }
         // Lights drawn in front of the power lines: every lamp stays where it is on screen, but higher than the wires.
         {

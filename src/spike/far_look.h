@@ -36,6 +36,13 @@ struct FarView {
     float pull = 0;              // see pull_for
     float ground_mid = 13600;    // see ground_light_mid
     uint8_t states = 0;          // which of the two strengths of a lamp to give: kGlowNear | kGlowFar, see below; 0: as at this distance
+    // Where else the camera may be, same frame: the lamps wanted from there are given too, so an outside view that swings to
+    // and fro finds everything there already, instead of lamps that come and go with every move. round: these places alone
+    // decide (`mid`: their middle), so the choice does not depend on where the camera is among them.
+    static constexpr int kMaxAlso = 7;
+    struct At { float x, y, z; } also[kMaxAlso] = {}, mid = {};
+    bool round = false;
+    int n_also = 0;
 };
 
 // X-Plane draws the wires of its power lines at least a pixel thick out to 20 km: seen from above they cover the street
@@ -61,16 +68,22 @@ float glow_share(double d, double ground_mid);   // share of the lamps at distan
 // Light of a side-street lamp as one sees it, as a multiple of the lamp alone. down: sine of the angle one looks down at.
 float glow_near(double d, float down);           // where X-Plane lights the ground
 float glow_far(double d, float down);            // past it
+void glow_range(const FarView& v, float x, float z, float* near_t, float* far_t);  // the two as far_lights writes them at x, z
 enum : uint8_t { kGlowNear = 1, kGlowFar = 2 };
 uint8_t glow_states(double nearest, double farthest, double ground_mid);  // what a piece between these distances should hold
 bool glow_outdated(uint8_t states, double nearest, double farthest, double ground_mid);  // it is about to miss one it needs
 
 void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<LodLight>& out);
 
-// How much the picture of a piece written for view `a` differs from view `b` (0: not at all; 1: twice as many or
-// half as many lamps on some street). The piece's origin stands for all of it.
-float view_change(const FarView& a, const FarView& b);
-constexpr float kViewChange = 0.40f;  // written again from here on
+// How far the lamps of a piece written for one view are from those another one wants, both with all their places (0: not at
+// all; 1: twice as many on some street). The piece's origin stands for all of it.
+struct ViewChange {
+    float more;   // it lacks lamps: seen at once
+    float less;   // it has more than it takes: only costs a little, no hurry
+    float light;  // a piece that holds only its far strength: how much too bright or dim it is by now (1: 2 x)
+};
+ViewChange view_change(const FarView& written, const FarView& now);
+constexpr float kViewMore = 0.40f, kViewLess = 1.0f, kViewLight = 0.35f;  // written again from here on
 
 // A piece's lamps as kept in RAM: its own, or (bigger pieces) those of the small pieces it covers, so most lamps are
 // there only once. lat, lon, h: the origin of its frame.
