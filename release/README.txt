@@ -124,16 +124,14 @@ Changes apply on their own about a second after you stop moving a slider.
                            draws less far (down to 40 km) and grows back
                            step by step while your FPS holds (also with
                            an FPS cap or vsync). Good for VR
-- Quality                  High (default): as 1.1.1. Medium / Low: far
-                           lights that overlap on screen are merged into
-                           one, for slower PCs (far cities look a bit
-                           grainier and shift a little when you turn or
-                           zoom). Ultra: more lights, for strong PCs
-- Far lights brightness match  0-0.60 (default 0.25): far lights are
-                           merged into fewer, brighter ones. Raise it if
-                           you see a line where the city looks darker
-                           further away; lower it if far away looks too
-                           bright. 0 = off
+- Quality                  How many streets of far cities are drawn. High
+                           (default): every street you could tell apart.
+                           Medium / Low: fewer small streets far away, for
+                           slower PCs. Ultra: more, for strong PCs
+- Far lights brightness match  0-0.60 (default 0.25): far away not every lamp
+                           is drawn; the ones that are carry some of the
+                           light of the others. Raise it if far cities look
+                           too dark, lower it if they look too bright
 - Highway traffic, House lights, Car parks and junction masts: 0-200 %
 - Dimmer at high altitude  0-70 %: lights get a bit softer as you climb
                            (in steps at 2,000 / 4,500 / 7,000 m), never on
@@ -224,7 +222,7 @@ Commands you can bind to a key or joystick button (Settings > Keyboard):
 PERFORMANCE
 -----------
 1.1.0 adds traffic, house light and more lamps in towns (about 60 % more
-lights placed over a big city, most of them far away and merged). The
+lights placed over a big city, most of them far away). The
 figures below are from 1.0.0; 1.1.0 costs somewhat more.
 Measured over Los Angeles at night, 2,000 m, about 260,000 lights in view out
 to 190 km (i5-10400F, RX 9060 XT, 1080p):
@@ -233,9 +231,9 @@ to 190 km (i5-10400F, RX 9060 XT, 1080p):
   air, less in haze
 - RAM: about 300 MB over a big city
 
-How it stays light: lamps far away are merged (one light stands for many
-lamps you could not tell apart), detail follows distance in steps chosen by
-the plugin, only what is within your horizon is loaded, and all the heavy
+How it stays light: far away only the lamps and streets you could tell apart
+are drawn (every 2nd, 4th, 8th lamp of a street, and small streets go first),
+only what is within your horizon is loaded, and all the heavy
 work runs on background threads. Doing the same the simplest way (one big
 file, X-Plane choosing the detail) measured about 4x more CPU; giving every
 lamp its own glow measured about 30x more.

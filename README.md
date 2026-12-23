@@ -37,7 +37,7 @@ Features:
 - a settings window (Plugins → LumenGrid → Settings and presets): sliders for brightness, distance, lamp colour,
   traffic, houses and car parks, four quality levels, plus presets you can save, share and import
 - an optional FPS guard that draws less far while your FPS is low
-- far lamps merged and streamed on background threads
+- far cities made of real lamps on real streets: small streets blend together first, then main roads, then highways
 
 > **Give it time to load.** Lights are built in the background, nearest first. After a settings change,
 > brightness updates in a few seconds; traffic, houses or road changes place the lamps again, which can take
@@ -70,7 +70,8 @@ On Windows the C runtime is linked statically: no redistributables are needed.
 | Path | What |
 |---|---|
 | `src/spike/spike_stream.cpp` | the plugin: tile streaming, level-of-detail tree, preload, night effects, menu, About window |
-| `src/spike/lamp_obj.*` | writes the lamp light objects (merging, dusk groups, night effects) |
+| `src/spike/lamp_obj.*` | writes the lamp light objects (dusk groups, night effects) |
+| `src/spike/far_look.*` | which lamps of far streets are drawn, how bright and in which colour |
 | `src/lamps/placer.*` | turns road chains and lamp rules into lamps; regional lamp mix and night policy |
 | `src/scenery/` | scenery pack order, library resolution, DSF and .net readers, own LZMA/7z decoder |
 | `src/common/` | geodesy, logging, PNG writer |
