@@ -29,6 +29,8 @@
 #include "fake_xp/fake_xplm.h"
 #include "look_sim.h"
 
+namespace lg { bool stream_at_rest(); }  // spike_stream.cpp: nothing left to read, write or load
+
 namespace fs = std::filesystem;
 using namespace lg;
 extern "C" {
@@ -192,7 +194,7 @@ int main(int argc, char** argv) {
             size_t seen = all_calls();
             while (now() - t0 < most && now() - quiet < 4) {
                 frame(0.012);
-                if (all_calls() != seen || fake::instances == 0) { seen = all_calls(); quiet = now(); }
+                if (all_calls() != seen || fake::instances == 0 || !lg::stream_at_rest()) { seen = all_calls(); quiet = now(); }
             }
             part(now() - t0 < most ? "settled" : "NOT settled", now() - t0);
         } else if (cmd == "count") { is >> name; count(name, out); std::fflush(stdout); }

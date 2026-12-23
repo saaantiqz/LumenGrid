@@ -18,6 +18,7 @@ std::shared_ptr<const HillTile> hill_tile(const std::vector<float>& v, const std
     constexpr int N = HillTile::kN;
     if (tri.empty()) return nullptr;
     std::vector<float> low((size_t)N * N, 1e9f);
+    std::vector<uint8_t> unknown((size_t)N * N, 0);
     for (size_t t = 0; t + 2 < tri.size(); t += 3) {
         const float* p[3] = {&v[(size_t)tri[t] * 3], &v[(size_t)tri[t + 1] * 3], &v[(size_t)tri[t + 2] * 3]};
         float x[3], y[3], h[3];
@@ -25,6 +26,10 @@ std::shared_ptr<const HillTile> hill_tile(const std::vector<float>& v, const std
         const float hmin = std::min({h[0], h[1], h[2]});
         const int x0 = std::max(0, (int)std::floor(std::min({x[0], x[1], x[2]}))), x1 = std::min(N - 1, (int)std::floor(std::max({x[0], x[1], x[2]})));
         const int y0 = std::max(0, (int)std::floor(std::min({y[0], y[1], y[2]}))), y1 = std::min(N - 1, (int)std::floor(std::max({y[0], y[1], y[2]})));
+        if (std::isnan(h[0] + h[1] + h[2])) {  // some meshes leave heights to a raster, which is not read: it may be lower here
+            for (int i = y0; i <= y1; ++i) for (int j = x0; j <= x1; ++j) unknown[(size_t)i * N + j] = 1;
+            continue;
+        }
         // Height over the plane, h = hmin at least; a triangle seen from the side has no plane of use.
         const float det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
         const bool small = (x1 - x0) * (y1 - y0) == 0 || std::fabs(det) < 1e-6f;
@@ -50,7 +55,7 @@ std::shared_ptr<const HillTile> hill_tile(const std::vector<float>& v, const std
     }
     auto out = std::make_shared<HillTile>();
     out->low.resize((size_t)N * N);
-    for (size_t i = 0; i < low.size(); ++i) out->low[i] = low[i] > 1e8f || low[i] < -2000 ? kNoGround : (int16_t)std::floor(low[i]);
+    for (size_t i = 0; i < low.size(); ++i) out->low[i] = unknown[i] || low[i] > 1e8f || low[i] < -2000 ? kNoGround : (int16_t)std::floor(low[i]);
     return out;
 }
 
@@ -119,6 +124,31 @@ bool Skyline::hides(double south, double west, double north, double east, double
             if (rise[i] <= up / r - r / (2 * kEarthR)) return false;
         }
     }
+    return true;
+}
+
+HillCut::Frame HillCut::frame(double lat, double lon, double h) {
+    geo::Vec3 e, n, u;
+    geo::enu_axes(lat, lon, e, n, u);
+    const geo::Vec3 o = geo::to_ecef(lat, lon, h);
+    double la, lo, x;
+    Frame f{lat, lon, h, 0, 0};
+    geo::from_ecef(o + n * 1000.0, la, x, x);
+    geo::from_ecef(o + e * 1000.0, x, lo, x);
+    f.dlat = (la - lat) / 1000;
+    f.dlon = (lo - lon) / 1000;
+    return f;
+}
+
+void HillCut::look(const Skyline::Tiles& tiles, double lat, double lon, double h, double far_m) {
+    const Frame f = frame(lat, lon, h);
+    const double way[5][2] = {{0, 0}, {kBeside, 0}, {-kBeside, 0}, {0, kBeside}, {0, -kBeside}};
+    for (int k = 0; k < 5; ++k) sky_[k].look(tiles, lat + way[k][1] * f.dlat, lon + way[k][0] * f.dlon, h + above + 3, far_m);
+}
+
+bool HillCut::hides(const Frame& f, float x, float y, float z) const {
+    const double la = f.lat - z * f.dlat, lo = f.lon + x * f.dlon, top = f.h + y + ((double)x * x + (double)z * z) / (2 * kEarthR);
+    for (const Skyline& s : sky_) if (!s.hides(la, lo, la, lo, top, kSpare)) return false;
     return true;
 }
 

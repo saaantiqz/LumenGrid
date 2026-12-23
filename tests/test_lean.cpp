@@ -128,25 +128,41 @@ static void test_night() {
     CHECK(b < a * 0.95);
 }
 
-// Random hills, seen from many places: a piece that counts as hidden must have no point in sight of the camera, over the real ground.
-static void test_hills() {
-    constexpr int N = HillTile::kN;
-    auto ground = [](double la, double lo) {  // metres; rough hills and a flat basin
+// Random hills: the ground itself, and what a scenery file gives of it.
+struct Hills {
+    Skyline::Tiles tiles;
+    static const Hills& get() { static const Hills h; return h; }
+    static double at(double la, double lo) {  // metres; rough hills and a flat basin
         const double x = lo * 40, y = la * 55;
         const double h = 420 * std::sin(x) * std::cos(y * 1.3) + 240 * std::sin(x * 2.7 + 1) * std::sin(y * 3.1) + 60 * std::sin(x * 9) * std::cos(y * 11);
         return std::max(0.0, h);
-    };
-    Skyline::Tiles tiles;
-    for (int la = 0; la < 2; ++la) for (int lo = 0; lo < 2; ++lo) {
-        auto t = std::make_shared<HillTile>();
-        t->low.resize((size_t)N * N);
-        for (int i = 0; i < N; ++i) for (int j = 0; j < N; ++j) {
-            double low = 1e9;
-            for (int a = 0; a <= 4; ++a) for (int b = 0; b <= 4; ++b) low = std::min(low, ground(la + (i + a / 4.0) / N, lo + (j + b / 4.0) / N));
-            t->low[(size_t)i * N + j] = (int16_t)std::floor(low);
-        }
-        tiles[{la, lo}] = std::move(t);
     }
+    static bool sees(double la, double lo, double h, double pa, double po, double ph) {
+        const double x = (po - lo) * 111132 * std::cos((pa + la) / 2 * geo::kDeg), y = (pa - la) * 111132, d = std::hypot(x, y);
+        for (double t = 60; t < d - 60; t += 60) {
+            const double q = t / d;
+            if (at(la + (pa - la) * q, lo + (po - lo) * q) - t * t / (2 * 6371000.0) >= h + (ph - d * d / (2 * 6371000.0) - h) * q) return false;
+        }
+        return true;
+    }
+    Hills() {
+        constexpr int N = HillTile::kN;
+        for (int la = 0; la < 2; ++la) for (int lo = 0; lo < 2; ++lo) {
+            auto t = std::make_shared<HillTile>();
+            t->low.resize((size_t)N * N);
+            for (int i = 0; i < N; ++i) for (int j = 0; j < N; ++j) {
+                double low = 1e9;
+                for (int a = 0; a <= 4; ++a) for (int b = 0; b <= 4; ++b) low = std::min(low, at(la + (i + a / 4.0) / N, lo + (j + b / 4.0) / N));
+                t->low[(size_t)i * N + j] = (int16_t)std::floor(low);
+            }
+            tiles[{la, lo}] = std::move(t);
+        }
+    }
+};
+// Random hills, seen from many places: a piece that counts as hidden must have no point in sight of the camera, over the real ground.
+static void test_hills() {
+    const auto ground = Hills::at;
+    const Skyline::Tiles& tiles = Hills::get().tiles;
     std::mt19937 rng(3);
     std::uniform_real_distribution<double> u(0, 1);
     size_t hidden = 0, all = 0, wrong = 0, truly = 0;
@@ -163,13 +179,7 @@ static void test_hills() {
             bool sight = false;  // any lamp 12 m above the ground in view?
             for (int i = 0; i <= 8 && !sight; ++i) for (int j = 0; j <= 8 && !sight; ++j) {
                 const double pa = a + size * i / 8, po = b + size * j / 8, ph = ground(pa, po) + 12;
-                const double x = (po - lo) * 111132 * std::cos((pa + la) / 2 * geo::kDeg), y = (pa - la) * 111132, d = std::hypot(x, y);
-                bool free = true;
-                for (double t = 60; t < d - 60 && free; t += 60) {
-                    const double q = t / d;
-                    free = ground(la + (pa - la) * q, lo + (po - lo) * q) - t * t / (2 * 6371000.0) < h + (ph - d * d / (2 * 6371000.0) - h) * q;
-                }
-                sight = free;
+                sight = Hills::sees(la, lo, h, pa, po, ph);
             }
             truly += !sight;
             hidden += hid;
@@ -186,6 +196,57 @@ static void test_hills() {
     CHECK(!s.hides(1.3, 1.3, 1.31, 1.31, 0, 0));
     s.look(tiles, 1, 1, 9000, 120000);
     CHECK(!s.hides(1.3, 1.3, 1.31, 1.31, ground(1.305, 1.305) + 12, 0));
+}
+
+// The lowest ground of each square, from triangles; one with a corner of unknown height says nothing about its squares.
+static void test_hill_tile() {
+    constexpr int N = HillTile::kN;
+    const float a = 100.0f / N, b = 104.0f / N, m = 102.0f / N;
+    std::vector<float> v = {a, a, 50, b, a, 50, b, b, 90, a, b, 90, m, b, NAN};
+    std::vector<uint32_t> tri = {0, 1, 2, 0, 2, 3};
+    auto t = hill_tile(v, tri);
+    CHECK(t && t->low[(size_t)100 * N + 101] == 50 && t->low[(size_t)103 * N + 101] == 80 && t->low[(size_t)110 * N + 101] == kNoGround);
+    tri.insert(tri.end(), {3, 2, 4});  // over the upper edge, and the squares it touches
+    t = hill_tile(v, tri);
+    CHECK(t->low[(size_t)104 * N + 101] == kNoGround && t->low[(size_t)100 * N + 101] == 50);
+    tri = {0, 1, 4};
+    CHECK(hill_tile(v, tri)->low[(size_t)101 * N + 101] == kNoGround);
+}
+
+// Lamps left out of a file for the camera and everywhere near it: from no such place may one be in sight, over the real ground.
+static void test_hill_cut() {
+    const auto& g = Hills::get();
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<double> u(0, 1);
+    size_t cut = 0, wrong = 0, looks = 0, truly = 0;
+    for (int c = 0; c < 40; ++c) {
+        const double la = 0.7 + 0.6 * u(rng), lo = 0.7 + 0.6 * u(rng), h = g.at(la, lo) + (c % 4 ? 2 + 40 * u(rng) : 600 * u(rng));
+        HillCut k;
+        k.above = c % 2 ? 12 : 27;
+        k.look(g.tiles, la, lo, h, 120000);
+        const HillCut::Frame here = HillCut::frame(la, lo, h);
+        double eye[8][3];
+        for (auto& e : eye) {  // anywhere it holds for, the edges more often
+            const double r = HillCut::kBeside * std::min(1.0, 1.4 * std::sqrt(u(rng))), a = 6.2832 * u(rng);
+            e[0] = la + r * std::cos(a) * here.dlat; e[1] = lo + r * std::sin(a) * here.dlon; e[2] = std::max(g.at(e[0], e[1]) + 2, h + k.above * std::min(1.0, 1.6 * u(rng) - 0.3));
+            if (e[2] > h + k.above) e[2] = h, e[0] = la, e[1] = lo;
+        }
+        for (int p = 0; p < 12; ++p) {
+            const double pa = 0.1 + 1.75 * u(rng), po = 0.1 + 1.75 * u(rng), ph = g.at(pa, po);
+            const HillCut::Frame f = HillCut::frame(pa, po, ph);
+            for (int i = 0; i < 40; ++i) {
+                const float x = (float)(8000 * (u(rng) - 0.5)), z = (float)(8000 * (u(rng) - 0.5));
+                const double a = pa - z * f.dlat, b = po + x * f.dlon, top = g.at(a, b) + 9;
+                const bool hid = k.hides(f, x, (float)(top - ph - (x * x + z * z) / (2 * 6371000.0)), z);
+                bool any = false;
+                for (const auto& e : eye) any = any || g.sees(e[0], e[1], e[2], a, b, top);
+                ++looks; cut += hid; truly += !any; wrong += hid && any;
+            }
+        }
+    }
+    std::printf("hills, lamp by lamp: %zu of %zu behind the ground, %zu left out, %zu wrongly\n", truly, looks, cut, wrong);
+    CHECK(wrong == 0);
+    CHECK(cut > truly / 2);
 }
 
 // Lamps a piece leaves out are found with a table for the whole piece (LeftOut); cut into small pieces, where the table is much
@@ -227,7 +288,9 @@ int main() {
     test_left_out();
     test_spots();
     test_night();
+    test_hill_tile();
     test_hills();
+    test_hill_cut();
     std::printf(g_fail ? "lean: %d FAILED\n" : "lean: all passed\n", g_fail);
     return g_fail != 0;
 }

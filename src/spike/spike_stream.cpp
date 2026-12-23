@@ -205,6 +205,11 @@ struct LeanFile {
     float lit[4] = {};     // light at the piece's corners (light_at), if its lamps have one strength
     uint32_t both = 0;     // lamps in two strengths
     FarFile glow;
+    // Lamps the ground hides are left out (HillCut): then it is only for places near cut_at.
+    bool cut = false;
+    Vec3 cut_at{};
+    float cut_above = 0;
+    uint32_t cut_ver = 0, cut_hills = 0;  // the look at the ground its writer had, 0: none
 };
 struct Lean {
     LeanFile file, now;    // the newest one; the one that is loaded
@@ -212,6 +217,7 @@ struct Lean {
     bool ok = false;       // the loaded one does for the camera as it is
     bool late = false;     // but not for much longer: time for the next
     uint32_t ver = 0;      // g_lean_ver when this was found
+    uint32_t cut_new = 0;  // the look at the ground that found hidden lamps in it (CutWork::ver)
 };
 enum : uint8_t { kInSight, kMaybe, kBehind, kBack };  // Cell::hill: kMaybe: behind the ground, not for long yet; kBack: just came into sight
 struct Cell {
@@ -424,7 +430,7 @@ Reveal g_reveal;  // the one tile handover sweep in progress
 uint32_t g_tile_gen = 0;
 
 // ---- worker threads -----------------------------------------------------------------------------
-enum JobType { J_READ, J_BUILD, J_WRITE, J_DELETE_DIR, J_FREE, J_SKY, kJobTypes };
+enum JobType { J_READ, J_BUILD, J_WRITE, J_DELETE_DIR, J_FREE, J_SKY, J_CUT, kJobTypes };
 // What the ground hides from the camera, now and where it is going (tick_sky).
 constexpr double kSkySpare = 20.0, kSkySpareStay = 10.0;  // metres a piece's highest lamp must be below the line of sight to go, and to stay away
 struct SkyWork {
@@ -442,6 +448,31 @@ struct SkyWork {
             if (hid) return spare == kSkySpare ? 2 : 1;
         }
         return 0;
+    }
+};
+// A look at what the ground hides, lamp by lamp, from everywhere near the camera (tick_cut).
+struct CutWork {
+    spike::HillCut cut;
+    Vec3 at;
+    uint32_t ver = 0, hills = 0;
+    spike::Skyline::Tiles tiles;
+    double lat = 0, lon = 0, h = 0, far_m = 0;
+    struct Piece { int cell; uint32_t gen; uint32_t shown; std::shared_ptr<const spike::PieceSrc> src; bool worth; };
+    std::vector<Piece> pieces;  // those on screen: would a file without the hidden lamps have fewer?
+    void look() {
+        cut.look(tiles, lat, lon, h, far_m);
+        tiles.clear();
+        for (Piece& p : pieces) {
+            size_t n = 0, hid = 0;
+            auto count = [&](const spike::PieceSrc& s) {
+                const auto f = cut.frame(s.lat, s.lon, s.h);
+                for (size_t i = 0; i < s.own.v.size(); i += 8, ++n) { const auto& q = s.own.v[i]; hid += cut.hides(f, q.x * s.own.scale, q.y * 0.25f, q.z * s.own.scale); }
+            };
+            count(*p.src);
+            for (const auto& s : p.src->parts) count(*s);
+            p.worth = n && (double)hid / n * p.shown >= 10;
+            p.src.reset();
+        }
     }
 };
 struct Job {
@@ -464,10 +495,13 @@ struct Job {
     std::string path;
     uint16_t wgen = 0;  // WRITE: light-file generation
     std::shared_ptr<SkyWork> sky;       // SKY
+    std::shared_ptr<CutWork> look;      // CUT
+    std::shared_ptr<const CutWork> cut; // WRITE, lean band: lamps behind the ground are left out
     std::shared_ptr<const void> trash;  // FREE: big data to let go of on a worker, not on X-Plane's main thread
     // results
     bool ok = false;
     uint32_t count = 0, flick = 0, both = 0;  // both: lamps written in two strengths
+    bool less = false;  // WRITE: `cut` left some out
 };
 // Loading profile (benchmark suite): worker time per job kind.
 std::atomic<int64_t> g_prof_us[kJobTypes]{};
@@ -845,6 +879,12 @@ void job_write(Job& j) {
         fx.night_state = -1;
         if (!j.keep_both)
             for (auto& l : out) if (l.cd_far > 0) { if (j.share[spike::glow_corner(l, fx.box)] > spike::glow_on(l)) l.cd = l.cd_far; l.cd_far = 0; }
+        if (j.cut) {
+            const auto f = j.cut->cut.frame(j.src->lat, j.src->lon, j.src->h);
+            const size_t had = out.size();
+            out.erase(std::remove_if(out.begin(), out.end(), [&](const spike::LodLight& l) { return j.cut->cut.hides(f, l.x, l.y, l.z); }), out.end());
+            j.less = out.size() < had;
+        }
         spike::share_spots(out, j.spots);
     }
     for (const auto& l : out) j.both += l.cd_far > 0;
@@ -945,6 +985,7 @@ void worker_main(int id) {
                 for (int k = 0; k < j.sky->n; ++k) j.sky->sky[k].look(j.sky->tiles, j.sky->eye[k].lat, j.sky->eye[k].lon, j.sky->eye[k].h, j.sky->far_m);
                 for (SkyWork::Piece& p : j.sky->pieces) p.hid = j.sky->hidden(p);
                 break;
+            case J_CUT: j.look->look(); break;
             case kJobTypes: break;
         }
         g_prof_us[j.type] += (int64_t)(qpc_us() - tj);
@@ -1594,6 +1635,7 @@ constexpr double kSkyAheadS = 4.0, kSkyAheadMost = 1500.0;
 constexpr double kSkyHideS = 3.0;  // it goes when it has been hidden for so long
 spike::Skyline::Tiles g_hills;
 bool g_hills_new = false;
+uint32_t g_hills_ver = 1;       // goes up when ground was added
 std::shared_ptr<const SkyWork> g_sky;
 bool g_sky_busy = false;
 int g_sky_new = 0;              // pieces not looked at before that may be looked at here this frame
@@ -1677,6 +1719,62 @@ void tick_sky(double now) {
     g_sky_busy = true;
     push_job(std::move(j));
 }
+// ---- lamps behind the ground, one by one ----
+// A piece in sight can still have most of its lamps behind the ground: seen from a runway in Los Angeles, four of five. While
+// the camera is slow (parked, taxiing, hovering, an outside view at rest), lean files leave those out. When it leaves the
+// place they were made for, the far file with every lamp is there at once.
+constexpr double kCutMps = 15.0, kCutRestS = 3.0;  // slow, and for so long
+std::shared_ptr<const CutWork> g_cut;
+bool g_cut_busy = false;
+double cut_off(const Vec3& at, double above, const Vec3& cam) {  // 1: at the edge of the places around `at`
+    const Vec3 d = cam - at;
+    const double up = d.dot(g_cam_up);
+    return std::max(up / above, std::sqrt(std::max(0.0, d.dot(d) - up * up)) / spike::HillCut::kBeside);
+}
+double cut_off() { return std::max(cut_off(g_cut->at, g_cut->cut.above, g_cam_ecef), cut_off(g_cut->at, g_cut->cut.above, g_cam_ecef + g_way * kLeanSpareS)); }
+void tick_cut(double now) {
+    static double asked = 0, hills_t = 0, fast_t = 0;
+    static uint32_t ver = 0, hills = 0;
+    static Vec3 cam0;
+    const double moved = (g_cam_ecef - cam0).len();
+    cam0 = g_cam_ecef;
+    if (moved > 2 * kCutMps * g_cam_dt || g_way.len() > kCutMps || g_stir > kCutMps) fast_t = now;  // (g_way alone is late after a jump)
+    if (hills != g_hills_ver) { hills = g_hills_ver; hills_t = now; }
+    if (g_cut_busy || g_hills.empty() || !g_on || g_day_off || g_sync_load || now - asked < 1e6) return;
+    if (now - fast_t < kCutRestS * 1e6 || now - hills_t < 3e6) return;
+    // From inside, the eye goes up only with the aircraft.
+    const double above = g_been.back().outside ? 27 : 12;
+    if (g_cut && g_cut->hills == hills && g_cut->cut.above == above && cut_off() < 0.8 && (g_cut->at - g_cam_ecef).dot(g_cam_up) < 2 * above) return;
+    asked = now;
+    auto w = std::make_shared<CutWork>();
+    w->at = g_cam_ecef + g_way * (0.65 * spike::HillCut::kBeside / kCutMps);  // most of it ahead
+    geo::from_ecef(w->at, w->lat, w->lon, w->h);
+    w->cut.above = above;
+    w->ver = ++ver;
+    w->hills = hills;
+    w->tiles = g_hills;
+    w->far_m = g_vis_radius + 20000;
+    for (int ci : g_live) { const Cell& c = g_cells[ci]; if (is_far(c.cur) && c.src) w->pieces.push_back({ci, c.gen, c.held_n, c.src, false}); }
+    Job j;
+    j.type = J_CUT;
+    j.prio = -1;
+    j.look = std::move(w);
+    g_cut_busy = true;
+    push_job(std::move(j));
+}
+void take_cut(std::shared_ptr<const CutWork> w) {
+    g_cut_busy = false;
+    for (const CutWork::Piece& p : w->pieces) {
+        Cell& c = g_cells[p.cell];
+        if (p.worth && c.alive && c.gen == p.gen && c.lean) c.lean->cut_new = w->ver;
+    }
+    g_cut = std::move(w);
+}
+bool cut_usable() { return g_cut && cut_off() < 0.9; }
+// Would a new lean file of this piece leave lamps out that the one it has does not?
+bool cut_helps(const Cell& c) {
+    return c.lean && g_cut && c.lean->cut_new == g_cut->ver && c.lean->file.cut_ver != g_cut->ver && !(c.lean->now.cut && c.lean->now.cut_hills == g_cut->hills) && cut_usable();
+}
 // The light of the piece's side-street lamps at one corner, as a multiple of the lamp alone, seen from v.
 float light_at(const spike::FarView& v, const float* box, int i) {
     const Corner k = corner(v, box, i);
@@ -1703,7 +1801,7 @@ void lean_check(Cell& c) {
     const LeanFile& f = l.now;
     // A file still in use is good for a little longer than one to change over to.
     const double off = lean_off(f, g_cam_ecef);
-    if (off > (c.cur == kLeanBand ? kLeanOff : 1.0f) || g_spot < f.spot / 1.3f) return;
+    if (off > (c.cur == kLeanBand ? kLeanOff : 1.0f) || g_spot < f.spot / 1.3f || (f.cut && cut_off(f.cut_at, f.cut_above, g_cam_ecef) > 1)) return;
     float worst = 1;
     if (f.glow.states != kBothStates) {
         const spike::FarView v = far_view(c);
@@ -1714,7 +1812,7 @@ void lean_check(Cell& c) {
     }
     l.ok = true;
     const Vec3 way = f.to - f.from;
-    l.late = lean_off(f, g_cam_ecef + g_way * kLeanSpareS) > 1 || g_spot < f.spot / 1.1f || worst > 1.18f ||
+    l.late = lean_off(f, g_cam_ecef + g_way * kLeanSpareS) > 1 || (f.cut && cut_off(f.cut_at, f.cut_above, g_cam_ecef + g_way * kLeanSpareS) > 1) || g_spot < f.spot / 1.1f || worst > 1.18f ||
              g_spot > 1.6f * f.spot || (g_way.len() < 5 && way.dot(way) > 4.0 * f.beside * f.beside);  // more lamps than it takes by now
 }
 bool in_view(const Cell& c, double spare) {
@@ -1758,6 +1856,7 @@ void lean_job(Cell& c, Job& j) {
     f.spot = j.spots.spot = g_spot;
     f.night = g_fx[1];
     j.late = f.night > 0.5f;
+    if (cut_usable()) { j.cut = g_cut; f.cut_at = g_cut->at; f.cut_above = (float)g_cut->cut.above; f.cut_ver = g_cut->ver; f.cut_hills = g_cut->hills; }
     for (const Vec3& p : {f.from, f.to, f.from + way * 0.5, f.from + e * f.beside, f.from - e * f.beside, f.from + n * f.beside, f.from - n * f.beside,
                           f.from + g_cam_up * f.above, f.from - g_cam_up * f.above}) {
         const Vec3 q = p - O;
@@ -1800,7 +1899,7 @@ void tick_leans() {
         Cell& c = g_cells[ci];
         if (!is_far(c.cur) || c.want != kFarBand) continue;
         lean_check(c);
-        if ((!c.lean || !c.lean->ok || c.lean->late || c.fstate[kLeanBand] == 0) && g_lean_budget >= 1 && lean_wanted(c, true)) {
+        if ((!c.lean || !c.lean->ok || c.lean->late || c.fstate[kLeanBand] == 0 || cut_helps(c)) && g_lean_budget >= 1 && lean_wanted(c, true)) {
             if (in_view(c, 0.3)) g_lean_seen_t = g_walk_t;
             lean_ask(ci);
         }
@@ -2451,7 +2550,7 @@ void tile_built(Tile& t) {
     if (t.tree->nodes.empty()) { t.tree.reset(); t.state = T_EMPTY; g_trash.push_back(std::move(t.work)); return; }
     g_src_bytes += t.tree->lamp_bytes;
     t.state = T_READY;
-    if (w.hills) { g_hills[{t.lat, t.lon}] = w.hills; g_hills_new = true; }
+    if (w.hills) { g_hills[{t.lat, t.lon}] = w.hills; g_hills_new = true; ++g_hills_ver; }
     g_checks.insert(g_checks.end(), w.checks.begin(), w.checks.end());
     ++g_tiles_built;
     log("stream: tile %+03d%+04d ready: %zu lamps, %zu road km, %s %.0f ms + build %.0f ms, %zu cells (%s), ground %s (%zu DSF terrain points), lamp mix: %s%s", t.lat, t.lon,
@@ -2617,13 +2716,14 @@ void process_done() {
             c.fstate[j.band] = j.ok ? 2 : 3;
             c.lights[j.band] = j.count;
             if (j.band == kFarBand) c.both = j.both;
-            if (j.band == kLeanBand) c.lean->file.both = j.both;
+            if (j.band == kLeanBand) { c.lean->file.both = j.both; c.lean->file.cut = j.less; }
             c.flick[j.band] = j.flick > 0;
             ++g_writes_done;
             continue;
         }
         if (j.type == J_DELETE_DIR) continue;
         if (j.type == J_SKY) { take_sky(std::move(j.sky)); continue; }
+        if (j.type == J_CUT) { take_cut(std::move(j.look)); continue; }
         auto it = g_tiles.find({j.lat, j.lon});
         if (it == g_tiles.end()) continue;  // tile unloaded meanwhile
         Tile* tp = &it->second;
@@ -3421,6 +3521,7 @@ float loop_cb(float, float, int, void*) {
         tick_been(t_start, geo::to_ecef(cla, clo, cal), cal);
         tick_camera(t_start, geo::to_ecef(cla, clo, cal));
         tick_sky(t_start);
+        tick_cut(t_start);
         double a = qpc_us();
         if (t_start - g_last_tile_update > 1e6) {
             g_last_tile_update = t_start;
@@ -4661,6 +4762,7 @@ int cmd_cb(XPLMCommandRef cmd, XPLMCommandPhase phase, void*) {
 }
 
 }  // namespace
+namespace lg { bool stream_at_rest() { return stream_idle(); } }  // for tests/look_tool.cpp
 
 PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     std::strcpy(name, "LumenGrid");

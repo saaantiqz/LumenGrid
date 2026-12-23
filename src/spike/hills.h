@@ -35,4 +35,17 @@ private:
     void place(double lat, double lon, double& x, double& y) const;
 };
 
+// What the ground hides from everywhere near a place, lamp by lamp: seen from five eyes there, all of them higher than the
+// camera may be, and with room to spare.
+struct HillCut {
+    static constexpr double kBeside = 300, kSpare = 10;  // metres: the places it holds for; a lamp's height
+    double above = 12;                                   // ... and how far up; the eyes are 3 m higher
+    void look(const Skyline::Tiles& tiles, double lat, double lon, double h, double far_m);  // for a worker
+    struct Frame { double lat, lon, h, dlat, dlon; };    // of lights that stand x m east, y up and z south of a place
+    static Frame frame(double lat, double lon, double h);
+    bool hides(const Frame& f, float x, float y, float z) const;
+private:
+    Skyline sky_[5];
+};
+
 }  // namespace lg::spike
