@@ -48,9 +48,10 @@ struct Geo { int l, t, r, b; bool vr, popped; };
 bool drawing_window(Geo& g);                          // inside a draw callback: which window
 std::string menu_names();
 extern int widgets_made, instances;
-struct Placed { double x, y, z; float value[8]; };    // where an instance was last put, and its dataref values
+struct Placed { double x, y, z; float value[8]; const void* obj; };  // where an instance was last put, its dataref values, its object
 const Placed& placed(const void* instance);
 extern size_t placements;
+extern void (*load_asked)(const void* obj, void* ref);  // an object is asked for (plugin's own ref)
 extern std::string widget_texts;
 extern std::string log_text;
 }  // namespace fake

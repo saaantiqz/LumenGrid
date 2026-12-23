@@ -407,9 +407,9 @@ void XPLMCommandOnce(XPLMCommandRef) {}
 void XPLMControlCamera(XPLMCameraControlDuration, XPLMCameraControl_f, void*) {}
 void XPLMDontControlCamera(void) {}
 void XPLMReadCameraPosition(XPLMCameraPosition_t* p) { *p = XPLMCameraPosition_t{}; p->zoom = 1; }
-namespace { struct Inst { Placed p{}; int n = 0; }; struct Load { XPLMObjectLoaded_f f; void* r; int due; }; std::deque<Load> g_loads; }
+namespace { struct Inst { Placed p{}; int n = 0; }; struct Load { XPLMObjectLoaded_f f; void* r; int due; XPLMObjectRef o; }; std::deque<Load> g_loads; }
 const Placed& fake::placed(const void* i) { return ((const Inst*)i)->p; }
-XPLMInstanceRef XPLMCreateInstance(XPLMObjectRef, const char** refs) { ++instances; Inst* i = new Inst; while (refs[i->n]) ++i->n; return (XPLMInstanceRef)i; }
+XPLMInstanceRef XPLMCreateInstance(XPLMObjectRef o, const char** refs) { ++instances; Inst* i = new Inst; i->p.obj = o; while (refs[i->n]) ++i->n; return (XPLMInstanceRef)i; }
 void XPLMDestroyInstance(XPLMInstanceRef i) { --instances; delete (Inst*)i; }
 void XPLMInstanceSetAutoShift(XPLMInstanceRef) {}
 void XPLMInstanceSetPositionDouble(XPLMInstanceRef r, const XPLMDrawInfoDouble_t* p, const float* v) {
@@ -419,8 +419,13 @@ void XPLMInstanceSetPositionDouble(XPLMInstanceRef r, const XPLMDrawInfoDouble_t
     ++placements;
 }
 XPLMObjectRef XPLMLoadObject(const char*) { return (XPLMObjectRef)new int(0); }
-void XPLMLoadObjectAsync(const char*, XPLMObjectLoaded_f f, void* r) { if (cfg.load_frames > 0) g_loads.push_back({f, r, g_cycle + cfg.load_frames}); else f((XPLMObjectRef)new int(0), r); }
-void fake::finish_loads() { for (int n = 0; n < 8 && !g_loads.empty() && g_loads.front().due <= g_cycle; ++n) { const Load l = g_loads.front(); g_loads.pop_front(); l.f((XPLMObjectRef)new int(0), l.r); } }
+void (*fake::load_asked)(const void*, void*) = nullptr;
+void XPLMLoadObjectAsync(const char*, XPLMObjectLoaded_f f, void* r) {
+    const XPLMObjectRef o = (XPLMObjectRef)new int(0);
+    if (fake::load_asked) fake::load_asked(o, r);
+    if (cfg.load_frames > 0) g_loads.push_back({f, r, g_cycle + cfg.load_frames, o}); else f(o, r);
+}
+void fake::finish_loads() { for (int n = 0; n < 8 && !g_loads.empty() && g_loads.front().due <= g_cycle; ++n) { const Load l = g_loads.front(); g_loads.pop_front(); l.f(l.o, l.r); } }
 void XPLMUnloadObject(XPLMObjectRef o) { delete (int*)o; }
 XPLMProbeRef XPLMCreateProbe(XPLMProbeType) { return (XPLMProbeRef)1; }
 void XPLMDestroyProbe(XPLMProbeRef) {}

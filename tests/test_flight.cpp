@@ -12,6 +12,7 @@
 
 #include "fake_xp/fake_xplm.h"
 #include "lamps/streets.h"
+#include "lamp_film.h"
 
 namespace fs = std::filesystem;
 // Nothing outside: no web, no clipboard, no windows of the system.
@@ -23,7 +24,7 @@ std::string https_get(const char*, const char*, const char*) { return ""; }
 }  // namespace plat
 
 namespace {
-constexpr double kFrame = 1 / 20.0, kFrameLoading = 1 / 120.0;  // 20 FPS: what a big city at night runs at
+constexpr double kFps = 12, kFrame = 1 / kFps, kFrameLoading = 1 / 120.0;  // 12 FPS: a user's flight over Los Angeles (12-16)
 constexpr double kSettle = 1.5;  // seconds after a jump of the camera until the pieces must be right again
 struct Look { double off_px = 0; size_t lights = 0, late = 0, wrong[3] = {}; };  // late: over half a pixel off; wrong: too bright or dim, by over...
 constexpr double kWrong[3] = {1.2, 1.35, 1.7};
@@ -111,11 +112,13 @@ int main(int argc, char** argv) {
     fake::cfg.lat0 = real ? 33.94 : 50.5; fake::cfg.lon0 = real ? -118.40 : 8.5;
     fake::cfg.load_frames = 1;  // as in the sim (a user's log: as many loads a frame as the plugin asks for at once)
     fake::begin();
+    fake::load_asked = film::loaded;
     auto cam = [](double x, double y, double z) {
         fake::set("sim/graphics/view/view_x", x); fake::set("sim/graphics/view/view_y", y); fake::set("sim/graphics/view/view_z", z);
     };
     const double ph = 7650;
     fake::set("sim/flightmodel/position/local_y", ph);
+    fake::set("sim/flightmodel/position/y_agl", ph);
     fake::set("sim/graphics/scenery/sun_pitch_degrees", -30); fake::set("sim/graphics/scenery/percent_lights_on", 1);
     fake::set("sim/time/local_time_sec", 22 * 3600); fake::set("sim/graphics/view/visibility_effective_m", 100000);
     double fov = 83;
@@ -155,50 +158,75 @@ int main(int argc, char** argv) {
 
     // Where the camera is, seconds into each part. The aircraft stays at 7,650 m above the middle.
     struct Pose { double x, y, z, fov; };
-    struct Part { const char* name; double s; int fast; Pose (*at)(double); };
+    struct Part { const char* name; double s; int fast; Pose (*at)(double); double craft = 7650; };  // craft: height of the aircraft
     static const auto orbit = [](double t, double r, double y, double speed, double f) { const double w = t * speed / r; return Pose{r * std::sin(w), y, r * std::cos(w), f}; };
-    const Part parts[] = {
-        {"cruise, 250 m/s", 3, 0, [](double t) { return Pose{250 * t, 7650, 0, 83}; }},
+    const Part all[] = {
+        {"cruise, 250 m/s", 3, 0, [](double) { return Pose{0, 7650, 0, 83}; }},
         {"outside view swings, 3 km/s", 6, 0, [](double t) { return orbit(t, 6000, 7650, 3000, 83); }},
         {"outside view swings, 9 km/s", 6, 1, [](double t) { return orbit(t, 9000, 8200, 9000, 83); }},
         {"up and down, 4 to 13 km", 6, 1, [](double t) { return Pose{3000, 8500 - 4500 * std::cos(t * 1.8), 3000, 83}; }},
-        {"low, 1,500 m, 2 km/s", 6, 1, [](double t) { return orbit(t, 7000, 1530, 2000, 73); }},
+        {"low, 1,500 m, 2 km/s", 6, 1, [](double t) { return orbit(t, 7000, 1530, 2000, 73); }, 40},
         {"zoom, 45 to 100 degrees", 6, 1, [](double t) { return Pose{0, 7650, 9000, 72.5 + 27.5 * std::sin(t * 2.1)}; }},
-        {"standing still after it", 6, 0, [](double) { return Pose{0, 7650, 9000, 83}; }},
+        {"up and down, 0.8 to 5.8 km", 8, 1, [](double t) { Pose p = orbit(t, 3000, 3300 - 2500 * std::cos(t * 2.4), 1500, 100); return p; }, 40},
+        {"standing still after it", 6, 0, [](double) { return Pose{0, 3300, 3000, 100}; }, 40},
     };
+    std::vector<Part> parts;  // LG_PARTS=0,3,7: only these, in this order, so two halves can fly at the same time
+    if (const char* only = std::getenv("LG_PARTS")) { for (const char* k = only; *k; ++k) if (*k >= '0' && *k < '0' + (int)std::size(all)) parts.push_back(all[*k - '0']); }
+    else parts.assign(std::begin(all), std::end(all));
     std::printf("lights off their place: most, share over 0.5 px (average / worst frame); glow wrong by 1.2 x, 1.35 x, 1.7 x: share of lights (average / worst frame);\njump: worst frame at 1.35 x in the first %.1f s, not in the others\n", kSettle);
     std::printf("%-28s | %6s %11s | %11s %11s %11s %5s | %6s %6s %8s %7s | %s\n", "part", "px", "late", "1.2 x", "1.35 x", "1.7 x", "jump", "ms avg", "ms max", "places/f", "files/s", "lights");
+    std::vector<size_t> film_from;
     for (const Part& p : parts) {
         const int n = (int)(p.s / kFrame), n0 = (int)(kSettle / kFrame);
         double off = 0, late = 0, late_max = 0, wrong[3] = {}, wrong_max[3] = {}, ms = 0, ms_max = 0, lights = 0, jump = 0;
-        size_t rest0 = 0;
+        size_t rest0 = 0, why0[6], asks[5] = {};
+        const size_t l0 = g_loads_done;
+        std::copy(g_why, g_why + 6, why0);
+        film_from.push_back(film::frames.size());
         const size_t w0 = g_writes_done, p0 = fake::placements;
         for (int i = 0; i < n; ++i) {
-            if (i == n - 20) rest0 = g_writes_done;
+            if (i == n - (int)kFps) rest0 = g_writes_done;
             const Pose v = p.at(i * kFrame);
-            cam(v.x, v.y, v.z);
+            const double x = p.name == all[0].name ? 250.0 * i * kFrame : 0;
+            fake::set("sim/flightmodel/position/local_x", x);
+            fake::set("sim/flightmodel/position/local_y", p.craft);
+            fake::set("sim/flightmodel/position/y_agl", p.craft);
+            cam(v.x + x, v.y, v.z);
             fake::set("sim/graphics/view/field_of_view_deg", v.fov);
             const double m = frame(kFrame);
+            film::shoot();
+            for (const LoadReq& q : g_load_reqs) { const Cell& k = g_cells[q.cell]; ++asks[k.hole && g_frame - k.hole <= 8 ? 0 : (k.wait_last && g_frame - k.wait_last <= 8) || (k.soon && g_frame - k.soon <= 8) ? 1 : q.seen ? 2 : k.cur >= 0 ? 3 : 4]; }
             ms += m; ms_max = std::max(ms_max, m);
             const Look l = look(v.fov);
             off = std::max(off, l.off_px);
             if (i < n0) { jump = std::max(jump, 100.0 * l.wrong[1] / std::max<size_t>(1, l.lights)); continue; }
-            const double all = 100.0 / std::max<size_t>(1, l.lights), la = all * l.late;
+            const double pct = 100.0 / std::max<size_t>(1, l.lights), la = pct * l.late;
             late += la / (n - n0); late_max = std::max(late_max, la);
-            for (int k = 0; k < 3; ++k) { wrong[k] += all * l.wrong[k] / (n - n0); wrong_max[k] = std::max(wrong_max[k], all * l.wrong[k]); }
+            for (int k = 0; k < 3; ++k) { wrong[k] += pct * l.wrong[k] / (n - n0); wrong_max[k] = std::max(wrong_max[k], pct * l.wrong[k]); }
             lights += (double)l.lights / (n - n0);
         }
         std::printf("%-28s | %6.2f %5.1f/%5.1f | %5.1f/%5.1f %5.1f/%5.1f %5.1f/%5.1f %5.1f | %6.2f %6.2f %8.0f %7.0f | %.0f\n", p.name, off, late, late_max, wrong[0], wrong_max[0], wrong[1], wrong_max[1], wrong[2], wrong_max[2], jump, ms / n, ms_max, (double)(fake::placements - p0) / n, (g_writes_done - w0) / p.s, lights);
 
+        std::printf("    written again: lamps missing %zu, strength %zu, wires %zu, too many %zu, glow %zu; pieces taking over %zu\n", g_why[0] - why0[0], g_why[1] - why0[1], g_why[2] - why0[2], g_why[3] - why0[3], g_why[4] - why0[4], g_why[5] - why0[5]);
+        std::printf("    loads a frame %.1f; waiting to load, average: nothing shown %zu, takes over %zu, seen %zu, other band %zu, ahead %zu\n", (double)(g_loads_done - l0) / n, asks[0] / n, asks[1] / n, asks[2] / n, asks[3] / n, asks[4] / n);
         const size_t rest_writes = g_writes_done - rest0;  // in the last second
-        if (&p == parts + std::size(parts) - 1) std::printf("files written in the last second at rest: %zu\n", rest_writes);
+        if (&p == &parts.back()) std::printf("files written in the last second at rest: %zu\n", rest_writes);
         std::fflush(stdout);
         if (!real) {
-            if (&p == parts + std::size(parts) - 1) check(rest_writes < 5, "a camera at rest: no file is written again");
+            if (&p == &parts.back()) check(rest_writes < 5, "a camera at rest: no file is written again");
             check(off < 0.5, "no light is half a pixel away from its place");
-const bool easy = !p.fast;  // the camera of a flight, or at rest: nothing to see at all
+            const bool easy = !p.fast;  // the camera of a flight, or at rest: nothing to see at all
             check(easy ? wrong[1] < 2 && wrong_max[1] < 8 : wrong[1] < 15 && wrong_max[2] < 8, "the glow follows the camera");
         }
+    }
+    std::printf("\nWhat one sees change, lamp by lamp (1 in 8 looked at):\n%-28s | %9s %9s | %5s %5s %5s | %9s | %6s %6s | %s\n", "part", "change/s", "needed", "pops", "again", "over", "flips/s", "dark", "bright", "lamps");
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const film::Result r = film::watch(film_from[i], i + 1 < parts.size() ? film_from[i + 1] : film::frames.size(), kFps);
+        std::printf("%-28s | %7.1f %% %7.1f %% | %5.1f %5.1f %5.1f | %9.2f | %4.1f %% %4.1f %% | %zu\n", parts[i].name, r.change, r.needed, r.pops, r.again, r.over, r.flips, r.dark, r.bright, r.lamps);
+        std::fflush(stdout);
+        if (real || i + 1 < 4) continue;  // the first parts take the city to the outside view, once
+        check(r.dark < 3, "no block goes without its light");
+        check(r.flips < 0.05 && r.change < 4, "the city stays as it is while the camera swings");
     }
     check(fake::errors == 0, "no X-Plane call is misused");
     XPluginDisable();
