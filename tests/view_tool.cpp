@@ -10,7 +10,8 @@
 //             [--q 0..3] [--boost A] [--bright B] [--xp-edge KM] [--fwy FILE] [--no-xp] [--no-lg] [--lg-from KM]
 //             [--radius KM] [--expo K] [--haze KM] [--csv FILE]
 //             [--thin KM] preview of an idea (docs/06), not in the plugin: far lights are real lamps on their roads,
-//             fewer with distance (every 2nd, 4th... along the road; KM is where side streets start to thin)
+//             fewer with distance (every 2nd, 4th... along the road; KM is where side streets start to thin;
+//             --thin-main N: main roads start N times further out)
 #include "common/png_write.h"
 #include "look_sim.h"
 #include "scenery/airports.h"
@@ -94,7 +95,7 @@ struct Tile { int la = 0, lo = 0; std::vector<lamps::RoadLamp> l; std::vector<fl
 int main(int argc, char** argv) {
     std::string cache, root = "D:/SteamLibrary/steamapps/common/X-Plane 12", fwy, out, csv;
     bool from_root = false, draw_xp = true, draw_lg = true;
-    double thin = 0;
+    double thin = 0, thin_main = 2.2;
     double pose[7] = {}, xp_edge = 21000, lg_from = 0, radius = 0, expo = 0, haze = 65000, power = 0.55, boost = 0.25, bright = 0.8;
     int W = 1920, H = 1080, q = 2;
     for (int i = 1; i < argc; ++i) {
@@ -114,6 +115,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-lg") draw_lg = false;
         else if (a == "--lg-from") lg_from = std::atof(val()) * 1000;
         else if (a == "--thin") thin = std::atof(val()) * 1000;
+        else if (a == "--thin-main") thin_main = std::atof(val());
         else if (a == "--radius") radius = std::atof(val()) * 1000;
         else if (a == "--expo") expo = std::atof(val());
         else if (a == "--pow") power = std::atof(val());
@@ -216,6 +218,7 @@ int main(int argc, char** argv) {
             double r[4];
             const float c[3] = {0.645f, 0.774f, 1.0f};
             while (std::fread(r, 8, 4, f) == 4) {
+                if (r[3] > 1.5) continue;  // a main road X-Plane has no lamps on
                 const geo::Vec3 p = fr.at(r[0], r[1], r[2] + 14);
                 if (std::hypot(p.x, p.y, p.z - calt) <= xp_edge) draw(0, p, r[3] > 0.5 ? 18000 : 21000, c, 1, 0, 0);
             }
@@ -234,7 +237,7 @@ int main(int argc, char** argv) {
             if (d < (draw_xp ? xp_edge : 0) || d > vis) return;
             const double bla = (std::floor(lat * 64) + 0.5) / 64, blo = (std::floor(lon * 64) + 0.5) / 64;
             const double bd = std::hypot(spike::ground_dist(clat, clon, bla, blo), calt) * band_jitter(bla, blo);
-            const double d0 = thin * (kind == scen::LAMP_HIGHWAY ? 5.0 : kind == 1 ? 2.2 : 1.0);
+            const double d0 = thin * (kind == scen::LAMP_HIGHWAY ? 5.0 : kind == 1 ? thin_main : 1.0);
             double f = bd <= d0 ? 1.0 : (d0 / bd) * (d0 / bd);
             f = std::pow(2.0, -0.5 * std::ceil(-2.0 * std::log2(f)));
             if (rank(i) >= f) return;
@@ -251,7 +254,11 @@ int main(int argc, char** argv) {
         if (FILE* f = fwy.empty() ? nullptr : std::fopen(fwy.c_str(), "rb")) {
             double r[4];
             const float c[3] = {0.645f, 0.774f, 1.0f};
-            for (uint32_t i = 0; std::fread(r, 8, 4, f) == 4; ++i) one(fr.at(r[0], r[1], r[2] + 14), r[0], r[1], i, scen::LAMP_HIGHWAY, r[3] > 0.5 ? 18000 : 21000, c);
+            for (uint32_t i = 0; std::fread(r, 8, 4, f) == 4; ++i) {
+                const float m[3] = {0.93f, 0.74f, 0.55f};  // value 2: a main road without lamps in the road file
+                if (r[3] > 1.5) one(fr.at(r[0], r[1], r[2]), r[0], r[1], i, scen::LAMP_PRIMARY, 11000, m);
+                else one(fr.at(r[0], r[1], r[2] + 14), r[0], r[1], i, scen::LAMP_HIGHWAY, r[3] > 0.5 ? 18000 : 21000, c);
+            }
             std::fclose(f);
         }
     }
