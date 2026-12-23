@@ -2,10 +2,14 @@
 // LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #include "scenery/netdef.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <sstream>
+#include <tuple>
 
 namespace lg::scen {
 
@@ -36,6 +40,24 @@ bool is_boat_model(const std::string& obj_path) {
         if (s.find(w) != std::string::npos) return true;
     return false;
 }
+bool is_rail_model(const std::string& obj_path) {
+    std::string s = obj_path;
+    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+    for (const char* w : {"train", "tram", "rail", "locomotive", "subway"})
+        if (s.find(w) != std::string::npos) return true;
+    return false;
+}
+
+static RoadClass road_class(const RoadType& t) {
+    int lamp = -1;
+    for (const LampRule& r : t.lamps) lamp = r.kind > lamp ? r.kind : lamp;
+    if (!t.cars && lamp < 0) return ROAD_PATH;
+    // Speeds in X-Plane's and simHeaven's road files: freeways and their ramps 44-65 m/s, main roads 20-32,
+    // town streets 11-15, car parks and service roads 8.
+    if (lamp == LAMP_HIGHWAY || (t.speed >= 40 && t.width >= 12)) return ROAD_MOTORWAY;
+    if (lamp == LAMP_PRIMARY || t.lanes >= 4 || (t.speed >= 20 && t.width >= 12)) return ROAD_MAIN;
+    return t.speed > 0 && t.speed <= 9 ? ROAD_PATH : ROAD_SIDE;
+}
 
 bool parse_net(const std::string& text, NetDef& out) {
     out = NetDef{};
@@ -46,8 +68,9 @@ bool parse_net(const std::string& text, NetDef& out) {
     bool have_virtual = false;
     bool last_was_lamp = false;
     std::vector<std::string> t;
-    std::vector<bool> boat_model;                      // CAR_MODEL list, in order: is it a ship or boat
-    std::unordered_map<RoadType*, int> boat_lanes;     // lanes of each type whose vehicle is a boat
+    std::vector<uint8_t> model;                        // CAR_MODEL list, in order: 0 car, 1 ship or boat, 2 train
+    std::unordered_map<RoadType*, int> car_lines, not_cars[3];  // CAR lines of each type: all, and by model kind
+    std::set<std::tuple<RoadType*, std::string, int>> lane_seen;  // direction and position (dm)
     while (std::getline(in, line)) {
         t.clear();
         std::istringstream ls(line);
@@ -63,20 +86,23 @@ bool parse_net(const std::string& text, NetDef& out) {
             cur->center = cur->width * 0.5f;
             last_was_lamp = false;
         } else if (k == "CAR_MODEL" && t.size() >= 2) {
-            boat_model.push_back(is_boat_model(t[1]));
+            model.push_back(is_boat_model(t[1]) ? 1 : is_rail_model(t[1]) ? 2 : 0);
         } else if ((k == "CAR_DRAPED" || k == "CAR_GRADED") && cur) {
             cur->cars = true;
-            if (cur->lanes < 255) ++cur->lanes;
-            // Last field: index into the CAR_MODEL list.
+            if (t.size() >= 4) cur->speed = std::max(cur->speed, num(t[3]));
+            if (t.size() < 3 || lane_seen.insert({cur, t[1], (int)std::lround(num(t[2]) * 10)}).second)
+                if (cur->lanes < 255) ++cur->lanes;
+            ++car_lines[cur];
+            // Last field: index into the CAR_MODEL list; numbers past its end are trains (TRAIN blocks).
             size_t mi = t.size() >= 6 ? (size_t)std::strtoul(t.back().c_str(), nullptr, 10) : (size_t)-1;
-            if (mi < boat_model.size() && boat_model[mi]) ++boat_lanes[cur];
+            if (mi != (size_t)-1 && !model.empty()) if (const int kind = mi < model.size() ? model[mi] : 2) ++not_cars[kind][cur];
         } else if (k == "ROAD_CENTER" && t.size() >= 2 && cur) {
             cur->center = num(t[1]);
         } else if (k == "ROAD_DRAPED" && t.size() >= 3) {
             cur_virtual = (uint32_t)std::strtoul(t[2].c_str(), nullptr, 10);
             have_virtual = true;
         } else if (k == "ROAD_DRAPE_CHOICE" && t.size() >= 3 && have_virtual) {
-            if (num(t[1]) <= 0.0f) out.drape_choices[cur_virtual].push_back((uint32_t)std::strtoul(t[2].c_str(), nullptr, 10));
+            if (const uint32_t id = (uint32_t)std::strtoul(t[2].c_str(), nullptr, 10)) out.drape_choices[cur_virtual].push_back(id);
         } else if ((k == "OBJECT_DRAPED" || k == "OBJECT_GRADED") && t.size() >= 11 && cur) {
             last_was_lamp = t[1] == "DIST" && t[2].find("/streetlights/") != std::string::npos;
             if (!last_was_lamp) continue;
@@ -112,15 +138,18 @@ bool parse_net(const std::string& text, NetDef& out) {
     }
     // Ship and ferry routes (simHeaven X-World "net2-ships" draws them as a road network with boats for
     // cars): not roads. No lamps, no traffic, no house light along them.
+    // Railway and tram tracks: the same, with trains.
     for (auto& [id, rt] : out.types) {
-        auto b = boat_lanes.find(&rt);
-        if (b == boat_lanes.end() || b->second < rt.lanes) continue;
-        out.lamp_rules -= rt.lamps.size();
-        rt.lamps.clear();
-        rt.cars = false;
-        rt.lanes = 0;
-        rt.waterway = true;
-        ++out.waterways;
+        for (int k = 1; k <= 2; ++k) {
+            auto b = not_cars[k].find(&rt);
+            if (b == not_cars[k].end() || b->second < car_lines[&rt]) continue;
+            out.lamp_rules -= rt.lamps.size();
+            rt.lamps.clear();
+            rt.cars = false;
+            rt.lanes = 0;
+            if (k == 1) { rt.waterway = true; ++out.waterways; }
+        }
+        rt.cls = road_class(rt);
     }
     return !out.types.empty();
 }

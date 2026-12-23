@@ -313,11 +313,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
     auto main_road = [&](const scen::Chain& c) -> bool {
         if (c.count < 2 || c.def >= tn.defs.size() || !tn.defs[c.def]) return false;
         const scen::RoadType* rt = tn.defs[c.def]->resolve(c.subtype);
-        if (!rt || rt->lamps.empty()) return false;
-        if (rt->lanes >= 4) return true;
-        for (const scen::LampRule& r : rt->lamps)
-            if (r.kind >= scen::LAMP_PRIMARY) return true;
-        return false;
+        return rt && rt->cls >= scen::ROAD_MAIN;
     };
     std::unordered_map<uint64_t, uint8_t> main_ends;
     for (const scen::Chain& c : tn.dsf.chains)
@@ -361,8 +357,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
         const bool dark = rural_roads_dark(lat0 + py[0] / kDegLat, lon0 + px[0] / kx);
         const bool motorway_ok = opt.motorway > 0 || (opt.motorway < 0 && !dark);
         const bool country_ok = opt.country > 0 || (opt.country < 0 && !dark);
-        bool hwy_road = rt->lanes >= 6;
-        for (const scen::LampRule& r : rt->lamps) hwy_road |= r.kind == scen::LAMP_HIGHWAY;
+        const bool hwy_road = rt->cls == scen::ROAD_MOTORWAY, main_rd = rt->cls == scen::ROAD_MAIN;
         const bool rural_ok = hwy_road ? motorway_ok : country_ok;
         const bool heritage = heritage_centre(lat0 + py[0] / kDegLat, lon0 + px[0] / kx) || heritage_centre(lat0 + py.back() / kDegLat, lon0 + px.back() / kx);
 
@@ -393,7 +388,10 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                         RoadLamp L{};
                         L.lat = lat;
                         L.lon = lon;
-                        L.kind = (uint8_t)r.kind;
+                        // Main roads carry main-road lamps (about 2.2x a side street's output, docs/05), also where the
+                        // road file puts a side-street lamp model on them, as X-Plane's own does.
+                        const uint8_t kind = main_rd ? std::max<uint8_t>(r.kind, scen::LAMP_PRIMARY) : (uint8_t)r.kind;
+                        L.kind = kind;
                         L.head_m = head.ok ? head.y : r.kind == scen::LAMP_HIGHWAY ? 12.5f : r.kind == scen::LAMP_PRIMARY ? 10.0f : 8.5f;
                         // Lamp technology by ~2 km district (cities converted in batches, so it comes in patches),
                         // in the region's proportions; per-lamp brightness spread; a few lamps are out.
@@ -402,13 +400,13 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                         const RegionMix mix = region_mix(lat, lon);
                         // Highways keep sodium longest, arterials sit between highways and side streets (cities
                         // convert residential streets first): the orange arterial grid over white neighbourhoods.
-                        if (r.kind == scen::LAMP_HIGHWAY) L.color = u < mix.hwy_hps ? 0 : 2;
+                        if (kind == scen::LAMP_HIGHWAY) L.color = u < mix.hwy_hps ? 0 : 2;
                         else {
-                            float hps = r.kind == scen::LAMP_PRIMARY ? 0.4f * mix.res_hps + 0.6f * mix.hwy_hps : mix.res_hps;
+                            float hps = kind == scen::LAMP_PRIMARY ? 0.4f * mix.res_hps + 0.6f * mix.hwy_hps : mix.res_hps;
                             float v = (u - hps) / std::max(1e-3f, 1.0f - hps) * (1.0f - mix.res_hps);  // LED split as in the region
                             L.color = u < hps ? 0 : v < mix.res_2700 ? kColor2700 : (v -= mix.res_2700) < mix.res_3000 ? 1 : v < mix.res_3000 + mix.res_cool ? 3 : 2;
                             // Historic centres: about a third of the side-street lamps are lanterns (low, warm, dimmer).
-                            if (r.kind == scen::LAMP_RESIDENTIAL && heritage && heritage_centre(lat, lon) && unit(hash32(h ^ 0x1A27u)) < 0.35f) {
+                            if (kind == scen::LAMP_RESIDENTIAL && heritage && heritage_centre(lat, lon) && unit(hash32(h ^ 0x1A27u)) < 0.35f) {
                                 L.kind = kKindLantern;
                                 L.color = kColor2700;
                                 L.head_m = 4.5f;
@@ -429,14 +427,8 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
         // --- far traffic and roadside commercial light on lit arterials and highways. From the air these are
         // much of a city's light: freeways read as white/red streams, arterials are dotted with car parks and
         // petrol stations. Far only: up close X-Plane draws its own cars and buildings.
-        // Road class for traffic, car parks and junction masts: from X-Plane's lamp models where they tell
-        // (highway / primary lamps), else from the lane count, which every road network has (third-party
-        // networks such as simHeaven use their own lamp models).
-        int top = 0;
-        for (const scen::LampRule& r : rt->lamps) top = std::max<int>(top, r.kind);
-        if (rt->lanes >= 6) top = scen::LAMP_HIGHWAY;
-        else if (rt->lanes >= 4) top = std::max<int>(top, scen::LAMP_PRIMARY);
-        const bool hwy = top == scen::LAMP_HIGHWAY;
+        const int top = hwy_road ? scen::LAMP_HIGHWAY : main_rd ? scen::LAMP_PRIMARY : scen::LAMP_RESIDENTIAL;
+        const bool hwy = hwy_road;
         size_t seg = 0;
         // Point on the chain at arc length s, pushed `side` metres to the right of travel.
         auto at = [&](double s, double side, double& x, double& y) {
@@ -460,7 +452,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
         const RegionMix rmix = region_mix(lat0 + py[0] / kDegLat, lon0 + px[0] / kx);
         const double halfw = std::max(3.0, (double)rt->width * 0.5);
         // Corner lamps at junctions of lit main roads: two, on opposite corners, at the arterials' lamp height.
-        if (lit && top >= scen::LAMP_PRIMARY && !hwy) {
+        if (main_rd) {
             for (int end = 0; end < 2; ++end) {
                 const uint32_t pi = end ? c.count - 1 : 0, qi = end ? c.count - 2 : 1;
                 const uint64_t key = node_key(p[pi]);
@@ -481,11 +473,27 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                 }
             }
         }
-        // Unlit roads inside built-up areas: X-Plane's road type has no lamps, but real towns light these
+        // Main roads inside built-up areas whose road type has no lamps (simHeaven leaves most of its main roads
+        // dark): real towns light them first. Lamps on alternating sides about 45 m apart (US standards: up to 46 m
+        // on collectors, docs/05), in the arterials' lamp mix.
+        if (!lit && main_rd) {
+            uint32_t mh = hash32(chain_seed ^ 0xA27E1u);
+            double side = unit(mh) < 0.5f ? -1.0 : 1.0;
+            for (double s = unit(mh) * 45.0; s < len; mh = hash32(mh + 1), s += 41.0 + 8.0 * unit(mh), side = -side) {
+                double x, y;
+                at(s, side * (halfw + 1.0), x, y);
+                if (!near_built(lat0 + y / kDegLat, lon0 + x / kx) || unit(hash32(mh ^ 0xDEADu)) < kDeadShare) continue;
+                const uint32_t d = hash2((int32_t)std::floor(x / 2000.0), (int32_t)std::floor(y / 2000.0), 0xD157u + (uint32_t)lat0 * 131u + (uint32_t)lon0);
+                const float hps = 0.4f * rmix.res_hps + 0.6f * rmix.hwy_hps, u = unit(d);
+                const uint8_t col = u < hps ? 0 : residential_color(rmix, (u - hps) / std::max(1e-3f, 1.0f - hps) * (1.0f - rmix.res_hps) + rmix.res_hps);
+                emit(x, y, scen::LAMP_PRIMARY, col, 10.0f, mh, 0);
+            }
+        }
+        // Unlit side roads inside built-up areas: X-Plane's road type has no lamps, but real towns light these
         // streets. Sparse, low side-street lamps, drawn like our other lamps (from X-Plane's lamp range out).
         // Japan: security lights (防犯灯) on utility poles, ~30 m apart and dim (Panasonic, Yokohama spec): closer
         // and dimmer here, so the same light per street comes as finer cool-white dots.
-        if (!lit) {
+        if (!lit && !main_rd && !hwy) {
             const bool jp = std::strcmp(rmix.name, "Japan") == 0;
             const double gap = jp ? 55.0 : 100.0, var = jp ? 35.0 : 80.0;
             uint32_t uh = hash32(chain_seed ^ 0x0711u);

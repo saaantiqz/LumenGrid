@@ -4,6 +4,8 @@
 // Reads the street-lamp rules out of an X-Plane road network (.net) file.
 // Written from Laminar's public "Vector Network (.net) File Format Specification".
 //  VROAD / ROAD_DRAPED <mode> <virtual type> ... + ROAD_DRAPE_CHOICE <max AGL> <real type>: what a DSF subtype means.
+//  Real type 0 at a height = nothing drawn there: freeways only exist as raised types (X-Plane draws them graded).
+//  CAR_DRAPED|CAR_GRADED <direction> <lateral m> <speed m/s> <density> <car model>: one line per car model per lane.
 //  ROAD_TYPE <id> <width> ...; ROAD_CENTER <m from left edge>.
 //  OBJECT_DRAPED|OBJECT_GRADED DIST <obj> dx1 dx2 a1 a2 dist1 dist2 off1 off2 [lo hi]
 //  OBJECT_FREQ lo hi prd1 amp1 .. prd4 amp4  (fractal noise acceptance band for the previous object)
@@ -16,6 +18,9 @@
 namespace lg::scen {
 
 enum LampKind : uint8_t { LAMP_RESIDENTIAL = 0, LAMP_PRIMARY = 1, LAMP_HIGHWAY = 2 };
+// What a road is, from its lanes, width and how fast X-Plane's cars drive on it: road files of all makers have
+// those, while the names of lamp models differ.
+enum RoadClass : uint8_t { ROAD_PATH = 0, ROAD_SIDE = 1, ROAD_MAIN = 2, ROAD_MOTORWAY = 3 };
 
 struct LampRule {
     LampKind kind;
@@ -32,17 +37,19 @@ struct LampRule {
 struct RoadType {
     float width = 0, center = 0;
     bool cars = false;               // has CAR_DRAPED/CAR_GRADED lanes: a real road, not a railway or power line
-    uint8_t lanes = 0;               // number of CAR lanes (both directions): 4+ main road, 6+ motorway
+    uint8_t lanes = 0;               // lanes with cars, both directions (one lane has a CAR line per car model)
+    float speed = 0;                 // fastest car on it, m/s
+    RoadClass cls = ROAD_PATH;
     bool waterway = false;           // its "cars" are ships or boats (simHeaven's ship routes): water, never lit
     std::vector<LampRule> lamps;
 };
 
 struct NetDef {
     std::unordered_map<uint32_t, RoadType> types;
-    std::unordered_map<uint32_t, std::vector<uint32_t>> drape_choices;  // virtual type -> real types at ground level
+    std::unordered_map<uint32_t, std::vector<uint32_t>> drape_choices;  // virtual type -> real types, lowest first (0 left out)
     size_t lamp_rules = 0;
     size_t waterways = 0;  // road types whose vehicles are all boats
-    // Real road type for a DSF subtype (virtual types resolve to their first ground-level choice).
+    // Real road type for a DSF subtype (virtual types resolve to the first one that is drawn, lowest first).
     const RoadType* resolve(uint32_t subtype) const;
 };
 
@@ -51,5 +58,7 @@ bool parse_net_file(const std::string& path, NetDef& out);
 LampKind lamp_kind_for(const std::string& obj_path);
 // True for a vehicle model that is a ship or boat (by its path: ship, boat, ferry, yacht, ...).
 bool is_boat_model(const std::string& obj_path);
+// True for a train or tram: tracks have moving "cars" too, but no street lamps along them.
+bool is_rail_model(const std::string& obj_path);
 
 }  // namespace lg::scen

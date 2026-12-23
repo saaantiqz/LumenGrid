@@ -121,6 +121,21 @@ int main(int argc, char** argv) {
                               "ROAD_TYPE 9 10 10 0 1 1 1\nCAR_DRAPED 0 2.0 13 0 1\nCAR_DRAPED 1 2.0 13 0 0\n", n3));
         CHECK(n3.resolve(8401) && n3.resolve(8401)->waterway && !n3.resolve(8401)->cars && n3.resolve(8401)->lamps.empty());
         CHECK(n3.waterways == 1 && n3.lamp_rules == 0 && n3.resolve(9) && n3.resolve(9)->cars && !n3.resolve(9)->waterway);
+        // Freeways only exist as raised types: "nothing" (0) at ground level, the real type higher up. They used to
+        // resolve to nothing, so no freeway had lamps. Lanes are counted once, however many car models use them.
+        scen::NetDef n4;
+        CHECK(scen::parse_net("A\n800\nROADS\nCAR_MODEL lib/cars/car.obj\nCAR_MODEL lib/cars/truck.obj\n"
+                              "ROAD_DRAPED 0 100 0.1 0\nROAD_DRAPE_CHOICE 0.0 0\nROAD_DRAPE_CHOICE 0.0 0\nROAD_DRAPE_CHOICE 8.0 10003\nROAD_DRAPE_CHOICE 150.0 10005\n"
+                              "ROAD_DRAPED 0 82 0.1 0\nROAD_DRAPE_CHOICE 0.0 8201\nROAD_DRAPE_CHOICE 7.0 8203\n"
+                              "ROAD_TYPE 10003 17.25 32 0 1 1 1\nCAR_GRADED 0 5.0 45 0.02 0\nCAR_GRADED 0 5.0 40 0.02 1\nCAR_GRADED 0 8.5 45 0.02 0\n"
+                              "OBJECT_GRADED DIST lib/g10/streetlights/HwyLt1BarMnt.obj 14 14 -90 -90 96 96 10 10 2 2\n"
+                              "ROAD_TYPE 8201 8 32 0 1 1 1\nCAR_DRAPED 0 2.0 11 0.02 0\nCAR_DRAPED 0 2.0 11 0.02 1\nCAR_DRAPED 1 6.0 11 0.02 0\nCAR_DRAPED 1 6.0 11 0.02 1\n"
+                              "ROAD_TYPE 30 14.5 32 0 1 1 1\nCAR_DRAPED 0 2.0 22 0.02 0\nCAR_DRAPED 1 6.0 22 0.02 1\n"
+                              "ROAD_TYPE 150 10 32 0 1 1 1\nCAR_DRAPED 0 2.0 50 0.02 2\n", n4));
+        CHECK(n4.resolve(100) && n4.resolve(100)->lamps.size() == 1 && n4.resolve(100)->lanes == 2 && n4.resolve(100)->cls == scen::ROAD_MOTORWAY);
+        CHECK(n4.resolve(82) && n4.resolve(82)->lanes == 2 && n4.resolve(82)->cls == scen::ROAD_SIDE);
+        CHECK(n4.resolve(30) && n4.resolve(30)->cls == scen::ROAD_MAIN);
+        CHECK(n4.resolve(150) && !n4.resolve(150)->cars && !n4.resolve(150)->waterway);  // tracks are not streets
         CHECK(scen::is_boat_model("simheaven/ships/inland.obj") && scen::is_boat_model("lib/Boats/Yacht.obj") && !scen::is_boat_model("lib/cars/sedan.obj"));
     }
 
@@ -299,6 +314,20 @@ int main(int argc, char** argv) {
             c.first = first;
             c.count = 2;
             grid.dsf.chains.push_back(c);
+        }
+        // The same town's main road, on which the road file has no lamps: lit too, about every 45 m.
+        {
+            scen::TileNetworks mr = vil;
+            auto dark_main = std::make_shared<scen::NetDef>(*withcars);
+            dark_main->types[701].lamps.clear();
+            dark_main->types[701].cls = scen::ROAD_MAIN;
+            mr.defs[0] = dark_main;
+            auto bm2 = lamps::built_map({mr, grid});
+            o3.clear();
+            lamps::place_lamps(mr, [](double, double) { return true; }, o3, s3, nullptr, {}, &bm2);
+            size_t np = 0;
+            for (const auto& l : o3) np += l.kind == scen::LAMP_PRIMARY && !l.far_only;
+            CHECK(np >= 5 && np <= 20);  // only the stretch inside the town
         }
         std::vector<scen::TileNetworks> both = {vil, grid};
         auto bm = lamps::built_map(both);
