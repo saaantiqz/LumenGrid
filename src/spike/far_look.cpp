@@ -59,7 +59,7 @@ constexpr double kEarthR = 6371000.0;
 // apart from each other: wider gaps there keep the number of lights about the same at every altitude.
 static inline float across_m(double d, float alpha, double height) {
     const double q = d / 80000.0;
-    return (float)(alpha * (1.0 + std::clamp(height, 0.0, 14000.0) / 7000.0) * d / std::sqrt(1.0 + q * q));
+    return (float)(alpha * (1.0 + std::clamp(height, 0.0, 14000.0) / 5500.0) * d / std::sqrt(1.0 + q * q));
 }
 static inline float smooth(float a, float b, float x) {
     const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
@@ -81,6 +81,9 @@ static inline Seen see(double dx, double dy, double dz, float alpha) {
     const double r2 = dx * dx + dz * dz, r = std::sqrt(r2) + 1e-6, d = std::sqrt(r2 + dy * dy) + 1e-6;
     return {across_m(d, alpha, dy + r2 / (2.0 * kEarthR)), std::max(kMinGraze, (float)(dy / d)), (float)(dx / r), (float)(dz / r), d};
 }
+// X-Plane draws every lamp up to about 21 km (from 2,300 m); just past that more streets stay than further out, so the
+// city does not get emptier in one step there.
+static inline float rows_at(double d, float rows) { return rows * (1.0f - 0.4f * smooth(14000.0f, 21000.0f, (float)d) * (1.0f - smooth(24000.0f, 48000.0f, (float)d))); }
 static inline float street_cos(const Seen& s, float th) { return s.sx * std::sin(th) - s.sz * std::cos(th); }
 
 void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<LodLight>& out) {
@@ -91,6 +94,7 @@ void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<L
     for (int i = 0; i < 4; ++i) lrow[i] = std::log2(kRowsByRoad[i]);
     for (const LodLight& l : in) {
         const Seen s = see(v.x - l.x, v.y - l.y, v.z - l.z, v.alpha);
+        const float rows = rows_at(s.d, v.rows);
         LodLight q = l;
         float others = 0;  // share of this lamp's light that is really that of streets left out beside it
         // X-Plane's lamps lie on ours up to where it stops drawing them (~21 km from 2,300 m); from there ours alone keep
@@ -100,7 +104,7 @@ void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<L
         // match those where they take over close by; the real ratio comes in over the distance.
         if (l.cls == kClsStreet || l.cls == kClsMotorway) q.cd *= 1.0f + (kRealByRoad[l.road & 3] - 1.0f) * smooth(6000.0f, 40000.0f, (float)s.d);
         if (l.step < 254) {
-            const Need n = street_need(s.across, s.graze, street_cos(s, l.dir * (3.14159265f / 256.0f)), v.rows);
+            const Need n = street_need(s.across, s.graze, street_cos(s, l.dir * (3.14159265f / 256.0f)), rows);
             if (n.on > 0) {
                 const float R = n.r + lrow[l.road & 3];
                 const float w1 = 1 - n.on * (1 - std::clamp(l.step - n.s, 0.0f, 1.0f));
@@ -142,7 +146,7 @@ float view_change(const FarView& a, const FarView& b) {
     float sum = 0;  // of squares: streets that run straight at the camera change fastest, but show it least
     for (int i = 0; i < 8; ++i) {
         const float th = i * (3.14159265f / 8.0f);
-        const Need na = street_need(sa.across, sa.graze, street_cos(sa, th), a.rows), nb = street_need(sb.across, sb.graze, street_cos(sb, th), b.rows);
+        const Need na = street_need(sa.across, sa.graze, street_cos(sa, th), rows_at(sa.d, a.rows)), nb = street_need(sb.across, sb.graze, street_cos(sb, th), rows_at(sb.d, b.rows));
         const float base = std::log2(60.0f);  // the narrowest usual distance between streets
         const float ds = std::max(0.0f, na.s) * na.on - std::max(0.0f, nb.s) * nb.on;
         const float dr = std::max(0.0f, na.r - base) * na.on - std::max(0.0f, nb.r - base) * nb.on;
@@ -180,7 +184,7 @@ KeepRule::KeepRule(double d, float alpha, float rows) {
         if (h > d) break;
         const Seen s = see(std::sqrt(d * d - h * h), h - (d * d - h * h) / (2.0 * kEarthR), 0, alpha);
         for (int i = 0; i <= 16; ++i) {  // every direction a street can have
-            const Need n = street_need(s.across, s.graze, std::cos(i * (3.14159265f / 32.0f)), rows);
+            const Need n = street_need(s.across, s.graze, std::cos(i * (3.14159265f / 32.0f)), rows_at(s.d, rows));
             for (int st = 0; st < 16; ++st) {
                 if (n.on >= 1 && st - n.s <= 0.05f) continue;  // left out along the street
                 for (int road = 0; road < 4; ++road)           // drawn from half an octave below the street spacing it needs
