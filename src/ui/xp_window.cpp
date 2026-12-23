@@ -2,6 +2,8 @@
 // LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #include "ui/xp_window.h"
 
+#include <imgui_internal.h>  // ClearActiveID
+
 #include <XPLMDataAccess.h>
 #include <XPLMGraphics.h>
 #include <XPLMProcessing.h>
@@ -12,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <exception>
 #include <vector>
 
 #include "ui/gl_min.h"
@@ -68,7 +71,8 @@ bool panel_graphics_available(std::string* why) {
     return g_panel.ok;
 }
 
-bool Window::create(int left, int top, int width, int height, const std::string& font_dir, const std::string& xp_font_dir, Method m, Build build, void* user, Log log) {
+bool Window::create(int left, int top, int width, int height, const std::string& font_dir, const std::string& xp_font_dir, Method m, Build build, void* user, Log log,
+                    bool resizable) {
     destroy();
     build_ = build; user_ = user; log_ = log;
     CreateWindow440 cw{};
@@ -82,7 +86,7 @@ bool Window::create(int left, int top, int width, int height, const std::string&
     p.handleCursorFunc = cursor_cb;
     p.handleMouseWheelFunc = wheel_cb;
     p.refcon = this;
-    p.decorateAsFloatingWindow = xplm_WindowDecorationSelfDecorated;
+    p.decorateAsFloatingWindow = resizable ? xplm_WindowDecorationSelfDecoratedResizable : xplm_WindowDecorationSelfDecorated;
     p.layer = xplm_WindowLayerFloatingWindows;
     std::string why = "asked for";
     panel_ = m != Method::kOpenGL && panel_graphics_available(&why);
@@ -94,7 +98,8 @@ bool Window::create(int left, int top, int width, int height, const std::string&
     }
     if (!id_ && m != Method::kPanelGraphics) {
         p.structSize = (int)sizeof p;
-        id_ = XPLMCreateWindowEx(&p);
+        if (gl::load()) id_ = XPLMCreateWindowEx(&p);
+        else if (log_) log_("window: ERROR: OpenGL's functions were not found");
     }
     if (!id_) { if (log_) log_("window: ERROR: X-Plane did not make the window"); return false; }
     XPLMSetWindowPositioningMode(id_, xplm_WindowPositionFree, -1);
@@ -107,7 +112,7 @@ bool Window::create(int left, int top, int width, int height, const std::string&
                       panel_ ? "Panel Graphics (native)" : "OpenGL", panel_ ? "" : " because: ", panel_ ? "" : why.c_str(), fonts_.note.c_str(), ui_scale());
         log_(b);
     }
-    frames_ = 0; cycle_ = -1; down_ = false; mouse_t_ = -1e9;
+    frames_ = 0; cycle_ = -1; down_ = failed_ = blur_ = false; mouse_t_ = -1e9; draws_ = 0;
     return true;
 }
 
@@ -125,20 +130,57 @@ void Window::destroy() {
 
 void Window::show(bool on) {
     if (!id_) return;
+    if (!on && XPLMHasKeyboardFocus(id_)) XPLMTakeKeyboardFocus(nullptr);  // the keys go back to X-Plane
     XPLMSetWindowIsVisible(id_, on ? 1 : 0);
+    draws_ = 0;
+    blur_ = true;
     if (on) XPLMBringWindowToFront(id_);
     last_t_ = 0;
     down_ = false;
 }
 bool Window::visible() const { return id_ && XPLMGetWindowIsVisible(id_); }
 
-void Window::drag_with_last_item() {
-    if (!id_ || !ImGui::IsItemActive() || XPLMWindowIsInVR(id_)) return;  // in VR, X-Plane moves windows itself
-    int mx, my;
+bool Window::popped_out() const { return id_ && XPLMWindowIsPoppedOut(id_); }
+bool Window::in_vr() const { return id_ && XPLMWindowIsInVR(id_); }
+void Window::geometry(int& l, int& t, int& r, int& b) const { XPLMGetWindowGeometry(id_, &l, &t, &r, &b); }
+void Window::place(int l, int t, int w, int h) {
+    if (!id_) return;
+    XPLMSetWindowPositioningMode(id_, xplm_WindowPositionFree, -1);
+    XPLMSetWindowGeometry(id_, l, t, l + w, t - h);
+}
+void Window::limits(int w, int h) { if (id_) XPLMSetWindowResizingLimits(id_, w, h, 4000, 4000); }
+void Window::to_vr(int w, int h) {
+    if (!id_) return;
+    XPLMSetWindowPositioningMode(id_, xplm_WindowVR, -1);
+    XPLMSetWindowGeometryVR(id_, w, h);
+}
+void Window::pop_out(bool on) {
+    if (!id_ || on == popped_out()) return;
+    XPLMSetWindowPositioningMode(id_, on ? xplm_WindowPopOut : xplm_WindowPositionFree, -1);
+}
+float Window::text_width(Weight w, float em, const char* s) {
+    if (!ctx_) return 0;
+    const float k = ui_scale();
+    ImGuiContext* before = ImGui::GetCurrentContext();
+    ImGui::SetCurrentContext(ctx_);
+    const float px = text_size(fonts_, w, font_px(fonts_, w, em * k), s).x;
+    ImGui::SetCurrentContext(before);
+    return px / k;
+}
+
+void Window::drag_with_last_item() { if (ImGui::IsItemActive()) drag(ImGui::IsItemActivated()); }
+void Window::drag(bool start) {
+    if (!id_ || XPLMWindowIsInVR(id_)) return;  // in VR, X-Plane moves windows itself
+    const bool os = popped_out();
+    int mx, my, l, t, r, b;
     XPLMGetMouseLocationGlobal(&mx, &my);
-    if (ImGui::IsItemActivated()) { grab_mx_ = mx; grab_my_ = my; grab_l_ = l_; grab_t_ = t_; }
-    const int l = grab_l_ + mx - grab_mx_, t = grab_t_ + my - grab_my_;
-    if (l != l_ || t != t_) XPLMSetWindowGeometry(id_, l, t, l + r_ - l_, t - (t_ - b_));
+    if (os) XPLMGetWindowGeometryOS(id_, &l, &t, &r, &b); else XPLMGetWindowGeometry(id_, &l, &t, &r, &b);
+    if (start) { grab_mx_ = mx; grab_my_ = my; grab_l_ = l; grab_t_ = t; }
+    const float k = os ? scale_ : 1.0f;
+    const int nl = grab_l_ + (int)std::lround((mx - grab_mx_) * k), nt = grab_t_ + (int)std::lround((my - grab_my_) * k);
+    if (nl == l && nt == t) return;
+    if (os) XPLMSetWindowGeometryOS(id_, nl, nt, nl + r - l, nt - (t - b));
+    else XPLMSetWindowGeometry(id_, nl, nt, nl + r - l, nt - (t - b));
 }
 
 // ---- input: X-Plane's callbacks only queue events, the next frame uses them ---------------------------
@@ -177,7 +219,46 @@ XPLMCursorStatus Window::cursor_cb(XPLMWindowID, int x, int y, void* u) {
     w.mouse_at(x, y);
     return xplm_CursorDefault;
 }
-void Window::key_cb(XPLMWindowID, char, XPLMKeyFlags, char, void*, int) {}
+// Only comes while one of our text boxes has the keyboard (see frame()).
+void Window::key_cb(XPLMWindowID, char ch, XPLMKeyFlags flags, char vkey, void* u, int losing) {
+    Window& w = *(Window*)u;
+    if (losing) { w.blur_ = true; return; }
+    if (flags & xplm_UpFlag) return;  // a press counts as press and release: a lost release never leaves a key stuck
+    Use use(w.ctx_);
+    ImGuiIO& io = ImGui::GetIO();
+    const unsigned char v = (unsigned char)vkey, c = (unsigned char)ch;
+    ImGuiKey k = ImGuiKey_None;
+    switch (v) {
+        case XPLM_VK_LEFT: k = ImGuiKey_LeftArrow; break;
+        case XPLM_VK_RIGHT: k = ImGuiKey_RightArrow; break;
+        case XPLM_VK_UP: k = ImGuiKey_UpArrow; break;
+        case XPLM_VK_DOWN: k = ImGuiKey_DownArrow; break;
+        case XPLM_VK_HOME: k = ImGuiKey_Home; break;
+        case XPLM_VK_END: k = ImGuiKey_End; break;
+        case XPLM_VK_BACK: k = ImGuiKey_Backspace; break;
+        case XPLM_VK_DELETE: k = ImGuiKey_Delete; break;
+        case XPLM_VK_RETURN: case XPLM_VK_ENTER: case XPLM_VK_NUMPAD_ENT: k = ImGuiKey_Enter; break;
+        case XPLM_VK_ESCAPE: k = ImGuiKey_Escape; break;
+        case XPLM_VK_TAB: k = ImGuiKey_Tab; break;
+        case XPLM_VK_A: k = ImGuiKey_A; break;
+        case XPLM_VK_C: k = ImGuiKey_C; break;
+        case XPLM_VK_V: k = ImGuiKey_V; break;
+        case XPLM_VK_X: k = ImGuiKey_X; break;
+        case XPLM_VK_Y: k = ImGuiKey_Y; break;
+        case XPLM_VK_Z: k = ImGuiKey_Z; break;
+        default: break;
+    }
+    const bool ctrl = (flags & xplm_ControlFlag) != 0, shift = (flags & xplm_ShiftFlag) != 0, alt = (flags & xplm_OptionAltFlag) != 0;
+    if (k != ImGuiKey_None) {
+        io.AddKeyEvent(ImGuiMod_Ctrl, ctrl);
+        io.AddKeyEvent(ImGuiMod_Shift, shift);
+        io.AddKeyEvent(k, true);
+        io.AddKeyEvent(k, false);
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        io.AddKeyEvent(ImGuiMod_Shift, false);
+    }
+    if (c >= 32 && c != 127 && (!ctrl || alt)) io.AddInputCharacter(c);  // X-Plane gives one byte: Latin-1 covers Western accents
+}
 
 // ---- drawing ------------------------------------------------------------------------------------------
 void Window::draw_cb(XPLMWindowID, void* u) { ((Window*)u)->draw(); }
@@ -192,12 +273,24 @@ void Window::frame() {
     io.DisplayFramebufferScale = ImVec2(1, 1);
     if (!down_ && t - mouse_t_ > 0.15e6) io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);  // the mouse left (X-Plane does not say so)
     ImGui::NewFrame();
-    build_(*this, user_);
-    ImGui::Render();
+    if (blur_ && io.WantTextInput) ImGui::ClearActiveID();  // another window or the sim took the keyboard: typing ends
+    blur_ = false;
+    try {
+        build_(*this, user_);
+    } catch (const std::exception& e) {
+        failed_ = true;
+        if (log_) log_((std::string("window: ERROR while making its content: ") + e.what()).c_str());
+    }
+    // X-Plane gets every key except while a text box is being typed in.
+    const bool has = XPLMHasKeyboardFocus(id_) != 0, want = io.WantTextInput && XPLMGetWindowIsVisible(id_);
+    if (want != has) XPLMTakeKeyboardFocus(want ? id_ : nullptr);
+    if (has && !want) blur_ = false;  // our own doing: whatever was just clicked stays pressed
+    if (failed_) ImGui::EndFrame(); else ImGui::Render();
 }
 
 void Window::draw() {
-    if (!ctx_) return;
+    if (!ctx_ || failed_) return;
+    ++draws_;
     Use use(ctx_);
     const double t0 = now_us();
     // The first frames also make the letters, so they do not count.
@@ -212,6 +305,7 @@ void Window::draw() {
         t1 = now_us();
         average(build_us_, t1 - t0);
     }
+    if (failed_ || !ImGui::GetDrawData()) return;
     if (panel_) draw_panel(); else draw_gl();
     average(draw_us_, now_us() - t1);
     if (frames_ < 1000) ++frames_;

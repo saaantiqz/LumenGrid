@@ -20,23 +20,37 @@ public:
     using Log = void (*)(const char* line);
 
     // Left/top in X-Plane's global units ("boxels"), sizes too. False if X-Plane did not make the window.
-    bool create(int left, int top, int width, int height, const std::string& font_dir, const std::string& xp_font_dir, Method m, Build build, void* user, Log log);
+    bool create(int left, int top, int width, int height, const std::string& font_dir, const std::string& xp_font_dir, Method m, Build build, void* user, Log log,
+                bool resizable = false);
     void destroy();
     ~Window() { destroy(); }
 
     void show(bool on);
     bool visible() const;
     XPLMWindowID id() const { return id_; }
+    bool failed() const { return failed_; }             // its content could not be made: use something else
+    unsigned draws() const { return draws_; }           // times X-Plane has drawn it since show(true)
+
+    // Position and size, X-Plane units. `place` also brings a window back from VR or from a window of its own.
+    void place(int left, int top, int width, int height);
+    void limits(int min_w, int min_h);                  // for resizing by its edges
+    void to_vr(int width, int height);
+    void pop_out(bool on);                              // into a window of the operating system, and back
+    bool popped_out() const;
+    bool in_vr() const;
+    void geometry(int& l, int& t, int& r, int& b) const;
+    float text_width(Weight w, float em, const char* s);  // X-Plane units
 
     // For the content, inside `Build`:
     float scale() const { return scale_; }              // screen pixels per X-Plane unit (X-Plane's UI size setting)
     float px(float v) const { return v * scale_; }      // a design size at 100 % in screen pixels
     ImVec2 size() const { return size_; }               // of the window, screen pixels
-    const Fonts& fonts() const { return fonts_; }
+    Fonts& fonts() { return fonts_; }
     bool native() const { return panel_; }              // Panel Graphics (true) or OpenGL (false)
     double build_us() const { return build_us_; }       // average time to make one frame's content
     double draw_us() const { return draw_us_; }         // average time to hand it to X-Plane
     void drag_with_last_item();                         // dragging the item just made moves the window
+    void drag(bool start);                              // the same, every frame while something is dragged
 
 private:
     static void draw_cb(XPLMWindowID, void*);
@@ -58,7 +72,8 @@ private:
     Build build_ = nullptr;
     void* user_ = nullptr;
     Log log_ = nullptr;
-    bool panel_ = false, down_ = false;
+    bool panel_ = false, down_ = false, failed_ = false, blur_ = false;
+    unsigned draws_ = 0;
     int frames_ = 0;
     float scale_ = 1.0f;
     ImVec2 size_{};

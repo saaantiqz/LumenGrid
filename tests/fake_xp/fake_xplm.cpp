@@ -2,12 +2,16 @@
 // LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #include "fake_xp/fake_xplm.h"
 
+#include <XPLMCamera.h>
 #include <XPLMDataAccess.h>
 #include <XPLMDisplay.h>
 #include <XPLMGraphics.h>
+#include <XPLMInstance.h>
 #include <XPLMMenus.h>
 #include <XPLMPlugin.h>
+#include <XPLMPlanes.h>
 #include <XPLMProcessing.h>
+#include <XPLMScenery.h>
 #include <XPLMUtilities.h>
 #include <XPStandardWidgets.h>
 #include <XPWidgets.h>
@@ -24,13 +28,15 @@
 
 namespace fake {
 Config cfg;
-int errors = 0, draw_calls = 0, vertices = 0;
+int errors = 0, draw_calls = 0, vertices = 0, sim_keys = 0, sim_clicks = 0, widgets_made = 0, instances = 0;
+bool refuse_windows = false, never_draw = false;
+std::string widget_texts, log_text;
 namespace {
-struct Win { XPLMCreateWindow_t p; int content = 0; };
+struct Win { XPLMCreateWindow_t p; int content = 0, mode = 0; };
 std::vector<Win*> g_wins;  // back to front
 std::vector<uint8_t> g_fb;
 int W = 0, H = 0, g_cycle = 1, g_mx = -1, g_my = -1;
-Win* g_grab = nullptr;
+Win *g_grab = nullptr, *g_focus = nullptr, *g_now = nullptr;
 enum { kNone, kPanel, kGl } g_drawing = kNone;
 void bad(const char* s) { ++errors; std::printf("MISUSE: %s\n", s); }
 
@@ -61,7 +67,7 @@ void tri(V a, V b, V c, const Tex& t, int cx0, int cy0, int cx1, int cy1) {
     auto fix = [](double v) { return (int64_t)std::llround(v * 256); };
     int64_t X[3] = {fix(a.x), fix(b.x), fix(c.x)}, Y[3] = {fix(a.y), fix(b.y), fix(c.y)};
     int64_t area = (X[1] - X[0]) * (Y[2] - Y[0]) - (Y[1] - Y[0]) * (X[2] - X[0]);
-    if (!area) return;
+    if (!area || !cfg.paint) return;
     if (area < 0) { std::swap(b, c); std::swap(X[1], X[2]); std::swap(Y[1], Y[2]); area = -area; }
     const int x0 = std::max<int>(cx0, (int)(std::min({X[0], X[1], X[2]}) >> 8)), x1 = std::min<int>(cx1, (int)(std::max({X[0], X[1], X[2]}) >> 8) + 1);
     const int y0 = std::max<int>(cy0, (int)(std::min({Y[0], Y[1], Y[2]}) >> 8)), y1 = std::min<int>(cy1, (int)(std::max({Y[0], Y[1], Y[2]}) >> 8) + 1);
@@ -208,6 +214,7 @@ void mouse(int x, int y) { g_mx = x; g_my = y; }
 void button(bool down) {
     Win* w = down ? under(g_mx, g_my) : g_grab;
     g_grab = down ? w : nullptr;
+    if (!w && down) { ++sim_clicks; focus_sim(); }
     if (w) w->p.handleMouseClickFunc(w, g_mx, g_my, down ? xplm_MouseDown : xplm_MouseUp, w->p.refcon);
 }
 void wheel(int clicks) { if (Win* w = under(g_mx, g_my)) w->p.handleMouseWheelFunc(w, g_mx, g_my, 0, clicks, w->p.refcon); }
@@ -220,7 +227,7 @@ void frame() {
     }
     if (g_grab) g_grab->p.handleMouseClickFunc(g_grab, g_mx, g_my, xplm_MouseDrag, g_grab->p.refcon);
     else if (Win* w = under(g_mx, g_my)) w->p.handleCursorFunc(w, g_mx, g_my, w->p.refcon);
-    for (int y = 0; y < H; ++y)  // something like a night sky and ground behind the windows
+    if (cfg.paint) for (int y = 0; y < H; ++y)  // something like a night sky and ground behind the windows
         for (int x = 0; x < W; ++x) {
             uint8_t* p = &g_fb[((size_t)y * W + x) * 4];
             const int g = y < H / 2 ? 40 + 50 * y / H : 90;
@@ -229,7 +236,8 @@ void frame() {
         }
     const std::vector<Win*> order = g_wins;
     for (Win* w : order) {
-        if (!w->p.visible) continue;
+        if (!w->p.visible || never_draw) continue;
+        g_now = w;
         if (w->content == ui::kContentPanelGraphics) {
             g_drawing = kPanel;
             w->p.drawWindowFunc(w, w->p.refcon);
@@ -237,16 +245,41 @@ void frame() {
         } else if (g_gl) {
             g_drawing = kGl;
             XPLMBindTexture2d(g_screen_tex, 0);
-            gl_copy(true);
+            if (cfg.paint) gl_copy(true);
             gl_ready();
             w->p.drawWindowFunc(w, w->p.refcon);
             ui::gl::Disable(ui::gl::SCISSOR_TEST);
             if (const unsigned e = ui::gl::GetError()) { char b[64]; std::snprintf(b, sizeof b, "OpenGL error 0x%X", e); bad(b); }
-            gl_copy(false);
+            if (cfg.paint) gl_copy(false);
         }
         g_drawing = kNone;
+        g_now = nullptr;
     }
 }
+struct Cmd { std::string name; XPLMCommandCallback_f f = nullptr; void* ref = nullptr; };
+std::vector<Cmd*> g_cmds;
+bool command(const char* name) {
+    for (Cmd* c : g_cmds)
+        if (c->name == name && c->f) { c->f((XPLMCommandRef)c, xplm_CommandBegin, c->ref); c->f((XPLMCommandRef)c, xplm_CommandEnd, c->ref); return true; }
+    return false;
+}
+struct Ref { double v = 0; XPLMGetDataf_f get = nullptr; void* ctx = nullptr; };
+std::map<std::string, Ref> g_refs;
+void set(const char* n, double v) { g_refs[n].v = v; }
+void key(char c, int vk, int flags) {
+    if (!g_focus) { ++sim_keys; return; }
+    Win* w = g_focus;
+    w->p.handleKeyFunc(w, c, flags | xplm_DownFlag, (char)vk, w->p.refcon, 0);
+    if (g_focus) g_focus->p.handleKeyFunc(g_focus, c, flags | xplm_UpFlag, (char)vk, g_focus->p.refcon, 0);
+}
+void focus_sim() { Win* w = g_focus; g_focus = nullptr; if (w) w->p.handleKeyFunc(nullptr, 0, 0, 0, w->p.refcon, 1); }
+bool keyboard_taken() { return g_focus != nullptr; }
+bool drawing_window(Geo& g) {
+    if (!g_now) return false;
+    g = {g_now->p.left, g_now->p.top, g_now->p.right, g_now->p.bottom, g_now->mode == xplm_WindowVR, g_now->mode == xplm_WindowPopOut};
+    return true;
+}
+std::string menu_names() { std::string s; for (Item& i : g_items) s += i.name + "\n"; return s; }
 bool menu(const char* item) {
     for (Item& i : g_items)
         if (i.name == item) { i.f(i.mref, i.ref); return true; }
@@ -260,7 +293,7 @@ int live_textures() { return (int)g_tex.size(); }
 using namespace fake;
 
 // ---- the X-Plane calls ---------------------------------------------------------------------------------
-void XPLMDebugString(const char* s) { std::fputs(s, stdout); }
+void XPLMDebugString(const char* s) { fake::log_text += s; if (cfg.echo) std::fputs(s, stdout); }
 void XPLMGetVersions(int* xp, int* sdk, XPLMHostApplicationID* host) { *xp = 12441; *sdk = cfg.sdk; *host = xplm_Host_XPlane; }
 void XPLMGetSystemPath(char* p) { std::strcpy(p, cfg.system_path.c_str()); }
 void XPLMEnableFeature(const char*, int) {}
@@ -283,11 +316,25 @@ XPLMDataRef XPLMFindDataRef(const char* n) {
     static const std::map<std::string, intptr_t> k = {{"sim/graphics/misc/user_interface_scale", kScale}, {"sim/version/xplane_internal_version", kBuild},
         {"sim/graphics/view/modelview_matrix", kMv}, {"sim/graphics/view/projection_matrix", kPr}, {"sim/graphics/view/viewport", kVp}};
     auto it = k.find(n);
-    if (it == k.end()) std::printf("unknown dataref %s\n", n);
-    return it == k.end() ? nullptr : (XPLMDataRef)it->second;
+    if (it != k.end()) return (XPLMDataRef)it->second;
+    return (XPLMDataRef)&g_refs[n];  // map entries never move
 }
-float XPLMGetDataf(XPLMDataRef r) { return (intptr_t)r == kScale ? cfg.scale : 0; }
-int XPLMGetDatai(XPLMDataRef r) { return (intptr_t)r == kBuild ? cfg.build : 0; }
+double XPLMGetDatad(XPLMDataRef r) {
+    if ((intptr_t)r == kScale) return cfg.scale;
+    if ((intptr_t)r == kBuild) return cfg.build;
+    if ((intptr_t)r < 16) return 0;
+    Ref& f = *(Ref*)r;
+    return f.get ? f.get(f.ctx) : f.v;
+}
+float XPLMGetDataf(XPLMDataRef r) { return (float)XPLMGetDatad(r); }
+int XPLMGetDatai(XPLMDataRef r) { return (int)XPLMGetDatad(r); }
+void XPLMSetDataf(XPLMDataRef r, float v) { ((Ref*)r)->v = v; }
+XPLMDataRef XPLMRegisterDataAccessor(const char* n, XPLMDataTypeID, int, XPLMGetDatai_f, XPLMSetDatai_f, XPLMGetDataf_f g, XPLMSetDataf_f, XPLMGetDatad_f, XPLMSetDatad_f, XPLMGetDatavi_f, XPLMSetDatavi_f,
+                                     XPLMGetDatavf_f, XPLMSetDatavf_f, XPLMGetDatab_f, XPLMSetDatab_f, void* c, void*) {
+    g_refs[n].get = g; g_refs[n].ctx = c;
+    return (XPLMDataRef)&g_refs[n];
+}
+void XPLMUnregisterDataAccessor(XPLMDataRef r) { ((Ref*)r)->get = nullptr; }
 int XPLMGetDatavf(XPLMDataRef r, float* o, int, int n) {
     const float s = cfg.gl_flipped ? -1.0f : 1.0f;
     const float id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, pr[16] = {2.0f / cfg.w, 0, 0, 0, 0, s * 2.0f / cfg.h, 0, 0, 0, 0, -1, 0, -1, -s, 0, 1};
@@ -297,6 +344,7 @@ int XPLMGetDatavf(XPLMDataRef r, float* o, int, int n) {
 int XPLMGetDatavi(XPLMDataRef, int* o, int, int n) { const int v[4] = {0, 0, W, H}; std::memcpy(o, v, sizeof(int) * n); return n; }
 
 XPLMWindowID XPLMCreateWindowEx(XPLMCreateWindow_t* p) {
+    if (refuse_windows) return nullptr;
     Win* w = new Win;
     if (p->structSize == (int)sizeof(ui::CreateWindow440) && cfg.sdk >= 440) w->content = ((ui::CreateWindow440*)p)->content_type;
     else if (p->structSize != (int)sizeof(XPLMCreateWindow_t)) { bad("XPLMCreateWindowEx: wrong structSize"); delete w; return nullptr; }
@@ -304,14 +352,22 @@ XPLMWindowID XPLMCreateWindowEx(XPLMCreateWindow_t* p) {
     g_wins.push_back(w);
     return w;
 }
-void XPLMDestroyWindow(XPLMWindowID id) { g_wins.erase(std::remove(g_wins.begin(), g_wins.end(), (Win*)id), g_wins.end()); if (g_grab == id) g_grab = nullptr; delete (Win*)id; }
+void XPLMDestroyWindow(XPLMWindowID id) { g_wins.erase(std::remove(g_wins.begin(), g_wins.end(), (Win*)id), g_wins.end()); if (g_grab == id) g_grab = nullptr; if (g_focus == id) g_focus = nullptr; delete (Win*)id; }
 void XPLMSetWindowTitle(XPLMWindowID, const char*) {}
-void XPLMSetWindowPositioningMode(XPLMWindowID, XPLMWindowPositioningMode, int) {}
+void XPLMSetWindowPositioningMode(XPLMWindowID id, XPLMWindowPositioningMode m, int) { ((Win*)id)->mode = m; }
 void XPLMGetWindowGeometry(XPLMWindowID id, int* l, int* t, int* r, int* b) { auto& p = ((Win*)id)->p; *l = p.left; *t = p.top; *r = p.right; *b = p.bottom; }
 void XPLMSetWindowGeometry(XPLMWindowID id, int l, int t, int r, int b) { auto& p = ((Win*)id)->p; p.left = l; p.top = t; p.right = r; p.bottom = b; }
 int XPLMGetWindowIsVisible(XPLMWindowID id) { return ((Win*)id)->p.visible; }
 void XPLMSetWindowIsVisible(XPLMWindowID id, int v) { ((Win*)id)->p.visible = v; }
-int XPLMWindowIsInVR(XPLMWindowID) { return 0; }
+int XPLMWindowIsInVR(XPLMWindowID id) { return ((Win*)id)->mode == xplm_WindowVR; }
+int XPLMWindowIsPoppedOut(XPLMWindowID id) { return ((Win*)id)->mode == xplm_WindowPopOut; }
+void XPLMGetWindowGeometryOS(XPLMWindowID id, int* l, int* t, int* r, int* b) { if (!XPLMWindowIsPoppedOut(id)) bad("GeometryOS of a window that is not popped out"); XPLMGetWindowGeometry(id, l, t, r, b); }
+void XPLMSetWindowGeometryOS(XPLMWindowID id, int l, int t, int r, int b) { if (!XPLMWindowIsPoppedOut(id)) bad("GeometryOS of a window that is not popped out"); XPLMSetWindowGeometry(id, l, t, r, b); }
+void XPLMSetWindowGeometryVR(XPLMWindowID id, int w, int h) { if (!XPLMWindowIsInVR(id)) bad("GeometryVR of a window that is not in VR"); auto& p = ((Win*)id)->p; p.right = p.left + w; p.bottom = p.top - h; }
+void XPLMSetWindowResizingLimits(XPLMWindowID, int a, int b, int c, int d) { if (a > c || b > d) bad("resizing limits"); }
+void XPLMTakeKeyboardFocus(XPLMWindowID id) { if (g_focus == id) return; Win* old = g_focus; g_focus = (Win*)id; if (old) old->p.handleKeyFunc(id, 0, 0, 0, old->p.refcon, 1); }
+int XPLMHasKeyboardFocus(XPLMWindowID id) { return g_focus == id; }
+void XPLMGetAllMonitorBoundsGlobal(XPLMReceiveMonitorBoundsGlobal_f f, void* r) { for (size_t i = 0; i < cfg.monitors.size(); ++i) { const auto& m = cfg.monitors[i]; f((int)i, m[0], m[1], m[2], m[3], r); } }
 void XPLMBringWindowToFront(XPLMWindowID id) { auto it = std::find(g_wins.begin(), g_wins.end(), (Win*)id); if (it != g_wins.end()) std::rotate(it, it + 1, g_wins.end()); }
 void XPLMGetScreenBoundsGlobal(int* l, int* t, int* r, int* b) { *l = 0; *b = 0; *r = cfg.w; *t = cfg.h; }
 void XPLMGetMouseLocationGlobal(int* x, int* y) { *x = g_mx; *y = g_my; }
@@ -324,6 +380,35 @@ void XPLMScheduleFlightLoop(XPLMFlightLoopID id, float t, int) { ((Loop*)id)->on
 XPLMMenuID XPLMFindPluginsMenu(void) { return (XPLMMenuID)1; }
 XPLMMenuID XPLMCreateMenu(const char*, XPLMMenuID, int, XPLMMenuHandler_f h, void*) { g_handler = h; return (XPLMMenuID)2; }
 int XPLMAppendMenuItem(XPLMMenuID m, const char* n, void* ref, int) { if (m == (XPLMMenuID)2) g_items.push_back({g_handler, nullptr, ref, n}); return 0; }
+void XPLMAppendMenuSeparator(XPLMMenuID) {}
+void XPLMCheckMenuItem(XPLMMenuID, int, XPLMMenuCheck) {}
+void XPLMSetMenuItemName(XPLMMenuID, int, const char* n, int) { g_items.push_back({g_handler, nullptr, nullptr, n}); }
+XPLMCommandRef XPLMFindCommand(const char* n) { for (Cmd* c : g_cmds) if (c->name == n) return (XPLMCommandRef)c; g_cmds.push_back(new Cmd{n}); return (XPLMCommandRef)g_cmds.back(); }
+XPLMCommandRef XPLMCreateCommand(const char* n, const char*) { return XPLMFindCommand(n); }
+void XPLMRegisterCommandHandler(XPLMCommandRef c, XPLMCommandCallback_f f, int, void* r) { ((Cmd*)c)->f = f; ((Cmd*)c)->ref = r; }
+void XPLMUnregisterCommandHandler(XPLMCommandRef c, XPLMCommandCallback_f, int, void*) { ((Cmd*)c)->f = nullptr; }
+void XPLMCommandOnce(XPLMCommandRef) {}
+void XPLMControlCamera(XPLMCameraControlDuration, XPLMCameraControl_f, void*) {}
+void XPLMDontControlCamera(void) {}
+void XPLMReadCameraPosition(XPLMCameraPosition_t* p) { *p = XPLMCameraPosition_t{}; p->zoom = 1; }
+XPLMInstanceRef XPLMCreateInstance(XPLMObjectRef, const char**) { ++instances; return (XPLMInstanceRef)new int(0); }
+void XPLMDestroyInstance(XPLMInstanceRef i) { --instances; delete (int*)i; }
+void XPLMInstanceSetAutoShift(XPLMInstanceRef) {}
+void XPLMInstanceSetPositionDouble(XPLMInstanceRef, const XPLMDrawInfoDouble_t*, const float*) {}
+XPLMObjectRef XPLMLoadObject(const char*) { return (XPLMObjectRef)new int(0); }
+void XPLMLoadObjectAsync(const char*, XPLMObjectLoaded_f f, void* r) { f((XPLMObjectRef)new int(0), r); }
+void XPLMUnloadObject(XPLMObjectRef o) { delete (int*)o; }
+XPLMProbeRef XPLMCreateProbe(XPLMProbeType) { return (XPLMProbeRef)1; }
+void XPLMDestroyProbe(XPLMProbeRef) {}
+XPLMProbeResult XPLMProbeTerrainXYZ(XPLMProbeRef, float, float, float, XPLMProbeInfo_t*) { return xplm_ProbeMissed; }
+// A flat world around 52 N 4 E.
+void XPLMLocalToWorld(double x, double y, double z, double* la, double* lo, double* al) { *la = 52.3 - z / 111000; *lo = 4.7 + x / 68000; *al = y; }
+void XPLMWorldToLocal(double la, double lo, double al, double* x, double* y, double* z) { *z = (52.3 - la) * 111000; *x = (lo - 4.7) * 68000; *y = al; }
+void XPLMPlaceUserAtLocation(double, double, float, float, float) {}
+void XPLMDrawTranslucentDarkBox(int, int, int, int) { if (g_drawing == kPanel) bad("dark box in a Panel Graphics window"); }
+void XPLMGetFontDimensions(XPLMFontID, int* w, int* h, int* d) { if (w) *w = 7; if (h) *h = 12; if (d) *d = 0; }
+float XPLMMeasureString(XPLMFontID, const char*, int n) { return n * 7.0f; }
+
 void XPLMDestroyMenu(XPLMMenuID) { g_items.clear(); }
 
 void XPLMDrawString(float*, int, int, const char*, int*, XPLMFontID) { if (g_drawing == kPanel) bad("XPLMDrawString in a Panel Graphics window"); }
@@ -344,12 +429,30 @@ void XPLMGenerateTextureNumbers(int* id, int n) { for (int i = 0; i < n; ++i) id
 void XPLMBindTexture2d(int, int) {}
 #endif
 
-// Widgets: only so the test plugin links; nothing is drawn.
-XPWidgetID XPCreateWidget(int, int, int, int, int, const char*, int, XPWidgetID, XPWidgetClass) { return (XPWidgetID)1; }
-XPWidgetID XPCreateCustomWidget(int, int, int, int, int, const char*, int, XPWidgetID, XPWidgetFunc_t) { return (XPWidgetID)1; }
+// Widgets: remembered, not drawn.
+namespace {
+struct Wid { int l, t, r, b, visible; std::string text; std::map<int, intptr_t> prop; Wid* parent; std::vector<Wid*> kids; };
+Wid* wid(int l, int t, int r, int b, int vis, const char* d, XPWidgetID parent) {
+    ++widgets_made;
+    widget_texts += std::string(d) + "\n";
+    Wid* w = new Wid{l, t, r, b, vis, d, {}, (Wid*)parent, {}};
+    if (parent) ((Wid*)parent)->kids.push_back(w);
+    return w;
+}
+}  // namespace
+XPWidgetID XPCreateWidget(int l, int t, int r, int b, int v, const char* d, int, XPWidgetID p, XPWidgetClass) { return wid(l, t, r, b, v, d, p); }
+XPWidgetID XPCreateCustomWidget(int l, int t, int r, int b, int v, const char* d, int, XPWidgetID p, XPWidgetFunc_t) { return wid(l, t, r, b, v, d, p); }
 void XPDestroyWidget(XPWidgetID, int) {}
 void XPAddWidgetCallback(XPWidgetID, XPWidgetFunc_t) {}
-void XPSetWidgetProperty(XPWidgetID, XPWidgetPropertyID, intptr_t) {}
-void XPGetWidgetGeometry(XPWidgetID, int* l, int* t, int* r, int* b) { *l = *t = *r = *b = 0; }
-void XPShowWidget(XPWidgetID) {}
-void XPHideWidget(XPWidgetID) {}
+void XPSetWidgetProperty(XPWidgetID w, XPWidgetPropertyID p, intptr_t v) { ((Wid*)w)->prop[p] = v; }
+intptr_t XPGetWidgetProperty(XPWidgetID w, XPWidgetPropertyID p, int*) { return ((Wid*)w)->prop[p]; }
+void XPSetWidgetDescriptor(XPWidgetID w, const char* d) { ((Wid*)w)->text = d; }
+int XPGetWidgetDescriptor(XPWidgetID w, char* d, int n) { std::snprintf(d, n, "%s", ((Wid*)w)->text.c_str()); return (int)std::strlen(d); }
+void XPGetWidgetGeometry(XPWidgetID id, int* l, int* t, int* r, int* b) { Wid* w = (Wid*)id; if (l) *l = w->l; if (t) *t = w->t; if (r) *r = w->r; if (b) *b = w->b; }
+void XPSetWidgetGeometry(XPWidgetID id, int l, int t, int r, int b) { Wid* w = (Wid*)id; w->l = l; w->t = t; w->r = r; w->b = b; }
+int XPCountChildWidgets(XPWidgetID w) { return (int)((Wid*)w)->kids.size(); }
+XPWidgetID XPGetNthChildWidget(XPWidgetID w, int i) { return ((Wid*)w)->kids[i]; }
+int XPIsWidgetVisible(XPWidgetID w) { return ((Wid*)w)->visible; }
+void XPBringRootWidgetToFront(XPWidgetID) {}
+void XPShowWidget(XPWidgetID w) { ((Wid*)w)->visible = 1; }
+void XPHideWidget(XPWidgetID w) { ((Wid*)w)->visible = 0; }

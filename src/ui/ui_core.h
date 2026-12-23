@@ -50,6 +50,9 @@ struct Fonts {
 
 // New ImGui context with LumenGrid's settings and fonts. `font_dir`: LumenGrid's fonts folder, `xp_font_dir`: X-Plane's
 // (used when Montserrat is missing). Both end with a path separator. Makes the new context current.
+// Copy and paste of text boxes go through these (UTF-8); set them before the first window. Null: no clipboard.
+extern bool (*g_clipboard_get)(std::string& out);
+extern bool (*g_clipboard_set)(const std::string& text);
 ImGuiContext* create_context(const std::string& font_dir, const std::string& xp_font_dir, Fonts& fonts);
 
 // A font size as designs give it, in screen pixels -> ImGui's size. Always whole, so no letter is ever stretched.

@@ -41,6 +41,8 @@ float line_per_em(const std::string& path) {
 
 }  // namespace
 
+bool (*g_clipboard_get)(std::string& out) = nullptr;
+bool (*g_clipboard_set)(const std::string& text) = nullptr;
 ImGuiContext* create_context(const std::string& font_dir, const std::string& xp_font_dir, Fonts& fonts) {
     ImGuiContext* ctx = ImGui::CreateContext();
     ImGui::SetCurrentContext(ctx);
@@ -51,6 +53,13 @@ ImGuiContext* create_context(const std::string& font_dir, const std::string& xp_
     // Glyphs are made when they are first needed, at the exact pixel size asked for.
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasVtxOffset;
     io.ConfigWindowsMoveFromTitleBarOnly = true;
+    io.ConfigMacOSXBehaviors = false;  // X-Plane reports its own modifier keys, the same on every system
+    ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+    pio.Platform_GetClipboardTextFn = [](ImGuiContext*) -> const char* {
+        static std::string t;
+        return g_clipboard_get && g_clipboard_get(t) ? t.c_str() : nullptr;
+    };
+    pio.Platform_SetClipboardTextFn = [](ImGuiContext*, const char* t) { if (g_clipboard_set) g_clipboard_set(t); };
 
     static const char* const kFile[kWeights] = {"Montserrat-Regular.ttf", "Montserrat-Medium.ttf", "Montserrat-SemiBold.ttf", "Montserrat-Bold.ttf"};
     fonts = Fonts{};

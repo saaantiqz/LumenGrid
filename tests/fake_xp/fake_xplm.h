@@ -3,6 +3,7 @@
 #pragma once
 // A stand-in for X-Plane, for tests outside the sim: the X-Plane calls LumenGrid's windows use, a mouse, a frame loop and
 // a picture of the screen. Panel Graphics is drawn in software (and checked for misuse); on Windows, OpenGL is real.
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -17,6 +18,9 @@ struct Config {
     int flat = -1;                // background: one colour (0xRRGGBB) instead of a night sky
     std::string plugin_path;      // what XPLMGetPluginInfo reports
     std::string system_path;
+    std::vector<std::array<int, 4>> monitors;  // full-screen ones: left, top, right, bottom
+    bool paint = true;            // false: check and count everything, but make no picture (much faster)
+    bool echo = true;             // log lines to the console
 };
 extern Config cfg;
 extern int errors;                  // misuse of the X-Plane calls
@@ -30,4 +34,18 @@ bool menu(const char* item);        // choose a plugin menu item
 std::vector<uint8_t> shot(int& w, int& h);  // the screen, RGBA, top row first
 int windows_visible();
 int live_textures();
+// For running the whole plugin
+bool command(const char* name);                       // press a bound command
+void set(const char* dataref, double v);
+extern int sim_keys, sim_clicks;                      // keys and clicks that reached the sim itself
+void key(char c, int vkey, int flags = 0);            // to the window with the keyboard, else to the sim
+void focus_sim();                                     // the user clicked the sim: the keyboard goes back to it
+bool keyboard_taken();
+extern bool refuse_windows, never_draw;               // X-Plane that makes no plugin windows, or never draws them
+struct Geo { int l, t, r, b; bool vr, popped; };
+bool drawing_window(Geo& g);                          // inside a draw callback: which window
+std::string menu_names();
+extern int widgets_made, instances;
+extern std::string widget_texts;
+extern std::string log_text;
 }  // namespace fake
