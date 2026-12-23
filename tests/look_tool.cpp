@@ -125,14 +125,18 @@ void count(const std::string& name, const std::string& out) {
     size_t blocks = 0, loaded_lights = 0;
     for (const auto& i : list) blocks += i.blocks;
     const size_t loaded = fake::objects_loaded(&loaded_lights);
-    double res = 0, priv = 0;
+    double res = 0, priv = 0, used = 0;
     plat::process_mem_mb(res, priv);
+#ifdef _WIN32
+    HEAP_SUMMARY heap{sizeof heap};
+    if (HeapSummary(GetProcessHeap(), 0, &heap)) used = heap.cbAllocated / 1048576.0;
+#endif
     std::printf("%-14s on screen %7zu | held %7zu hidden %7zu (on screen %6zu) | instances %4zu, in view %3zu with %7zu | blocks %5zu | loaded %4zu objects %7zu lights | km 4/10/21/40/80/150/+:",
                 name.c_str(), c.on_screen, c.shown, c.hidden, c.hidden_on_screen, list.size(), c.in_view, c.held_in_view, blocks, loaded, loaded_lights);
     for (int k = 0; k < 7; ++k) std::printf(" %zu", c.km[k]);
     std::printf(" | hidden by");
     for (const auto& w : c.why) std::printf(" %s %zu", w.first.substr(w.first.find_last_of('/') + 1).c_str(), w.second);
-    std::printf(" | calls so far: load %zu create %zu | %.0f MB\n", fake::calls.load, fake::calls.create, priv);
+    std::printf(" | calls so far: load %zu create %zu | %.0f MB, in use %.0f\n", fake::calls.load, fake::calls.create, priv, used);
     std::ofstream f(out + "/" + name + ".lights", std::ios::binary);
     const double head[9] = {c.cam.x, c.cam.y, c.cam.z, c.cam.hdg, c.cam.pitch, c.cam.roll, c.cam.fov, g_lat0, g_lon0};
     f.write((const char*)head, sizeof head);

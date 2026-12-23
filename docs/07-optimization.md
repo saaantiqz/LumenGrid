@@ -117,6 +117,15 @@ camera turns by a quarter of a pixel (Los Angeles 5.0–6.0 levels against 4.1�
 In flight [C]: New York 600 m 246,497 → 132,804, Los Angeles 2,500 m 319,878 → 178,855, cockpit along the coast 147,746 → 55,940. In fast
 swings the wide files are shown, so there it costs what it did.
 
+**Memory** [M, whole test program, shot 1 on a second visit]: 533 â†’ 462 MB. Two loops of 380 km: 402 MB in use after the first, 407 after the second at the same
+place (134 more files loaded then), 309 and 318 at the far end: nothing piles up.
+
+**Loading** [M, stand-in, shot 1]: with saved lights the picture is complete after about 10 s in both builds; the very first time in an area after
+about 14 s before and 17 s now (the ground is prepared for the hills). Lean files follow 4â€“20 s later; until then the wide files show.
+
+**Work per frame** [M, stand-in with X-Plane's real cost for a new instance]: camera still 0.2 ms, steady flight 0.3â€“1.0 ms, swings of 1.5â€“9 km/s 4â€“6 ms on
+average and 6â€“10 at worst, as before.
+
 ## 5. What was tried and dropped
 
 - Lamps X-Plane draws itself: leaving ours out there makes the city dimmer. Not done.
