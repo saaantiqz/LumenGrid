@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 // Host tool: draws what a camera sees at night, the way the plugin and the simulator put it together, so a change
-// to the far lights can be judged without X-Plane. Pieces, detail levels, merging and intensities use the plugin's
-// own code; the numbers that live in spike_stream.cpp are repeated here and checked against that file at start.
-// X-Plane's own lamps (which end at --xp-edge) are drawn from the same lamp data plus a freeway file.
+// to the far lights can be judged without X-Plane. Which lamps are drawn, their colours and intensities come from the
+// plugin's own code (spike/far_look.h). X-Plane's own lamps (which end at --xp-edge) are drawn from the same lamps.
 // The brightness model is measured on screenshots with LumenGrid on and off (docs/07). Read-only on the X-Plane folder.
 //   view_tool --cache DIR | --root XPLANE   lamps from lamp cache files, or placed from the installed scenery
 //             --pose "lat lon alt hdg pitch roll fov" [--size 1920x1080] --out PREFIX
-//             [--q 0..3] [--boost A] [--bright B] [--xp-edge KM] [--fwy FILE] [--no-xp] [--no-lg] [--lg-from KM]
+//             [--q 0..3] [--boost A] [--bright B] [--xp-edge KM] [--no-xp] [--no-lg]
 //             [--radius KM] [--expo K] [--haze KM] [--csv FILE]
-//             [--thin KM] preview of an idea (docs/06), not in the plugin: far lights are real lamps on their roads,
-//             fewer with distance (every 2nd, 4th... along the road; KM is where side streets start to thin;
-//             --thin-main N: main roads start N times further out)
+//             [--all] every lamp, whatever the distance; [--alpha MRAD] [--rows N] [--unhaze S] to try other settings
 #include "common/png_write.h"
 #include "look_sim.h"
 #include "scenery/airports.h"
 #include "scenery/scenery.h"
+#include "spike/far_look.h"
 #include "spike/lamp_obj.h"
 #include "spike/stream_logic.h"
 
@@ -34,43 +32,8 @@
 using namespace lg;
 
 namespace {
-// ---- repeated from spike_stream.cpp (checked in tables_match) --------------------------------------
-constexpr int kNumBands = 10, kTreeDepth = 8;
-const spike::LodSpec kBands[kNumBands] = {{0, 2500, 0},        {2500, 4000, 14},      {4000, 6500, 22},     {6500, 10000, 35},
-                                          {10000, 16000, 56},   {16000, 25000, 88},    {25000, 40000, 200},  {40000, 120000, 320},
-                                          {120000, 250000, 700}, {250000, 600000, 1500}};
-constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 14000.0f, 3500.0f, 26000.0f, 4500.0f, 3400.0f};
-constexpr float kXpDefaultBright = 0.8f;
-float premerge_for(int depth, double size_m) { return depth == kTreeDepth ? 0.0f : (float)(size_m / 48.0); }
-float xp_weight(int depth) { return depth >= kTreeDepth ? 1.0f : depth == kTreeDepth - 1 ? 0.5f : depth == kTreeDepth - 2 ? 0.2f : 0.0f; }
-double band_jitter(double lat, double lon) {
-    uint32_t h = (uint32_t)std::lround(lat * 4096.0) * 2654435761u ^ (uint32_t)std::lround(lon * 4096.0) * 2246822519u;
-    h ^= h >> 15;
-    h *= 2246822519u;
-    h ^= h >> 13;
-    return 1.0 + 0.15 * ((h & 0xFFFF) / 32767.5 - 1.0);
-}
-// The plugin's source must still contain these numbers, or the pictures show something else than the plugin does.
-bool tables_match() {
-    std::ifstream f(LG_SRC_DIR "/spike/spike_stream.cpp", std::ios::binary);
-    if (!f) { std::printf("WARNING: spike_stream.cpp not found, tables not checked\n"); return true; }
-    std::stringstream ss;
-    ss << f.rdbuf();
-    std::string s;
-    for (char c : ss.str()) if (!std::isspace((unsigned char)c)) s += c;
-    const char* need[] = {
-        "kBands[kNumBands]={{0,2500,0},{2500,4000,14},{4000,6500,22},{6500,10000,35},{10000,16000,56},{16000,25000,88},{25000,40000,200},{40000,120000,320},{120000,250000,700},{250000,600000,1500}}",
-        "depth==kTreeDepth?0.0f:(float)(size_m/48.0)", "kTreeDepth=8;", "kSplitK=4.0;", "kXpDefaultBright=0.8f;",
-        "depth>=kTreeDepth?1.0f:depth==kTreeDepth-1?0.5f:depth==kTreeDepth-2?0.2f:0.0f", "1.0+0.15*((hsh&0xFFFF)/32767.5-1.0)",
-        "returnstd::max(kBands[b].cell_m,c.premerge)*g_qspec.hscale;"};
-    bool ok = true;
-    for (const char* n : need)
-        if (s.find(n) == std::string::npos) { std::printf("view_tool no longer matches spike_stream.cpp: %s\n", n); ok = false; }
-    return ok;
-}
 // X-Plane's street lights (lights.txt BILLBOARD_HW lines), as the plugin reads them.
-struct XpLight { float rgb[3] = {1, 1, 1}; float cd = 0; };
-XpLight g_xpl[lamps::kNumXpLights];
+spike::XpLight g_xpl[lamps::kNumXpLights];
 int read_xp_lights(const std::string& root) {
     FILE* f = std::fopen((root + "/Resources/bitmaps/world/lites/lights.txt").c_str(), "rb");
     if (!f) return 0;
@@ -93,10 +56,10 @@ struct Tile { int la = 0, lo = 0; std::vector<lamps::RoadLamp> l; std::vector<fl
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string cache, root = "D:/SteamLibrary/steamapps/common/X-Plane 12", fwy, out, csv;
-    bool from_root = false, draw_xp = true, draw_lg = true, all = false;
-    double thin = 0, thin_main = 2.2;
-    double pose[7] = {}, xp_edge = 21000, lg_from = 0, radius = 0, expo = 0, haze = 100000, power = 0.55, boost = 0.25, bright = 0.8;
+    std::string cache, root = "D:/SteamLibrary/steamapps/common/X-Plane 12", out, csv;
+    bool from_root = false, draw_xp = true, draw_lg = true;
+    double alpha = -1, rows = -1, unhaze = 0.6;
+    double pose[7] = {}, xp_edge = 21000, radius = 0, expo = 0, haze = 100000, power = 0.55, boost = 0.25, bright = 0.8;
     int W = 1920, H = 1080, q = 2;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -110,13 +73,12 @@ int main(int argc, char** argv) {
         else if (a == "--boost") boost = std::atof(val());
         else if (a == "--bright") bright = std::atof(val());
         else if (a == "--xp-edge") xp_edge = std::atof(val()) * 1000;
-        else if (a == "--fwy") fwy = val();
         else if (a == "--no-xp") draw_xp = false;
         else if (a == "--no-lg") draw_lg = false;
-        else if (a == "--lg-from") lg_from = std::atof(val()) * 1000;
-        else if (a == "--all") { all = true; thin = 1000; }
-        else if (a == "--thin") thin = std::atof(val()) * 1000;
-        else if (a == "--thin-main") thin_main = std::atof(val());
+        else if (a == "--all") alpha = 0;
+        else if (a == "--alpha") alpha = std::atof(val()) / 1000;
+        else if (a == "--rows") rows = std::atof(val());
+        else if (a == "--unhaze") unhaze = std::atof(val());
         else if (a == "--radius") radius = std::atof(val()) * 1000;
         else if (a == "--expo") expo = std::atof(val());
         else if (a == "--pow") power = std::atof(val());
@@ -125,10 +87,10 @@ int main(int argc, char** argv) {
         else { std::printf("unknown option %s\n", a.c_str()); return 2; }
     }
     if (out.empty() || pose[6] <= 0 || (cache.empty() && !from_root)) { std::printf("usage: see the top of tests/view_tool.cpp\n"); return 2; }
-    if (!tables_match()) return 3;
     const double clat = pose[0], clon = pose[1], calt = pose[2];
     const double vis = spike::radii_for(calt, 0).vis, rad = radius > 0 ? std::min(radius, vis) : vis;
-    const spike::QualitySpec qs = spike::quality_spec(q);
+    if (alpha < 0) alpha = spike::quality_spec(q).alpha;
+    if (rows < 0) rows = spike::quality_spec(q).rows;
     if (!read_xp_lights(root)) std::printf("WARNING: lights.txt not read\n");
 
     // ---- lamps
@@ -176,7 +138,7 @@ int main(int argc, char** argv) {
     cam.set();
     std::vector<float> img((size_t)W * H * 3, 0.0f);
     FILE* cf = csv.empty() ? nullptr : std::fopen(csv.c_str(), "wb");
-    if (cf) std::fprintf(cf, "src,x_px,y_px,dist_m,cd,n,r,g,b,cell_m,depth\n");
+    if (cf) std::fprintf(cf, "src,x_px,y_px,dist_m,cd,road,r,g,b\n");
     // Brightness model, measured lamp by lamp on four screenshots (docs/07): X-Plane draws a light of intensity cd at
     // distance d as a small dot whose light goes with (cd/d^2)^0.55, more when zoomed in (0.85 power of the zoom).
     // Haze and terrain take exp(-(d/100 km)^2) of it, a little more of the green and much more of the blue.
@@ -191,11 +153,11 @@ int main(int argc, char** argv) {
     };
     auto xp_fade = [&](double d) { const double t = std::clamp((xp_edge * 1.01 - d) / (xp_edge * 0.12), 0.0, 1.0); return t * t * (3 - 2 * t); };
     size_t n_view[2] = {};
-    auto draw = [&](int src, const geo::Vec3& p, double cd, const float* c, int n, float cell, int depth) {
+    auto draw = [&](int src, const geo::Vec3& p, double cd, const float* c, int road) {
         double sx, sy, d;
         if (!cam.project(p.x, p.y, p.z, sx, sy, d) || sx < 0 || sy < 0 || sx >= W || sy >= H) return;
         ++n_view[src];
-        if (cf) std::fprintf(cf, "%d,%.1f,%.1f,%.0f,%.0f,%d,%.2f,%.2f,%.2f,%.0f,%d\n", src, sx, sy, d, cd, n, c[0], c[1], c[2], cell, depth);
+        if (cf) std::fprintf(cf, "%d,%.1f,%.1f,%.0f,%.0f,%d,%.2f,%.2f,%.2f\n", src, sx, sy, d, cd, road, c[0], c[1], c[2]);
         const double A = (src ? K_lg : K_xp * xp_fade(d)) * std::pow(cd / (d * d) / 2.2e-4, power);
         double a[3];
         for (int k = 0; k < 3; ++k) a[k] = A * c[k] * haze_t(d, k);
@@ -218,140 +180,56 @@ int main(int argc, char** argv) {
                 const geo::Vec3 p = fr.at(l.lat, l.lon, t.g[i] + l.head_m);
                 if (std::hypot(p.x, p.y, p.z - calt) > xp_edge) continue;
                 const int xi = lamps::lamp_xp_light(l.level);
-                const bool xk = xi > 0 && xi < lamps::kNumXpLights && g_xpl[xi].cd > 0;
-                draw(0, p, xk ? g_xpl[xi].cd : kKindCd[l.kind] * kXpDefaultBright, xk ? g_xpl[xi].rgb : spike::lamp_color(l.color), 1, 0, 0);
+                if (xi > 0 && xi < lamps::kNumXpLights && g_xpl[xi].cd > 0) draw(0, p, g_xpl[xi].cd, g_xpl[xi].rgb, l.road);  // the others are ours alone
             }
-        }
-        if (FILE* f = fwy.empty() ? nullptr : std::fopen(fwy.c_str(), "rb")) {  // freeway lamps, which the lamp data lacks (docs/06)
-            double r[4];
-            const float c[3] = {0.645f, 0.774f, 1.0f};
-            while (std::fread(r, 8, 4, f) == 4) {
-                if (r[3] > 1.5) continue;  // a main road X-Plane has no lamps on
-                const geo::Vec3 p = fr.at(r[0], r[1], r[2] + 14);
-                if (std::hypot(p.x, p.y, p.z - calt) <= xp_edge) draw(0, p, r[3] > 0.5 ? 18000 : 21000, c, 1, 0, 0);
-            }
-            std::fclose(f);
         }
     }
 
-    size_t held = 0, by_band[kNumBands] = {}, view_band[kNumBands] = {};
-    // ---- preview: thinned real lamps instead of merged squares. A lamp's rank is its place along the road with the
-    // bits reversed, so half the share is exactly every second lamp of the fuller one: lights never move between levels.
-    if (draw_lg && thin > 0) {
-        auto rank = [](uint32_t i) { double v = 0, b = 0.5; for (; i; i >>= 1, b *= 0.5) if (i & 1) v += b; return v; };
-        // Shares are chosen per 1/64 degree block in steps of 2^(1/2), as a plugin with blocks would do it.
-        auto one = [&](const geo::Vec3& q, double lat, double lon, uint32_t i, int kind, double cd, const float* c) {
-            const double d = std::hypot(q.x, q.y, q.z - calt);
-            if (d < (all ? 4000.0 : draw_xp ? xp_edge : 0) || d > vis) return;
-            const double bla = (std::floor(lat * 64) + 0.5) / 64, blo = (std::floor(lon * 64) + 0.5) / 64;
-            const double bd = std::hypot(spike::ground_dist(clat, clon, bla, blo), calt) * band_jitter(bla, blo);
-            const double d0 = thin * (kind == scen::LAMP_HIGHWAY ? 5.0 : kind == 1 ? thin_main : 1.0);
-            double f = bd <= d0 ? 1.0 : (d0 / bd) * (d0 / bd);
-            f = std::pow(2.0, -0.5 * std::ceil(-2.0 * std::log2(f)));
-            if (all) f = 1;
-            if (rank(i) >= f) return;
-            ++held;
-            draw(1, q, cd * std::pow(f, -0.6), c, (int)(1 / f), 0, 0);
-        };
-        for (const Tile& t : tiles)
-            for (uint32_t i = 0; i < t.l.size(); ++i) {
-                const auto& l = t.l[i];
-                const int xi = lamps::lamp_xp_light(l.level);
-                const bool xk = xi > 0 && xi < lamps::kNumXpLights && g_xpl[xi].cd > 0 && (l.kind <= 2 || l.kind == lamps::kKindLantern);
-                one(fr.at(l.lat, l.lon, t.g[i] + l.head_m), l.lat, l.lon, i, l.kind, xk ? g_xpl[xi].cd : kKindCd[l.kind % lamps::kNumKinds] * bright, xk ? g_xpl[xi].rgb : spike::lamp_color(l.color));
-            }
-        if (FILE* f = fwy.empty() ? nullptr : std::fopen(fwy.c_str(), "rb")) {
-            double r[4];
-            const float c[3] = {0.645f, 0.774f, 1.0f};
-            for (uint32_t i = 0; std::fread(r, 8, 4, f) == 4; ++i) {
-                const float m[3] = {0.93f, 0.74f, 0.55f};  // value 2: a main road without lamps in the road file
-                if (r[3] > 1.5) one(fr.at(r[0], r[1], r[2]), r[0], r[1], i, scen::LAMP_PRIMARY, 11000, m);
-                else one(fr.at(r[0], r[1], r[2] + 14), r[0], r[1], i, scen::LAMP_HIGHWAY, r[3] > 0.5 ? 18000 : 21000, c);
-            }
-            std::fclose(f);
-        }
-    }
-    // ---- LumenGrid's pieces
-    if (draw_lg && thin <= 0)
+    size_t held = 0, by_dist[5] = {};
+    // ---- LumenGrid: the plugin's own rule for which lamps are drawn (spike::far_lights), on the lamps themselves
+    if (draw_lg) {
+        spike::FarView fv;
+        fv.alpha = (float)alpha; fv.rows = (float)rows; fv.power = 0.25f + (float)boost; fv.unhaze = (float)unhaze;
+        constexpr int N = 8;  // 1/8 degree blocks, each in its own flat frame, as the plugin's pieces are
+        std::vector<spike::LodLight> in, res;
         for (const Tile& t : tiles) {
-            const double kx = 111320.0 * std::cos((t.la + 0.5) * geo::kDeg);
-            const double tn = std::hypot(spike::tile_near_from(clat, clon, t.la, t.lo), calt);
-            const int max_d = tn < 80000.0 ? kTreeDepth : 4;
-            struct Node { int d, ix, iy; std::vector<uint32_t> idx; };
-            std::vector<Node> stack;
-            stack.push_back({0, 0, 0, {}});
-            for (uint32_t i = 0; i < t.l.size(); ++i) stack[0].idx.push_back(i);
-            while (!stack.empty()) {
-                Node nd = std::move(stack.back());
-                stack.pop_back();
-                if (nd.idx.empty()) continue;
-                double sla = 0, slo = 0, sh = 0;
-                for (uint32_t i : nd.idx) { sla += t.l[i].lat; slo += t.l[i].lon; sh += t.g[i] + t.l[i].head_m; }
-                const double n = (double)nd.idx.size(), la = sla / n, lo = slo / n, hh = sh / n;
-                const double deg = 1.0 / (1 << nd.d), s = t.la + nd.iy * deg, w = t.lo + nd.ix * deg;
-                double r = 0;
-                for (double a : {s, s + deg}) for (double b : {w, w + deg}) r = std::max(r, spike::ground_dist(la, lo, a, b));
-                const geo::Vec3 pc = fr.at(la, lo, hh);
-                const double near_m = std::max(0.0, std::hypot(pc.x, pc.y, pc.z - calt) - r), size = std::max(deg * 110574.0, deg * kx);
-                if (near_m > vis) continue;
-                if (nd.d < max_d && near_m < 4.0 * size) {
-                    Node ch[4];
-                    for (int k = 0; k < 4; ++k) ch[k] = {nd.d + 1, nd.ix * 2 + (k & 1), nd.iy * 2 + (k >> 1), {}};
-                    const int N = 1 << (nd.d + 1);
-                    for (uint32_t i : nd.idx) {
-                        const int ix = std::clamp((int)((t.l[i].lon - t.lo) * N), nd.ix * 2, nd.ix * 2 + 1), iy = std::clamp((int)((t.l[i].lat - t.la) * N), nd.iy * 2, nd.iy * 2 + 1);
-                        ch[(iy - nd.iy * 2) * 2 + ix - nd.ix * 2].idx.push_back(i);
-                    }
-                    for (auto& c : ch) stack.push_back(std::move(c));
-                    continue;
-                }
-                int b = 0;
-                const double jit = band_jitter(la, lo);
-                while (b < kNumBands - 1 && near_m >= kBands[b].far_m * jit) ++b;
-                // Bands 0-1 only show past ATTR_LOD 750 m + radius, which X-Plane stretches like its own lamps'.
-                if (b <= 1 && std::hypot(pc.x, pc.y, pc.z - calt) < (750.0 + r) * xp_edge / 750.0) continue;
-                if (near_m < lg_from) continue;
+            std::vector<std::vector<uint32_t>> idx(N * N);
+            for (uint32_t i = 0; i < t.l.size(); ++i)
+                idx[std::clamp((int)((t.l[i].lat - t.la) * N), 0, N - 1) * N + std::clamp((int)((t.l[i].lon - t.lo) * N), 0, N - 1)].push_back(i);
+            for (int ci = 0; ci < N * N; ++ci) {
+                const double la = t.la + (ci / N + 0.5) / N, lo = t.lo + (ci % N + 0.5) / N;
                 geo::Vec3 e, no, u;
                 geo::enu_axes(la, lo, e, no, u);
-                const geo::Vec3 O = geo::to_ecef(la, lo, hh);
-                const float xw = xp_weight(nd.d), pre = premerge_for(nd.d, size);
-                std::vector<spike::SrcLamp> src;
-                src.reserve(nd.idx.size());
-                for (uint32_t i : nd.idx) {
+                const geo::Vec3 O = geo::to_ecef(la, lo, 0), cv = geo::to_ecef(clat, clon, calt) - O;
+                fv.x = cv.dot(e); fv.y = cv.dot(u); fv.z = -cv.dot(no);
+                in.clear();
+                for (uint32_t i : idx[ci]) {
                     const auto& l = t.l[i];
-                    const geo::Vec3 d = geo::to_ecef(l.lat, l.lon, t.g[i] + l.head_m) - O;
-                    src.push_back({(float)d.dot(e), (float)d.dot(u), (float)-d.dot(no), l.color, l.level, kKindCd[l.kind % lamps::kNumKinds] * spike::kLevel[l.level & 3], l.far_only,
-                                   (uint8_t)(l.kind == lamps::kKindHeadlights || l.kind == lamps::kKindTaillights ? spike::kClsTraffic
-                                             : l.kind == lamps::kKindHouse ? spike::kClsHouse : l.kind == scen::LAMP_HIGHWAY ? spike::kClsMotorway : spike::kClsStreet)});
-                    const int xi = lamps::lamp_xp_light(l.level);
-                    if (xw > 0 && xi > 0 && xi < lamps::kNumXpLights && g_xpl[xi].cd > 0 && (l.kind <= 2 || l.kind == lamps::kKindLantern)) {
-                        auto& sl = src.back();
-                        const float* own = spike::lamp_color(l.color);
-                        for (int k = 0; k < 3; ++k) sl.rgb[k] = own[k] + (g_xpl[xi].rgb[k] - own[k]) * xw;
-                        const float m = std::max({sl.rgb[0], sl.rgb[1], sl.rgb[2]});
-                        for (float& c : sl.rgb) c /= m;
-                        sl.cd += (g_xpl[xi].cd / kXpDefaultBright - sl.cd) * xw;
-                    }
+                    const geo::Vec3 p = geo::to_ecef(l.lat, l.lon, t.g[i] + l.head_m) - O;
+                    const float x = (float)p.dot(e), y = (float)p.dot(u), z = (float)-p.dot(no);
+                    const double d = std::hypot(x - fv.x, y - fv.y, z - fv.z);
+                    // Ours start where X-Plane switches our nearest objects on: 750 m and a piece's radius, times its
+                    // object distance setting (1.5 on the measured screenshots).
+                    if (d > vis || d < 1600 || (l.far_only && d < 2500)) continue;
+                    in.push_back(spike::lamp_light(l, x, y, z, g_xpl));
                 }
-                std::vector<spike::LodLight> li = spike::build_lod_levels(src, {{0, 0, pre}})[0].lights;
-                const float cell = b == 0 ? 0.0f : std::max(kBands[b].cell_m, pre) * qs.hscale;
-                if (cell > pre * 1.001f) li = spike::merge_lights(li, cell);
-                else if (b == 0) li.erase(std::remove_if(li.begin(), li.end(), [](const spike::LodLight& x) { return x.far_only != 0; }), li.end());
-                held += li.size();
-                by_band[b] += li.size();
-                const size_t v0 = n_view[1];
-                for (const auto& l : li) {
+                if (alpha > 0) spike::far_lights(in, fv, res); else res = in;
+                held += res.size();
+                for (const auto& l : res) {
                     const geo::Vec3 q0{O.x + e.x * l.x + u.x * l.y - no.x * l.z, O.y + e.y * l.x + u.y * l.y - no.y * l.z, O.z + e.z * l.x + u.z * l.y - no.z * l.z};
                     const geo::Vec3 d = q0 - fr.o;
                     const float c[3] = {l.r, l.g, l.b};
-                    draw(1, {d.dot(fr.e), d.dot(fr.n), d.dot(fr.u)}, spike::merged_cd(l, (float)boost, std::max(cell, pre)) * bright, c, l.n, std::max(cell, pre), nd.d);
+                    const size_t v0 = n_view[1];
+                    draw(1, {d.dot(fr.e), d.dot(fr.n), d.dot(fr.u)}, l.cd * (float)bright, c, l.road);
+                    const double dd = std::hypot(l.x - fv.x, l.y - fv.y, l.z - fv.z) / 1000;
+                    by_dist[dd < 10 ? 0 : dd < 21 ? 1 : dd < 40 ? 2 : dd < 80 ? 3 : 4] += n_view[1] - v0;
                 }
-                view_band[b] += n_view[1] - v0;
             }
         }
+    }
     if (cf) std::fclose(cf);
-    std::printf("X-Plane lamps in view %zu, LumenGrid held %zu, in view %zu; in view per band:", n_view[0], held, n_view[1]);
-    for (size_t v : view_band) std::printf(" %zu", v);
+    std::printf("X-Plane lamps in view %zu, LumenGrid held %zu, in view %zu; in view up to 10/21/40/80 km and beyond:", n_view[0], held, n_view[1]);
+    for (size_t v : by_dist) std::printf(" %zu", v);
     std::printf("\n");
 
     // ---- picture: night background plus lights, filmic-ish curve, display gamma

@@ -8,7 +8,7 @@ do {
         $after = $lines[($start.LineNumber)..($lines.Count - 1)]
         $t0 = [datetime]::ParseExact($start.Matches[0].Groups[1].Value, "yyyy-MM-dd HH:mm", $null)
         $done = @($after | Select-String "LumenGrid: stream: SUITE,").Count
-        $total = 16  # 5 scenes x 3 variants + LA from the cache
+        $total = 11  # 5 scenes x 2 variants + LA from the cache
         $scene = ($after | Select-String "SUITE scene (\d+)/(\d+) (\S+):" | Select-Object -Last 1)
         $el = (Get-Date) - $t0
         if ($after | Select-String "SUITE finished|SUITE stopped") { "Suite finished after {0:N0} min." -f $el.TotalMinutes; break }

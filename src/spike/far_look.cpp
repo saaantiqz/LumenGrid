@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
+#include "spike/far_look.h"
+
+#include "common/geo.h"
+#include "lamps/streets.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace lg::spike {
+
+// ---- a placed lamp as a light --------------------------------------------------------------------
+// Candela by kind: residential, primary, highway, headlights, taillights, car park, house, junction mast,
+// heritage lantern, Japanese security light. Where each number comes from: docs/05 and docs/07.
+static const float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 14000.0f, 3500.0f, 26000.0f, 4500.0f, 3400.0f};
+
+LodLight lamp_light(const lamps::RoadLamp& l, float x, float y, float z, const XpLight* table) {
+    LodLight o{};
+    o.x = x; o.y = y; o.z = z;
+    const float* own = lamp_color(l.color);
+    float c[3] = {own[0], own[1], own[2]};
+    o.cd = kKindCd[l.kind % lamps::kNumKinds] * kLevel[l.level & 3];
+    const int xi = lamps::lamp_xp_light(l.level);
+    if (table && xi > 0 && xi < lamps::kNumXpLights && table[xi].cd > 0 && (l.kind <= scen::LAMP_HIGHWAY || l.kind == lamps::kKindLantern)) {
+        for (int k = 0; k < 3; ++k) c[k] = table[xi].rgb[k];
+        const float xcd = table[xi].cd / kXpDefaultBright;
+        o.cd = l.road >= scen::ROAD_MAIN ? std::max(o.cd, xcd) : xcd;  // main roads and motorways: never dimmer than real ones
+    }
+    const float m = std::max({c[0], c[1], c[2], 1e-3f});
+    o.r = c[0] / m; o.g = c[1] / m; o.b = c[2] / m;
+    o.far_only = l.far_only;
+    o.cls = l.kind == lamps::kKindHeadlights || l.kind == lamps::kKindTaillights ? kClsTraffic
+            : l.kind == lamps::kKindHouse                                       ? kClsHouse
+            : l.kind == scen::LAMP_HIGHWAY                                      ? kClsMotorway
+                                                                                : kClsStreet;
+    o.road = l.road; o.dir = l.dir; o.step = l.step; o.gap = l.gap; o.block = l.block;
+    o.pal = l.color;
+    // The same random byte in every piece the lamp is part of: which lamps switch on first or go off at night must
+    // not change when a big piece hands over to small ones.
+    uint32_t h = (uint32_t)(int32_t)std::lround(l.lat * 1e6) * 0x9E3779B1u ^ (uint32_t)(int32_t)std::lround(l.lon * 1e6) * 0x85EBCA77u;
+    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 13;
+    o.rnd = (uint8_t)(h >> 24);
+    return o;
+}
+
+// ---- which lamps are drawn -----------------------------------------------------------------------
+// Rows kept by road class (path, side street, main road, motorway): the more important, the longer.
+static const float kRowsByRoad[4] = {1.3f, 1.0f, 0.65f, 0.3f};
+static const float kSideRgb[3] = {1.0f, 0.91f, 0.84f};  // mean colour of X-Plane's side-street lamps (LA, Paris: 0.95 0.87 0.80)
+constexpr float kLampGapM = 30.0f;   // typical distance between lamps along a lit street, both sides together
+constexpr float kMinGraze = 0.018f;  // near the horizon the ground is seen at almost no angle
+constexpr double kEarthR = 6371000.0;
+// Lamps `alpha` apart on screen, a little closer together far out, where haze takes most of their light: the last
+// 100 km stay a soft glow instead of a few single dots. From high up the view is steeper and shows far more streets
+// apart from each other: wider gaps there keep the number of lights about the same at every altitude.
+static inline float across_m(double d, float alpha, double height) {
+    const double q = d / 80000.0;
+    return (float)(alpha * (1.0 + std::clamp(height, 0.0, 14000.0) / 7000.0) * d / std::sqrt(1.0 + q * q));
+}
+static inline float smooth(float a, float b, float x) {
+    const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
+    return t * t * (3 - 2 * t);
+}
+// What a street needs, seen from one point. c: cosine between the street and the line of sight.
+struct Need {
+    float s, r;  // log2 of the lamp spacing that is enough (in kLampStepM), and of the street spacing (in metres)
+    float on;    // 0 close by (every lamp is drawn) .. 1
+};
+static inline Need street_need(float across, float graze, float c, float rows) {
+    // How a metre along the street, and a metre between it and the next one, look from the camera (1 = seen square
+    // on). Any street that does not run straight away from us looks nearly level, close to the ones behind it.
+    const float c2 = std::min(1.0f, c * c), along = std::sqrt(1.0f - c2 + c2 * graze * graze + 0.0025f), between = std::min(1.0f, graze / along);
+    return {std::log2(across / along / lamps::kLampStepM), std::log2(rows * across / between), smooth(6.0f, 15.0f, across)};
+}
+struct Seen { float across, graze, sx, sz; double d; };  // sx, sz: direction to the camera on the ground
+static inline Seen see(double dx, double dy, double dz, float alpha) {
+    const double r2 = dx * dx + dz * dz, r = std::sqrt(r2) + 1e-6, d = std::sqrt(r2 + dy * dy) + 1e-6;
+    return {across_m(d, alpha, dy + r2 / (2.0 * kEarthR)), std::max(kMinGraze, (float)(dy / d)), (float)(dx / r), (float)(dz / r), d};
+}
+static inline float street_cos(const Seen& s, float th) { return s.sx * std::sin(th) - s.sz * std::cos(th); }
+
+void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<LodLight>& out) {
+    out.clear();
+    out.reserve(in.size());
+    float lgap[256], lrow[4];
+    for (int i = 0; i < 256; ++i) lgap[i] = std::log2(lamps::gap_m((uint8_t)i));
+    for (int i = 0; i < 4; ++i) lrow[i] = std::log2(kRowsByRoad[i]);
+    for (const LodLight& l : in) {
+        const Seen s = see(v.x - l.x, v.y - l.y, v.z - l.z, v.alpha);
+        LodLight q = l;
+        float others = 0;  // share of this lamp's light that is really that of streets left out beside it
+        // X-Plane's lamps lie on ours up to where it stops drawing them (~21 km from 2,300 m); from there ours alone keep
+        // their side streets as bright as both were together (X-Plane's look 0.45 x as bright, docs/07).
+        if (l.road <= 1 && l.cls == kClsStreet) q.cd *= 1.0f + 0.45f * smooth(12000.0f, 26000.0f, (float)s.d);
+        if (l.step < 254) {
+            const Need n = street_need(s.across, s.graze, street_cos(s, l.dir * (3.14159265f / 256.0f)), v.rows);
+            if (n.on > 0) {
+                const float R = n.r + lrow[l.road & 3];
+                const float w1 = 1 - n.on * (1 - std::clamp(l.step - n.s, 0.0f, 1.0f));
+                const float w2 = l.gap == 255 ? 1.0f : 1 - n.on * (1 - std::clamp(1.0f + 2.0f * (lgap[l.gap] - R), 0.0f, 1.0f)), w = w1 * w2;
+                if (w < 0.1f) continue;
+                // Lamps it stands for: the ones left out along its street, and the streets left out beside it.
+                const float beside = std::max(0.0f, R - lgap[l.block]);
+                const float stood = std::max(0.0f, n.s + std::log2(lamps::kLampStepM / kLampGapM)) + beside;
+                if (l.road >= 2) others = 1.0f - std::exp2(-beside * n.on);
+                // A little more of it far out, where the glow at the horizon is all there is to see.
+                const float power = v.power + 0.12f * smooth(45000.0f, 110000.0f, (float)s.d);
+                q.cd *= std::exp2(stood * n.on * power) * std::pow(w, 1.8f);  // 1.8: X-Plane's dots go with intensity^0.55
+            }
+        }
+        // Colour: X-Plane's own near its lamps, with a light tint of the region's real mix (docs/05) that comes so
+        // slowly that no distance looks like a border (half of it by 30 km turned Paris orange right there); and some of the
+        // haze's reddening taken back (measured on four screenshots, docs/07).
+        float c[3] = {q.r, q.g, q.b};
+        if (l.pal != 255) {
+            const float* own = lamp_color(l.pal);
+            const float k = 0.25f * smooth(8000.0f, 80000.0f, (float)s.d);
+            for (int i = 0; i < 3; ++i) c[i] += (own[i] - c[i]) * k;
+        }
+        // A main road carries the light of the side streets left out around it, so it takes on much of their colour too:
+        // orange main roads alone made far cities more orange than near ones (Paris: 10 % orange light by 20 km, 50 % by 30).
+        for (int i = 0; i < 3; ++i) c[i] += (kSideRgb[i] - c[i]) * 0.3f * others;
+        const float h = v.unhaze * (float)std::min(1.0, s.d / 100000.0);
+        const float top = std::max({c[0], c[1], c[2]});  // white at most: never bluer than the lamp is
+        c[1] = std::min(top, c[1] * std::exp(h / 2.7f));
+        c[2] = std::min(top, c[2] * std::exp(h / 1.05f));
+        const float m = std::max({c[0], c[1], c[2], 1e-3f});
+        q.r = c[0] / m; q.g = c[1] / m; q.b = c[2] / m;
+        out.push_back(q);
+    }
+}
+
+float view_change(const FarView& a, const FarView& b) {
+    const Seen sa = see(a.x, a.y, a.z, a.alpha), sb = see(b.x, b.y, b.z, b.alpha);
+    float sum = 0;  // of squares: streets that run straight at the camera change fastest, but show it least
+    for (int i = 0; i < 8; ++i) {
+        const float th = i * (3.14159265f / 8.0f);
+        const Need na = street_need(sa.across, sa.graze, street_cos(sa, th), a.rows), nb = street_need(sb.across, sb.graze, street_cos(sb, th), b.rows);
+        const float base = std::log2(60.0f);  // the narrowest usual distance between streets
+        const float ds = std::max(0.0f, na.s) * na.on - std::max(0.0f, nb.s) * nb.on;
+        const float dr = std::max(0.0f, na.r - base) * na.on - std::max(0.0f, nb.r - base) * nb.on;
+        sum += std::max(ds * ds, dr * dr);
+    }
+    return std::sqrt(sum / 8);
+}
+
+std::vector<LodLight> piece_lights(const PieceSrc& p) {
+    std::vector<LodLight> out = unpack_lights(p.own);
+    if (p.parts.empty()) return out;
+    geo::Vec3 e, n, u;
+    geo::enu_axes(p.lat, p.lon, e, n, u);
+    const geo::Vec3 O = geo::to_ecef(p.lat, p.lon, p.h);
+    size_t total = out.size();
+    for (const auto& q : p.parts) total += q->own.size();
+    out.reserve(total);
+    for (const auto& q : p.parts) {
+        geo::Vec3 e2, n2, u2;
+        geo::enu_axes(q->lat, q->lon, e2, n2, u2);
+        const geo::Vec3 d = geo::to_ecef(q->lat, q->lon, q->h) - O;
+        for (LodLight l : unpack_lights(q->own)) {
+            const geo::Vec3 v = d + e2 * l.x + u2 * l.y - n2 * l.z;
+            l.x = (float)v.dot(e); l.y = (float)v.dot(u); l.z = (float)-v.dot(n);
+            out.push_back(l);
+        }
+    }
+    return out;
+}
+
+KeepRule::KeepRule(double d, float alpha, float rows) {
+    for (int i = 0; i < 256; ++i) gap_[i] = lamps::gap_m((uint8_t)i);
+    for (auto& r : min_gap_) for (float& g : r) g = 1e9f;
+    for (double h : {300.0, 1500.0, 4000.0, 8000.0, 14000.0}) {
+        if (h > d) break;
+        const Seen s = see(std::sqrt(d * d - h * h), h - (d * d - h * h) / (2.0 * kEarthR), 0, alpha);
+        for (int i = 0; i <= 16; ++i) {  // every direction a street can have
+            const Need n = street_need(s.across, s.graze, std::cos(i * (3.14159265f / 32.0f)), rows);
+            for (int st = 0; st < 16; ++st) {
+                if (n.on >= 1 && st - n.s <= 0.05f) continue;  // left out along the street
+                for (int road = 0; road < 4; ++road)           // drawn from half an octave below the street spacing it needs
+                    min_gap_[st][road] = std::min(min_gap_[st][road], n.on < 1 ? 0.0f : std::exp2(n.r + std::log2(kRowsByRoad[road]) - 0.5f));
+            }
+        }
+    }
+}
+
+}  // namespace lg::spike

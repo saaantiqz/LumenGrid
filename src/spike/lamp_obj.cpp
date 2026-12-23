@@ -109,8 +109,10 @@ bool write_lod_lights_obj(const std::string& path, const std::vector<LodLevel>& 
     return std::fclose(f) == 0;
 }
 
+// A light's own random number: from the lamp itself (the same in every piece it is part of), or from its place.
 static uint32_t pos_hash(const LodLight& l, uint32_t seed) {
-    uint32_t h = (uint32_t)(int32_t)std::lround(l.x * 4) * 0x9E3779B1u ^ ((uint32_t)(int32_t)std::lround(l.z * 4) + seed) * 0x85EBCA77u;
+    uint32_t h = l.step != 255 ? (l.rnd + 1u) * 0x9E3779B1u ^ seed * 0x85EBCA77u
+                               : (uint32_t)(int32_t)std::lround(l.x * 4) * 0x9E3779B1u ^ ((uint32_t)(int32_t)std::lround(l.z * 4) + seed) * 0x85EBCA77u;
     h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
     return h;
 }
@@ -140,6 +142,9 @@ bool write_lod_lights_obj_dusk(const std::string& path, const std::vector<LodLev
     }
     return std::fclose(f) == 0;
 }
+
+// Failing lamps are 1 in 300: too few for the lamp's own random byte, and only drawn up close, in one piece.
+static uint32_t place_hash(LodLight l, uint32_t seed) { l.step = 255; return pos_hash(l, seed); }
 
 bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& levels, const LightFx& fx, FxCounts* counts) {
     FILE* f = std::fopen(path.c_str(), "wb");
@@ -176,7 +181,7 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
             const bool tail = l.cls == kClsTraffic || l.cls == kClsHouse || l.g < 0.2f;  // traffic and house light are not lamps: no flicker, no dimming
             const bool sodium = l.b < 0.3f && !tail, led = !sodium && !tail;
             int flick = -1;
-            if (!tail && fx.flicker && fx.flicker_dataref && unit(pos_hash(l, 0xF11Cu)) < (sodium ? 1.0f / 300 : 1.0f / 1000)) {
+            if (!tail && fx.flicker && fx.flicker_dataref && unit(place_hash(l, 0xF11Cu)) < (sodium ? 1.0f / 300 : 1.0f / 1000)) {
                 flick = (int)(unit(pos_hash(l, 0xF4A5u)) * 14);  // phase in steps of 0.05 over 0..0.7
                 ++cnt.flicker;
             }
@@ -184,9 +189,9 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
             if (fx.night_dataref || fx.night_state >= 0) {
                 if ((l.cls == kClsTraffic || l.cls == kClsHouse) && unit(pos_hash(l, 0x7A0Fu)) < fx.cls_night_off[l.cls]) mode = 1;
                 else if (!tail && l.cls == kClsMotorway && fx.hwy_off > 0 && unit(pos_hash(l, 0x4A0Fu)) < fx.hwy_off) mode = 1;
-                else if (!tail && l.cls == kClsStreet && fx.night_off > 0 && l.cd / std::max<uint16_t>(1, l.n) < 13000.0f && district_dark(l) &&
+                else if (!tail && l.cls == kClsStreet && fx.night_off > 0 && (l.step != 255 ? l.road < 2 : l.cd < 13000.0f) && district_dark(l) &&
                          (fx.night_half >= 1 || unit(pos_hash(l, 0x0FF5u)) < fx.night_half))
-                    mode = 1;  // small-street lamps (by their average) in a district that switches off
+                    mode = 1;  // side-street lamps in a district that switches off
                 else if (led && unit(pos_hash(l, 0xD1A1u)) < fx.night_dim) mode = 2;
             }
             if (fx.night_state >= 0) {  // one state in the file: no hidden copies, no night animation
@@ -209,7 +214,11 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
         for (auto& [key, items] : blocks) {
             auto [g, mode, flick] = key;
             int depth = 0;
-            if (fx.dusk_dataref) { std::fprintf(f, "ANIM_begin\nANIM_hide -1 %.4f %s\n", (g + 0.5) / kDuskGroups, fx.dusk_dataref); ++depth; }
+            if (fx.dusk_dataref) {
+                const double on = (g + 0.5) / kDuskGroups;
+                std::fprintf(f, "ANIM_begin\nANIM_hide -1 %.4f %s\nANIM_hide %.4f 9 %s\n", on, fx.dusk_dataref, kLeaving + on, fx.dusk_dataref);
+                ++depth;
+            }
             if (mode == 1 || mode == 2) { std::fprintf(f, "ANIM_begin\nANIM_hide 0.5 9 %s\n", fx.night_dataref); ++depth; }
             if (mode == 3) { std::fprintf(f, "ANIM_begin\nANIM_hide -9 0.5 %s\n", fx.night_dataref); ++depth; }
             if (flick >= 0) { std::fprintf(f, "ANIM_begin\nANIM_hide %.3f %.3f %s\n", flick * 0.05, flick * 0.05 + 0.3, fx.flicker_dataref); ++depth; }
@@ -217,13 +226,13 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
                 const LodLight& l = it.l;
                 if (fx.aim) {
                     // Width: the omni share of a directional billboard. Interpolated by warmth (blue channel) so
-                    // merged mixed lights land in between.
+                    // mixed colours land in between.
                     float hps = std::clamp((0.42f - l.b) / 0.24f, 0.0f, 1.0f);
                     std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 1 0 %.2f\n", l.x, l.y, l.z, l.r, l.g, l.b,
-                                 merged_cd({l.x, l.y, l.z, l.r, l.g, l.b, it.cd, 0, 0, l.n}, fx.merge_alpha, fx.cell_m) * fx.cd_scale, 0.25f + 0.45f * hps);
+                                 it.cd * fx.cd_scale, 0.25f + 0.45f * hps);
                 } else
                     std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 0 0 1\n", l.x, l.y, l.z, l.r, l.g, l.b,
-                                 merged_cd({l.x, l.y, l.z, l.r, l.g, l.b, it.cd, 0, 0, l.n}, fx.merge_alpha, fx.cell_m) * fx.cd_scale);
+                                 it.cd * fx.cd_scale);
             }
             while (depth--) std::fprintf(f, "ANIM_end\n");
         }
@@ -232,9 +241,6 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
     return std::fclose(f) == 0;
 }
 
-// Light classes are kept apart only in cells finer than this (bands out to ~16 km); beyond, the late-night
-// difference between classes is invisible, and merging them saves lights.
-constexpr float kClsMergeM = 100.0f;
 static_assert(sizeof(PackedLight) == 16, "packed light is 16 bytes");
 PackedLights pack_lights(const std::vector<LodLight>& in) {
     PackedLights p;
@@ -250,9 +256,10 @@ PackedLights pack_lights(const std::vector<LodLight>& in) {
         q.y = q16(l.y * 4.0f);
         q.z = q16(l.z / p.scale);
         q.r = c8(l.r); q.g = c8(l.g); q.b = c8(l.b);
-        q.flags = (uint8_t)((l.far_only ? 1 : 0) | ((l.cls & 3) << 1));
-        q.cd = (uint16_t)std::clamp((long)std::lround(std::log2(std::max(1.0f, l.cd)) * 2048.0f), 0L, 65535L);
-        q.n = l.n;
+        q.flags = (uint8_t)((l.far_only ? 1 : 0) | ((l.cls & 3) << 1) | (l.road & 3) << 3 | (l.pal & 7) << 5);
+        q.cd = (uint8_t)std::clamp((long)std::lround(std::log2(std::max(16.0f, l.cd) / 16.0f) * 16.0f), 0L, 255L);  // 16 cd .. 1 million
+        q.rnd = l.rnd;
+        q.dir = l.dir; q.step = l.step; q.gap = l.gap; q.block = l.block;
         p.v.push_back(q);
     }
     return p;
@@ -261,109 +268,9 @@ std::vector<LodLight> unpack_lights(const PackedLights& p) {
     std::vector<LodLight> out;
     out.reserve(p.v.size());
     for (const PackedLight& q : p.v)
-        out.push_back({q.x * p.scale, q.y * 0.25f, q.z * p.scale, q.r / 255.0f, q.g / 255.0f, q.b / 255.0f, std::exp2(q.cd / 2048.0f), (uint8_t)(q.flags & 1),
-                       (uint8_t)((q.flags >> 1) & 3), q.n});
+        out.push_back({q.x * p.scale, q.y * 0.25f, q.z * p.scale, q.r / 255.0f, q.g / 255.0f, q.b / 255.0f, 16.0f * std::exp2(q.cd / 16.0f), (uint8_t)(q.flags & 1),
+                       (uint8_t)((q.flags >> 1) & 3), (uint8_t)((q.flags >> 3) & 3), q.dir, q.step, q.gap, q.block, (uint8_t)(q.flags >> 5), q.rnd});
     return out;
-}
-
-static float smooth01(float a, float b, float x) {
-    const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
-    return t * t * (3 - 2 * t);
-}
-float merged_cd(const LodLight& l, float alpha, float cell_m) {
-    if (l.n <= 1) return l.cd;
-    const float n = (float)l.n;
-    const float K = 1.3f * std::pow(std::max(1.0f, cell_m / 88.0f), 2.3f);
-    float cd = l.cd * std::min(1.0f, K / n);
-    const float ramp = smooth01(88.0f, 500.0f, cell_m) * (1.0f - 0.5f * smooth01(700.0f, 1500.0f, cell_m));
-    if (alpha > 0 && ramp > 0) cd *= std::pow(1.0f + ramp * (n - 1.0f), alpha);
-    return cd;
-}
-
-std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const std::vector<LodSpec>& specs) {
-    std::vector<LodLevel> out;
-    for (const LodSpec& sp : specs) {
-        LodLevel lv{sp.near_m, sp.far_m, {}};
-        if (sp.cell_m <= 0) {
-            lv.lights.reserve(lamps.size());
-            for (const SrcLamp& l : lamps) {
-                const float* c = l.rgb[0] >= 0 ? l.rgb : lamp_color(l.color);
-                lv.lights.push_back({l.x, l.y, l.z, c[0], c[1], c[2], l.cd, l.far_only, l.cls});
-            }
-        } else {
-            struct Acc { double w = 0, x = 0, y = 0, z = 0, r = 0, g = 0, b = 0; uint32_t n = 0; uint8_t cls = 0; };
-            std::unordered_map<uint64_t, Acc> cells;
-            for (const SrcLamp& l : lamps) {
-                int64_t cx = (int64_t)std::floor(l.x / sp.cell_m), cz = (int64_t)std::floor(l.z / sp.cell_m);
-                const bool cell_m_keep_cls = sp.cell_m < kClsMergeM;
-                Acc& a = cells[(((uint64_t)(cx + (1 << 29)) << 32) | (uint32_t)(cz + (1 << 30))) ^ (cell_m_keep_cls ? (uint64_t)l.cls << 62 : 0)];
-                a.cls = cell_m_keep_cls ? l.cls : 0;
-                const float* c = l.rgb[0] >= 0 ? l.rgb : lamp_color(l.color);
-                a.w += l.cd; a.x += l.x * l.cd; a.y += l.y * l.cd; a.z += l.z * l.cd;
-                a.r += c[0] * l.cd; a.g += c[1] * l.cd; a.b += c[2] * l.cd;
-                ++a.n;
-            }
-            lv.lights.reserve(cells.size());
-            for (auto& [k, a] : cells) {
-                double m = std::max(a.r, std::max(a.g, a.b));
-                if (m <= 0) continue;
-                lv.lights.push_back({(float)(a.x / a.w), (float)(a.y / a.w), (float)(a.z / a.w), (float)(a.r / m), (float)(a.g / m), (float)(a.b / m), (float)m, 0, a.cls,
-                                     (uint16_t)std::min<uint32_t>(a.n, 65535)});
-            }
-            // deterministic order (unordered_map iteration order is not)
-            std::sort(lv.lights.begin(), lv.lights.end(), [](const LodLight& p, const LodLight& q) { return p.x != q.x ? p.x < q.x : p.z != q.z ? p.z < q.z : p.cls < q.cls; });
-        }
-        out.push_back(std::move(lv));
-    }
-    return out;
-}
-
-template <class CellOf>
-static std::vector<LodLight> merge_by(const std::vector<LodLight>& in, float cell_m, CellOf cell_of) {
-    struct Acc { double w = 0, x = 0, y = 0, z = 0, r = 0, g = 0, b = 0; uint32_t n = 0; uint8_t cls = 0; };
-    std::unordered_map<uint64_t, Acc> cells;
-    cells.reserve(in.size() / 2 + 16);
-    for (const LodLight& l : in) {
-        int64_t cx, cz;
-        cell_of(l, cx, cz);
-        const bool cell_m_keep_cls = cell_m < kClsMergeM;
-        Acc& a = cells[(((uint64_t)(cx + (1 << 29)) << 32) | (uint32_t)(cz + (1 << 30))) ^ (cell_m_keep_cls ? (uint64_t)l.cls << 62 : 0)];
-        a.cls = cell_m_keep_cls ? l.cls : 0;
-        double w = l.cd;  // same weights as build_lod_levels: a lamp's max-channel intensity
-        a.w += w; a.x += l.x * w; a.y += l.y * w; a.z += l.z * w;
-        a.r += l.r * w; a.g += l.g * w; a.b += l.b * w;
-        a.n += l.n;
-    }
-    // Light is conserved here (sums and counts); merged_cd decides how bright the merged light is drawn.
-    std::vector<LodLight> out;
-    out.reserve(cells.size());
-    for (auto& [k, a] : cells) {
-        double m = std::max(a.r, std::max(a.g, a.b));
-        if (m <= 0 || a.w <= 0) continue;
-        out.push_back({(float)(a.x / a.w), (float)(a.y / a.w), (float)(a.z / a.w), (float)(a.r / m), (float)(a.g / m), (float)(a.b / m), (float)m, 0, a.cls,
-                       (uint16_t)std::min<uint32_t>(a.n, 65535)});
-    }
-    std::sort(out.begin(), out.end(), [](const LodLight& p, const LodLight& q) { return p.x != q.x ? p.x < q.x : p.z != q.z ? p.z < q.z : p.cls < q.cls; });
-    return out;
-}
-
-std::vector<LodLight> merge_lights(const std::vector<LodLight>& in, float cell_m) {
-    if (cell_m <= 0) return in;
-    return merge_by(in, cell_m, [cell_m](const LodLight& l, int64_t& cx, int64_t& cz) {
-        cx = (int64_t)std::floor(l.x / cell_m);
-        cz = (int64_t)std::floor(l.z / cell_m);
-    });
-}
-
-std::vector<LodLight> merge_lights_aniso(const std::vector<LodLight>& in, float cell_m, int k, float ang) {
-    if (cell_m <= 0) return in;
-    if (k <= 1) return merge_lights(in, cell_m);
-    const double ca = std::cos(ang), sa = std::sin(ang), along = (double)cell_m * k;
-    return merge_by(in, cell_m, [=](const LodLight& l, int64_t& cx, int64_t& cz) {
-        const double r = l.x * ca + l.z * sa, t = -l.x * sa + l.z * ca;  // along the view, across it
-        cx = (int64_t)std::floor(t / cell_m);
-        cz = (int64_t)std::floor(r / along);
-    });
 }
 
 // ---- far carpet ---------------------------------------------------------------------------------

@@ -253,28 +253,4 @@ const char* quality_name(int q) {
     return n[std::clamp(q, 0, 3)];
 }
 
-int radial_k(double ratio, int cur_k, int kmax) {
-    int k = 1;
-    while (k * 2 <= kmax && ratio >= k * 2) k *= 2;  // largest power of two not above the ratio
-    if (cur_k > 1 && cur_k <= kmax && k != cur_k) {
-        // Keep the current strip unless the ratio is well past it: up only at 1.25 x the next step, down only
-        // below 0.8 x the current one.
-        if (k > cur_k && ratio < cur_k * 2 * 1.25) k = cur_k;
-        else if (k < cur_k && ratio >= cur_k * 0.8) k = cur_k;
-    } else if (cur_k == 1 && k == 2 && ratio < 2.5) k = 1;
-    return k;
-}
-
-int radial_sector(double ang, int cur) {
-    const double step = 6.283185307179586 / kRadialSectors;
-    double a = std::fmod(ang, 6.283185307179586);
-    if (a < 0) a += 6.283185307179586;
-    if (cur >= 0 && cur < kRadialSectors) {
-        double d = std::fabs(a - sector_angle(cur));
-        d = std::min(d, 6.283185307179586 - d);
-        if (d <= 0.625 * step) return cur;
-    }
-    return std::min(kRadialSectors - 1, (int)(a / step));
-}
-
 }  // namespace lg::spike

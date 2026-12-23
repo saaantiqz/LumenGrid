@@ -240,24 +240,10 @@ int main() {
         bug_report_lines(many, h2, o2);
         CHECK(h2.size() == 60 && o2.empty());
     }
-    // --- 1.2 quality: merge strips along the view
+    // --- quality: each step draws more far streets and lamps than the one below
     {
-        CHECK(quality_spec(3).px == 0 && quality_spec(2).px == 0 && quality_spec(0).px > quality_spec(1).px && quality_spec(1).px > 0);
-        CHECK(quality_spec(2).hscale == 1 && quality_spec(3).hscale < 1 && quality_spec(0).hscale > 1);
-        CHECK(quality_spec(9).px == quality_spec(3).px && quality_spec(-1).px == quality_spec(0).px);
-        const double db = 1.5 * 60 * 0.017453292519943295 / 1920;  // 1.5 px at 60 deg over 1920 px (Medium-ish)
-        CHECK(radial_ratio(db, 80000, 2000, 320) > 6 && radial_ratio(db, 80000, 2000, 320) < 7);  // LA far field: ~6.5 cells (curvature: +500 m)
-        CHECK(radial_ratio(db, 10000, 2000, 80) < 1);  // near: square cells
-        CHECK(radial_ratio(db, 5000, -50, 50) == 0);   // camera below the ground there: nothing
-        CHECK(radial_ratio(db, 300000, 10700, 1500) < radial_ratio(db, 300000, 0.0 + 10700 - 7000, 1500));  // curvature counted
-        CHECK(radial_k(0.5, 0, 8) == 1 && radial_k(2.2, 1, 8) == 1 && radial_k(2.6, 1, 8) == 2 && radial_k(9, 1, 8) == 8 && radial_k(40, 1, 8) == 8);
-        CHECK(radial_k(4.5, 2, 8) == 2 && radial_k(5.2, 2, 8) == 4);  // up only well past the step
-        CHECK(radial_k(3.4, 4, 8) == 4 && radial_k(3.0, 4, 8) == 2);  // down only below 0.8 x
-        CHECK(radial_k(40, 1, 1) == 1);                               // Ultra: never
-        const double st = 6.283185307179586 / kRadialSectors;
-        CHECK(radial_sector(0.01, -1) == 0 && radial_sector(-0.01, -1) == kRadialSectors - 1 && radial_sector(6.3, -1) == 0);
-        CHECK(radial_sector(st * 1.1, 0) == 0 && radial_sector(st * 1.2, 0) == 1);  // hysteresis: 1.25 half-steps
-        CHECK(std::fabs(sector_angle(0) - st / 2) < 1e-12);
+        for (int q = 0; q < 3; ++q) CHECK(quality_spec(q).alpha > quality_spec(q + 1).alpha && quality_spec(q).rows > quality_spec(q + 1).rows);
+        CHECK(quality_spec(9).alpha == quality_spec(3).alpha && quality_spec(-1).alpha == quality_spec(0).alpha);
         Settings s;
         CHECK(s.quality == 2);
         s.quality = 0;

@@ -5,10 +5,10 @@
 //   - 1x1 degree tiles within the horizon radius are read nearest first on low-priority worker threads
 //     (scenery_packs.ini + library.txt + DSF road networks + .net lamp rules -> lamps; ground height from
 //     terrain probes near the aircraft, from the base-mesh DSF's terrain vertices further out);
-//   - each tile is a four-level hierarchy, like a game's LOD tree: the whole tile as one object far away,
-//     1/8 degree blocks at middle distance, 2 km chunks, then ~500 m near cells whose objects start at
-//     X-Plane's own lamp LOD distance (X-Plane's lamps, with their road light, cover the closest ring). Every level has distance bands whose
-//     merge cell grows with distance (mode G, the look the user chose);
+//   - each tile is a quadtree of pieces, like a game's LOD tree: ~430 m pieces near the aircraft, bigger ones further
+//     out. The nearest start at X-Plane's own lamp LOD distance (X-Plane's lamps, with their road light, cover the
+//     closest ring). From 4 km out, which lamps a piece draws depends on where the camera is (far_look.h): whole
+//     streets, thinned evenly, always the same lamps whatever the size of the piece they are in;
 //   - band objects are written and loaded on demand, nearest first; a level switches only when every
 //     piece it switches to is loaded, so nothing goes dark while streaming;
 //   - X-Plane itself skips whatever is off screen, so turning the camera never pops anything;
@@ -36,6 +36,7 @@
 #include "lamps/placer.h"
 #include "scenery/airports.h"
 #include "scenery/scenery.h"
+#include "spike/far_look.h"
 #include "spike/lamp_obj.h"
 #include "spike/stream_logic.h"
 #include "spike/tile_cache.h"
@@ -74,30 +75,12 @@ using namespace spike;  // distance constants (stream_logic.h)
 namespace {
 
 // ---- configuration ------------------------------------------------------------------------------
-// Residential / arterial / highway (cd). Arterials and highways carry about 2x and 3x the lamp power of side
-// streets (150-250 W vs 70-100 W HPS equivalents), which is why they read as bright lines from the air.
-// 1.1.0: 35 % lower than 1.0.0 (users and real night photos: cities read as points with dark gaps, not a glowing
-// sheet). The night switch-off threshold in lamp_obj.cpp (only side streets go dark) is scaled to match.
-// Then far traffic: one point stands for a few cars (headlights seen from above and the side, tail lights much
-// dimmer), and roadside commercial floodlights (car parks, petrol stations, shops) brighter than a street lamp.
-// Tuned against ~20 aerial night photos (LA, European cities): side streets read as a dim, sparse fill between
-// clearly brighter arterial/highway lines (low-wattage LED with downward optics), and car parks/stadiums stand
-// out as the brightest patches. Ratio side street : arterial : highway about 1 : 2.6 : 3.8.
-// House/window light is dim and warm; motorway high masts (25 m, several floodlights each) are the brightest.
-// Extras are sparse (to keep the light count low), so each point stands for more cars/windows/floodlights.
-// 1.2: car parks 24,000 -> 14,000 cd and junction masts 45,000 -> 26,000 cd: one point stands for a whole
-// car park or mast, and at full value it read as a lone big dot hanging over the town.
-// Kinds: residential, primary, highway, headlights, taillights, car park, house, junction mast, heritage lantern
-// (0.6x a side-street lamp: lower and smaller), Japanese security light (~0.45x: 1,000-2,000 lm units).
-constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 14000.0f, 3500.0f, 26000.0f, 4500.0f, 3400.0f};
 constexpr const char* kVersion = "1.2.1";
-constexpr int kNumBands = 10;
-// near, far, merge cell (0 = every lamp). Bands 0-6 are mode G's; 7-9 extend it to the horizon.
-// 1.2: cells within 25 km are 0.7x the 1.1.1 size (~1/180 of the distance): lamps a few metres apart were
-// merged into one dot that stood out like a beacon.
-const spike::LodSpec kBands[kNumBands] = {{0, 2500, 0},        {2500, 4000, 14},      {4000, 6500, 22},     {6500, 10000, 35},
-                                          {10000, 16000, 56},   {16000, 25000, 88},    {25000, 40000, 200},  {40000, 120000, 320},
-                                          {120000, 250000, 700}, {250000, 600000, 1500}};
+// What a piece shows by its distance: near (every lamp; X-Plane draws its own cars, buildings and lamps up close),
+// middle (every lamp, cars and buildings too), far (spike::far_lights: the lamps this view needs).
+constexpr int kNumBands = 3, kFarBand = 2;
+struct BandSpec { float near_m, far_m; };
+const BandSpec kBands[kNumBands] = {{0, 2500}, {2500, 4000}, {4000, 600000}};
 // Adaptive split tree (like a game's terrain quadtree): each tile is the root; a node splits into its four
 // quarters whenever the camera is nearer than kSplitK times the node's size, down to kTreeDepth (~430 m).
 // So every piece has the size its distance needs: ~400 m pieces under the aircraft, ~5 km at 20 km,
@@ -106,9 +89,16 @@ const spike::LodSpec kBands[kNumBands] = {{0, 2500, 0},        {2500, 4000, 14},
 constexpr int kTreeDepth = 8;      // 1 degree / 2^8: ~430 m leaves
 constexpr int kNumLevels = kTreeDepth + 1;
 constexpr double kSplitK = 4.0;
-// What a node keeps in RAM: lights pre-merged at 1/40 of its size (finer than any band it will use: it is
-// shown from ~4x its size, where the band cell is ~1/125 of the distance = ~1/33 of its size); leaves keep every lamp.
-inline float premerge_for(int depth, double size_m) { return depth == kTreeDepth ? 0.0f : (float)(size_m / 48.0); }  // 1/48: finer than the 1.2 near cells
+// A piece is shown from about kSplitK times its size (the smallest: from anywhere, or in a far tile from where it is read
+// again with every level). Pieces of the finest level, of level 3 and the whole tile keep the lamps that can still be
+// wanted from there at the finest quality (spike::KeepRule); those in between read them from the finer ones.
+constexpr double kFarTileFromM = 50000.0;
+inline double shown_from(int depth, int max_depth, double size_m) {
+    if (depth == kTreeDepth) return 0.0;
+    return std::max(0.9 * kSplitK * size_m, max_depth < kTreeDepth ? kFarTileFromM : 0.0);
+}
+constexpr int kKeepDepth = 3;
+inline bool keeps_lamps(int depth, int max_depth) { return depth == max_depth || depth == kKeepDepth || depth == 0; }
 // X-Plane draws its own street-lamp objects (with their road light pools and glow) out to ATTR_LOD 750 m,
 // stretched by its LOD settings. Our near objects start at the same ATTR_LOD distance, so X-Plane applies the
 // same stretch to both: its lamps up close, ours from where they fade.
@@ -126,7 +116,7 @@ constexpr double kNightStartH = 0.5, kNightEndH = 5.0;              // local tim
 constexpr double kFlickerCycleS = 40.0;
 std::atomic<float> g_cd_scale{1.0f};  // light size option, read by the workers when writing light files
 std::atomic<float> g_color{0.0f};     // lamp colour option (-1 orange .. 1 white), read by the workers too
-std::atomic<float> g_merge_boost{0.25f};  // settings merge_boost, read by the workers
+std::atomic<float> g_far_power{0.5f};     // FarView::power (0.25 + settings merge_boost), read by the workers
 std::atomic<int> g_write_night{0};    // late-night state the workers write (-1: both, switched by animation)
 constexpr double kDuskStartDeg = 1.5, kDuskFullDeg = -3.0;  // sun elevation: first lamps on, all on
 
@@ -141,7 +131,7 @@ struct CellBuild {
     int level, parent;  // level = tree depth (0 = tile); parent: index into TileWork::cells, -1 for the tile
     double lat, lon, h, radius, size_m;
     std::string name;
-    std::shared_ptr<const spike::PackedLights> src;
+    std::shared_ptr<const spike::PieceSrc> src;
 };
 
 // Everything a tile needs while it is being built; handed between worker and main thread, one at a time.
@@ -178,9 +168,8 @@ struct Cell {
     uint32_t gen = 0;
     int level = 0;  // tree depth
     double lat = 0, lon = 0, h = 0, radius = 0, size_m = 0;
-    float premerge = 0;
     std::string path;  // without "_<band>.obj"
-    std::shared_ptr<const spike::PackedLights> src;
+    std::shared_ptr<const spike::PieceSrc> src;
     uint8_t fstate[kNumBands] = {};  // 0 none, 1 queued, 2 written, 3 failed
     uint32_t lights[kNumBands] = {};
     bool flick[kNumBands] = {};
@@ -198,13 +187,14 @@ struct Cell {
     bool stale[kNumBands] = {};           // loaded object is from an older generation: shown until the new one is in
     uint8_t fade_step = 255;              // fade-in step (0..kFadeSteps), 255: not fading
     double fade_t0 = 0;
+    bool dissolving = false; // coming in while the one it replaces goes (g_dissolves)
+    uint8_t ghosts = 0;      // instances on their way out that still use its objects
     bool dying = false;      // its tile was replaced or unloaded: freed a slice per frame, never shown again
     bool must_show = false;  // its instance was taken down for a brightness swap: shown again at once
     bool hidden = false;     // instance made hidden: its tile is waiting to take over from the one it replaces
     int32_t live_pos = -1;   // index in g_live while it has an instance
     uint32_t held_n = 0;     // lights its instance holds
-    uint8_t wk[kNumBands] = {};  // merge strip length (cells along the view) each band's file was written with
-    uint8_t ws[kNumBands] = {};  // and the strip direction step
+    float seen[3] = {};      // where the camera was (piece frame, metres) when its far band was last written
 };
 spike::BlockList<Cell> g_cells;
 std::vector<int> g_free_cells;
@@ -261,11 +251,13 @@ void inst_made(int ci) {
     c.held_n = c.cur >= 0 ? c.lights[c.cur] : 0;
     g_held += c.held_n;
 }
-void inst_drop(int ci) {
+// The piece lets go of its instance; the caller destroys it, or keeps it on its way out.
+XPLMInstanceRef inst_take(int ci) {
     Cell& c = g_cells[ci];
-    if (!c.inst) return;
-    xp_destroy(c.inst);
+    XPLMInstanceRef inst = c.inst;
+    if (!inst) return nullptr;
     c.inst = nullptr;
+    c.dissolving = false;
     g_held -= c.held_n;
     c.held_n = 0;
     if (c.live_pos >= 0 && c.live_pos < (int32_t)g_live.size() && g_live[c.live_pos] == ci) {
@@ -276,6 +268,10 @@ void inst_drop(int ci) {
         if (g_fx_clean < g_live.size()) g_fx_clean = 0;  // order changed mid-sweep: sweep again
     }
     c.live_pos = -1;
+    return inst;
+}
+void inst_drop(int ci) {
+    if (XPLMInstanceRef i = inst_take(ci)) xp_destroy(i);
 }
 
 enum TileState { T_QUEUED, T_READING, T_PROBE, T_BUILDING, T_SETUP, T_READY, T_EMPTY };
@@ -315,15 +311,14 @@ struct Job {
     uint32_t gen = 0;  // tile gen (READ/BUILD) or cell gen (WRITE)
     std::shared_ptr<TileWork> work;
     int cell = -1, band = -1;
-    std::shared_ptr<const spike::PackedLights> src;
-    float cell_m = 0, lod_near = 0;
-    float disp_m = 0;   // WRITE: merge cell size of the lights as written (the band's, or the piece's pre-merge)
+    std::shared_ptr<const spike::PieceSrc> src;
+    float lod_near = 0;
+    spike::FarView view;    // WRITE, far band: where the camera is, and the quality
+    std::string old_path;   // WRITE: the file it replaces, already loaded: deleted
     double clat = 0, clon = 0;  // WRITE: the piece's origin (districts for late night)
     lamps::NightPolicy night{};
     std::string path;
     uint16_t wgen = 0;  // WRITE: light-file generation
-    uint8_t rk = 1;     // WRITE: merge strip length along the view (cells), 1 = square cells
-    float rang = 0;     // WRITE: strip direction (radians, cell frame)
     std::shared_ptr<const void> trash;  // FREE: big data to let go of on a worker, not on X-Plane's main thread
     // results
     bool ok = false;
@@ -514,10 +509,8 @@ float lamp_ground(const TileWork& w, const lamps::RoadLamp& l) {
     return w.elev.at(l.lat, l.lon);
 }
 
-// Lights of `idx` lamps in the frame of a cell anchored at (lat, lon, h), merged at `cell_m`.
 // X-Plane's own street lights as its lights.txt defines them (read once at start; never written).
-struct XpLight { float rgb[3] = {1, 1, 1}; float cd = 0; };
-XpLight g_xpl[lamps::kNumXpLights];
+spike::XpLight g_xpl[lamps::kNumXpLights];
 void read_xp_lights() {
     FILE* f = std::fopen((g_xp_root + "Resources/bitmaps/world/lites/lights.txt").c_str(), "rb");
     if (!f) { log("stream: X-Plane's lights.txt not readable: lamps keep LumenGrid's own intensities up close"); return; }
@@ -536,40 +529,26 @@ void read_xp_lights() {
     std::fclose(f);
     log("stream: X-Plane street lights read from lights.txt: %d of %d (e.g. %s %.0f cd)", found, lamps::kNumXpLights - 1, lamps::kXpLightNames[1], g_xpl[1].cd);
 }
-// Up close our lamps take over from X-Plane's own (750 m): there they copy the light of the X-Plane lamp at the
-// same spot (intensity at the default brightness 80 %, and colour), handing over to LumenGrid's regional
-// mix and intensities by ~7 km. Weight by tree level: the finest pieces (shown within ~3.5 km) copy it fully.
-constexpr float kXpDefaultBright = 0.8f;
-float xp_weight(int depth) { return depth >= kTreeDepth ? 1.0f : depth == kTreeDepth - 1 ? 0.5f : depth == kTreeDepth - 2 ? 0.2f : 0.0f; }
-
-std::shared_ptr<const spike::PackedLights> cell_lights(const TileWork& w, const std::vector<uint32_t>& idx, const std::vector<float>& ground, double lat, double lon,
-                                          double h, float cell_m, int depth) {
+// Lights of `idx` lamps in the frame of a cell anchored at (lat, lon, h): those a cell shown from `from_m` on needs.
+std::shared_ptr<const spike::PieceSrc> cell_lights(const TileWork& w, const std::vector<uint32_t>& idx, const std::vector<float>& ground, double lat, double lon,
+                                          double h, double from_m) {
     Vec3 e, n, u;
     geo::enu_axes(lat, lon, e, n, u);
     Vec3 O = geo::to_ecef(lat, lon, h);
-    std::vector<spike::SrcLamp> src;
-    src.reserve(idx.size());
-    const float xw = xp_weight(depth);
+    const spike::QualitySpec finest = spike::quality_spec(3);
+    const spike::KeepRule rule(from_m, finest.alpha, finest.rows);
+    auto p = std::make_shared<spike::PieceSrc>();
+    p->lat = lat; p->lon = lon; p->h = h;
+    std::vector<spike::LodLight> ls;
+    ls.reserve(idx.size());
     for (uint32_t i : idx) {
         const auto& l = w.lamps[i];
         Vec3 d = geo::to_ecef(l.lat, l.lon, ground[i] + l.head_m) - O;
-        src.push_back({(float)d.dot(e), (float)d.dot(u), (float)-d.dot(n), l.color, l.level, kKindCd[l.kind % lamps::kNumKinds] * spike::kLevel[l.level & 3], l.far_only,
-                       (uint8_t)(l.kind == lamps::kKindHeadlights || l.kind == lamps::kKindTaillights ? spike::kClsTraffic
-                                 : l.kind == lamps::kKindHouse                                         ? spike::kClsHouse
-                                 : l.kind == scen::LAMP_HIGHWAY                                        ? spike::kClsMotorway
-                                                                                                       : spike::kClsStreet)});
-        const int xi = lamps::lamp_xp_light(l.level);
-        if (xw > 0 && xi > 0 && xi < lamps::kNumXpLights && g_xpl[xi].cd > 0 && (l.kind <= 2 || l.kind == lamps::kKindLantern)) {
-            spike::SrcLamp& s = src.back();
-            const float* own = spike::lamp_color(l.color);
-            for (int k = 0; k < 3; ++k) s.rgb[k] = own[k] + (g_xpl[xi].rgb[k] - own[k]) * xw;
-            const float m = std::max({s.rgb[0], s.rgb[1], s.rgb[2]});
-            for (float& c : s.rgb) c /= m;
-            s.cd += (g_xpl[xi].cd / kXpDefaultBright - s.cd) * xw;
-        }
+        spike::LodLight o = spike::lamp_light(l, (float)d.dot(e), (float)d.dot(u), (float)-d.dot(n), g_xpl);
+        if (from_m <= 0 || rule.keep(o)) ls.push_back(o);
     }
-    auto lv = spike::build_lod_levels(src, {{0, 0, cell_m}});
-    return std::make_shared<const spike::PackedLights>(spike::pack_lights(lv[0].lights));
+    p->own = spike::pack_lights(ls);
+    return p;
 }
 
 void job_build(Job& j) {
@@ -624,11 +603,24 @@ void job_build(Job& j) {
             cb.size_m = std::max(deg * 110574.0, deg * kx);
             std::snprintf(name, sizeof name, "q%d_%d_%d", d, ix, iy);
             cb.name = name;
-            cb.src = cell_lights(w, a.idx, ground, cb.lat, cb.lon, cb.h, premerge_for(d, cb.size_m), d);
+            if (keeps_lamps(d, w.max_depth)) cb.src = cell_lights(w, a.idx, ground, cb.lat, cb.lon, cb.h, shown_from(d, w.max_depth, cb.size_m));
             pos[d][key] = (int)w.cells.size();
             w.cells.push_back(std::move(cb));
         }
         lvl[d].clear();  // free index lists as we go
+    }
+    // The pieces in between: from the lamps of the next finer level that keeps some.
+    std::vector<std::shared_ptr<spike::PieceSrc>> made(w.cells.size());
+    for (size_t i = 0; i < w.cells.size(); ++i) {
+        CellBuild& cb = w.cells[i];
+        if (cb.src) continue;
+        made[i] = std::make_shared<spike::PieceSrc>();
+        made[i]->lat = cb.lat; made[i]->lon = cb.lon; made[i]->h = cb.h;
+        cb.src = made[i];
+    }
+    for (size_t i = 0; i < w.cells.size(); ++i) {
+        if (made[i] || !w.cells[i].src->own.size()) continue;
+        for (int p = w.cells[i].parent; p >= 0 && made[p]; p = w.cells[p].parent) made[p]->parts.push_back(w.cells[i].src);
     }
     w.lamps.clear();
     w.lamps.shrink_to_fit();
@@ -640,22 +632,18 @@ void job_build(Job& j) {
 }
 
 void job_write(Job& j) {
-    const Lights in = spike::unpack_lights(*j.src);
-    Lights merged;
-    const Lights* use = &in;
-    if (j.cell_m > 0) {
-        merged = j.rk > 1 ? spike::merge_lights_aniso(in, j.cell_m, j.rk, j.rang) : spike::merge_lights(in, j.cell_m);
-        use = &merged;
-    }
-    else {  // nearest band: X-Plane's own cars and buildings are there, so leave out far-only traffic and lots
-        for (const auto& l : in) if (!l.far_only) merged.push_back(l);
-        use = &merged;
-    }
+    const Lights in = spike::piece_lights(*j.src);
+    Lights out;
+    if (j.band == kFarBand) spike::far_lights(in, j.view, out);
+    else
+        for (const auto& l : in) if (j.band > 0 || !l.far_only) out.push_back(l);  // nearest: X-Plane's own cars and buildings are there
     // Lamp colour option: street lamps only (traffic and windows keep their colours).
     if (const float cs = g_color.load(); cs != 0)
-        for (auto& l : merged)
+        for (auto& l : out)
             if (l.cls == spike::kClsStreet || l.cls == spike::kClsMotorway) { float c[3] = {l.r, l.g, l.b}; spike::shift_color(c, cs); l.r = c[0]; l.g = c[1]; l.b = c[2]; }
-    std::vector<spike::LodLevel> one = {{j.lod_near, 1000000, *use}};
+    j.count = (uint32_t)out.size();
+    // Nothing to draw from here: a file with its invisible triangle only, never an empty object.
+    std::vector<spike::LodLevel> one = {{out.empty() ? std::max(1.0f, j.lod_near) : j.lod_near, 1000000, std::move(out)}};
     spike::LightFx fx;
     fx.dusk_dataref = kDuskDataref;
     fx.night_state = g_write_night.load();
@@ -672,16 +660,14 @@ void job_write(Job& j) {
     fx.lat0 = j.clat;
     fx.lon0 = j.clon;
     fx.cd_scale = g_cd_scale.load();
-    fx.merge_alpha = g_merge_boost.load();
-    fx.cell_m = j.disp_m;
-    fx.flicker = j.band == 0;  // single lamps only: a merged far light is many lamps
+    fx.flicker = j.band == 0;
     // Aiming tested 2026-12-11: X-Plane's directional falloff is far stronger than its notes suggest; from 2,000 m
     // most of the city is seen at a shallow angle and the far lamps faded. Off: lamps shine evenly again.
     fx.aim = false;
     spike::FxCounts fc;
     j.ok = spike::write_lights_fx(j.path, one, fx, &fc);
     j.flick = (uint32_t)fc.flicker;
-    j.count = (uint32_t)use->size();
+    if (!j.old_path.empty()) plat::delete_file(j.old_path);
 }
 
 void delete_dir(const std::string& dir) {
@@ -812,15 +798,13 @@ struct Tune {
     bool day_off = true;       // no instances in daylight
     bool static_night = false; // late-night state written into the files: measured no gain, and a rewrite of every
                                // file at the late-night switch; off (1.2 suite)
-    bool radial = true;        // lights overlapping on screen merged along the view (quality setting)
 };
 Tune g_tune;
 bool g_day_off = false;            // daylight: instances taken down
 spike::QualitySpec g_qspec = spike::quality_spec(2);
 int g_quality = 2;
-double g_dbeta = 0;  // vertical screen angle merged along the view (radians); 0 = off
 XPLMDataRef dr_paused = nullptr, dr_fov = nullptr, dr_win_w = nullptr, dr_win_h = nullptr, dr_vis = nullptr, dr_zulu_w = nullptr, dr_vr = nullptr;
-int g_radial_budget = 0;  // merge-strip rewrites left this frame
+int g_far_budget = 0;  // far light files that may still be written again this frame (the view moved on)
 void set_quality(int q) {
     g_quality = std::clamp(q, 0, 3);
     g_qspec = spike::quality_spec(g_quality);
@@ -849,6 +833,112 @@ struct LoadRef { int cell; uint32_t gen; int band; uint16_t wg; double t_req; };
 constexpr int kFadeSteps = 4, kFadeSets = 48;
 constexpr double kFadeS = 1.6;
 XPLMDrawInfoDouble_t cell_pose(const Cell& c);
+
+// Dissolve: when lights take the place of others (a piece's far lamps chosen again, a big piece handing over to its small
+// ones or back), the new ones come in and the old ones go in the same kFadeSteps steps, a quarter of the lamps at a time.
+// A lamp has the same group in every file, so at any moment it is shown exactly once: lamps in both stay lit, only the
+// difference comes or goes, and never a whole piece at once. All instances of one dissolve change in the same frame.
+struct Ghost { XPLMInstanceRef inst; XPLMDrawInfoDouble_t pose; XPLMObjectRef own; int cell; uint32_t gen, held; };  // own: object to unload with it
+struct Dissolve {
+    std::vector<Ghost> out;
+    std::vector<std::pair<int, uint32_t>> in;  // cell, gen
+    double t0 = 0;
+    int step = 0;
+};
+std::vector<Dissolve> g_dissolves;
+constexpr size_t kMaxDissolves = 400;
+bool can_dissolve(const Cell& c) {
+    return g_on && !g_sync_load && !g_day_off && !g_xp_busy && g_fx[0] >= 1 && !c.hidden && !c.dying && g_dissolves.size() < kMaxDissolves &&
+           (c.fade_step > kFadeSteps || c.dissolving);
+}
+// The shown instance starts leaving. own: the object goes with it (else it stays with the piece).
+void ghost_out(Dissolve& d, int ci, XPLMObjectRef own) {
+    Cell& c = g_cells[ci];
+    if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
+    Ghost g{nullptr, c.pose, own, ci, c.gen, c.held_n};
+    g.inst = inst_take(ci);
+    if (!g.inst) { if (own) xp_unload(own); return; }
+    g_held += g.held;
+    ++c.ghosts;
+    const float fx[3] = {spike::kLeaving, g_fx[1], g_fx[2]};
+    xp_pos(g.inst, &g.pose, fx);
+    d.out.push_back(g);
+}
+void dissolve_in(Dissolve& d, int ci) {
+    Cell& c = g_cells[ci];
+    c.fade_step = 0;
+    c.dissolving = true;
+    d.in.push_back({ci, c.gen});
+}
+// Every instance of the dissolve to step s; the last step ends it. Returns the X-Plane calls made.
+int dissolve_step(Dissolve& d, int s) {
+    int calls = 0;
+    d.step = s;
+    const bool end = s >= kFadeSteps;
+    for (auto [ci, gen] : d.in) {
+        Cell& c = g_cells[ci];
+        if (c.gen != gen || !c.inst || !c.dissolving) continue;
+        if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
+        const float fx[3] = {end ? g_fx[0] : g_fx[0] * s / kFadeSteps, g_fx[1], g_fx[2]};
+        xp_pos(c.inst, &c.pose, fx);
+        c.fade_step = (uint8_t)s;
+        if (end) { c.fade_step = 255; c.dissolving = false; c.ver_all = g_ver_all; c.ver_flick = g_ver_flick; }
+        ++calls;
+    }
+    for (Ghost& g : d.out) {
+        ++calls;
+        if (!end) {
+            const float fx[3] = {spike::kLeaving + (float)s / kFadeSteps, g_fx[1], g_fx[2]};
+            xp_pos(g.inst, &g.pose, fx);
+            continue;
+        }
+        xp_destroy(g.inst);
+        g_held -= g.held;
+        if (g.own) { xp_unload(g.own); ++g_unloads; }
+        Cell& c = g_cells[g.cell];
+        if (c.gen == g.gen && c.ghosts) --c.ghosts;
+    }
+    if (end) d.out.clear();
+    return calls;
+}
+void end_dissolves() {
+    for (Dissolve& d : g_dissolves) dissolve_step(d, kFadeSteps);
+    g_dissolves.clear();
+}
+// Before a piece changes again, or its objects go: what it is part of ends now.
+void end_dissolves_of(int ci) {
+    const Cell& c = g_cells[ci];
+    if (!c.dissolving && !c.ghosts) return;
+    for (size_t i = 0; i < g_dissolves.size();) {
+        Dissolve& d = g_dissolves[i];
+        bool of = false;
+        for (auto [k, gen] : d.in) of |= k == ci && gen == c.gen;
+        for (const Ghost& g : d.out) of |= g.cell == ci && g.gen == c.gen;
+        if (!of) { ++i; continue; }
+        dissolve_step(d, kFadeSteps);
+        if (i + 1 < g_dissolves.size()) g_dissolves[i] = std::move(g_dissolves.back());
+        g_dissolves.pop_back();
+    }
+}
+void start_dissolve(Dissolve&& d) {
+    if (d.in.empty() && d.out.empty()) return;
+    d.t0 = qpc_us();
+    if (d.out.empty()) { dissolve_step(d, kFadeSteps); return; }  // nothing was shown there after all
+    g_dissolves.push_back(std::move(d));
+}
+void tick_dissolves() {
+    if (g_dissolves.empty()) return;
+    if (g_fx[0] < 1 || !g_on || g_day_off) { end_dissolves(); return; }
+    const double now = qpc_us(), step_us = kFadeS * 1e6 / kFadeSteps;
+    int calls = 0;
+    for (size_t i = 0; i < g_dissolves.size() && calls < kFadeSets && !g_xp_busy;) {  // oldest first
+        Dissolve& d = g_dissolves[i];
+        const int s = std::min(d.step + 1, (int)((now - d.t0) / step_us) + 1);
+        if (s > d.step && s <= kFadeSteps) calls += dissolve_step(d, s);
+        if (d.step >= kFadeSteps) g_dissolves.erase(g_dissolves.begin() + i);
+        else ++i;
+    }
+}
 // Light-file generation: bumped when the brightness changes, so every band is written again under a new name
 // (X-Plane keeps loaded objects by path) and swapped in place while the old one stays on screen.
 uint16_t g_wgen = 0;
@@ -865,11 +955,12 @@ std::vector<std::shared_ptr<const void>> g_trash;
 std::vector<int> g_dying;    // cells of replaced or unloaded tiles, freed a slice per frame
 bool g_purge_writes = false;  // drop queued light-file writes of dying cells
 void free_cell(int ci) {
+    end_dissolves_of(ci);
     inst_drop(ci);
     Cell& c = g_cells[ci];
     for (auto& o : c.obj)
         if (o) { xp_unload(o); o = nullptr; ++g_unloads; }
-    if (c.src) { g_src_bytes -= c.src->size() * sizeof(spike::PackedLight); g_trash.push_back(std::move(c.src)); }
+    if (c.src) { g_src_bytes -= c.src->bytes(); g_trash.push_back(std::move(c.src)); }
     spike::renew_piece(c);
     g_free_cells.push_back(ci);
 }
@@ -914,6 +1005,8 @@ void take_loaded(XPLMObjectRef obj, LoadRef* r) {
             if (c.obj[b]) xp_unload(obj);
             else { c.obj[b] = obj; c.stale[b] = true; }
         } else {
+            if (c.ghosts || c.dissolving) end_dissolves_of(r->cell);
+            XPLMObjectRef old = c.obj[b];
             if (c.obj[b]) {  // swap in place of the older file: the new instance first, so no frame goes without it
                 if (c.cur == b && c.inst) {
                     const char* drefs[] = {kDuskDataref, kNightDataref, kFlickerDataref, nullptr};
@@ -921,15 +1014,19 @@ void take_loaded(XPLMObjectRef obj, LoadRef* r) {
                     if (ni) {
                         XPLMInstanceSetAutoShift(ni);
                         if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
-                        float fx[3] = {c.hidden ? 0.0f : c.fade_step <= kFadeSteps ? g_fx[0] * c.fade_step / kFadeSteps : g_fx[0], g_fx[1], g_fx[2]};
+                        const bool dis = can_dissolve(c);
+                        float fx[3] = {c.hidden || dis ? 0.0f : c.fade_step <= kFadeSteps ? g_fx[0] * c.fade_step / kFadeSteps : g_fx[0], g_fx[1], g_fx[2]};
                         xp_pos(ni, &c.pose, fx);
-                        inst_drop(r->cell);
+                        Dissolve d;
+                        if (dis) { ghost_out(d, r->cell, old); old = nullptr; }
+                        else inst_drop(r->cell);
                         c.inst = ni;
                         inst_made(r->cell);
-                        if (c.fade_step > kFadeSteps) { c.ver_all = g_ver_all; c.ver_flick = g_ver_flick; }
+                        if (dis) { dissolve_in(d, r->cell); start_dissolve(std::move(d)); }
+                        else if (c.fade_step > kFadeSteps) { c.ver_all = g_ver_all; c.ver_flick = g_ver_flick; }
                     } else { inst_drop(r->cell); c.cur = -1; c.must_show = true; }
                 }
-                xp_unload(c.obj[b]);
+                if (old) xp_unload(old);
             }
             c.obj[b] = obj;
             c.stale[b] = false;
@@ -977,6 +1074,7 @@ void check_origin() {
     if (std::isnan(g_ref_x) || la != g_ref_y || lo != g_ref_z) {
         g_ref_x = 0; g_ref_y = la; g_ref_z = lo;
         for (auto& c : g_cells) c.pos_ok = c.pose_ok = false;
+        end_dissolves();
         ++g_origin_resets;
     }
 }
@@ -1006,26 +1104,18 @@ int want_band(const Cell& c) {
     return hi;
 }
 
-// Merge strips along the view (quality setting): strip length k (cells) and direction step for cell c's band
-// with merge cells of cell_m, keeping the current (cur_k, cur_s) unless the view has clearly moved on.
-double cam_angle(const Cell& c) {  // direction from the cell to the camera in the cell's frame (x east, z south)
-    const double p1 = c.lat * geo::kDeg, p2 = g_cam_lat * geo::kDeg, dl = (g_cam_lon - c.lon) * geo::kDeg;
-    const double brg = std::atan2(std::sin(dl) * std::cos(p2), std::cos(p1) * std::sin(p2) - std::sin(p1) * std::cos(p2) * std::cos(dl));
-    return std::atan2(-std::cos(brg), std::sin(brg));
-}
-// Merge cell of band b for cell c: the band's cell, or the coarser pre-merge its lights already have (far pieces
-// keep lights pre-merged at 1/40 of their size), times the quality's scale. 0: every lamp (nearest band).
-float band_cell(const Cell& c, int b) {
-    if (b <= 0) return 0.0f;
-    return std::max(kBands[b].cell_m, c.premerge) * g_qspec.hscale;
-}
-void radial_for(const Cell& c, float cell_m, int cur_k, int cur_s, int& k, int& sec) {
-    k = 1;
-    sec = 0;
-    if (!g_tune.radial || g_dbeta <= 0) return;
-    const double rho = std::max(1.0, c.near_m + 0.5 * c.radius);
-    k = spike::radial_k(spike::radial_ratio(g_dbeta, rho, g_cam_alt - c.h, cell_m), cur_k ? cur_k : 1, g_qspec.kmax);
-    if (k > 1) sec = spike::radial_sector(cam_angle(c), cur_k > 1 ? cur_s : -1);
+// The camera in the piece's own frame, with the quality: what decides which of its far lamps are drawn.
+Vec3 g_cam_ecef;
+spike::FarView far_view(const Cell& c) {
+    Vec3 e, n, u;
+    geo::enu_axes(c.lat, c.lon, e, n, u);
+    const Vec3 d = g_cam_ecef - geo::to_ecef(c.lat, c.lon, c.h);
+    spike::FarView v;
+    v.x = d.dot(e); v.y = d.dot(u); v.z = -d.dot(n);
+    v.alpha = g_qspec.alpha;
+    v.rows = g_qspec.rows;
+    v.power = g_far_power.load();
+    return v;
 }
 
 // Make band b of cell ci available: write its file (worker), then load it (nearest first).
@@ -1041,15 +1131,10 @@ void ensure(int ci, int b) {
         j.gen = c.gen;
         j.band = b;
         j.src = c.src;
-        const float cell = band_cell(c, b);
-        int k = 1, sec = 0;
-        if (cell > 0) radial_for(c, cell, c.wk[b], c.ws[b], k, sec);
-        j.cell_m = (k > 1 || cell > c.premerge * 1.001f) ? cell : 0.0f;  // else: the pre-merged lights as they are
-        j.disp_m = std::max(cell, c.premerge);
-        c.wk[b] = (uint8_t)k;
-        c.ws[b] = (uint8_t)sec;
-        j.rk = (uint8_t)k;
-        j.rang = (float)spike::sector_angle(sec);
+        if (b == kFarBand) {
+            j.view = far_view(c);
+            c.seen[0] = (float)j.view.x; c.seen[1] = (float)j.view.y; c.seen[2] = (float)j.view.z;
+        }
         // Within ~4 km: the closest ring belongs to X-Plane's own lamps. X-Plane switches a whole object by the
         // distance to its centre, so a block only appears once even its nearest lamp is past X-Plane's range
         // (centre distance 750 m + the block's radius); otherwise its near side doubled X-Plane's lamps.
@@ -1061,6 +1146,10 @@ void ensure(int ci, int b) {
         char suffix[24];
         band_suffix(suffix, sizeof suffix, b, j.wgen);
         j.path = g_gen_dir + c.path + suffix;
+        if (c.obj[b] && !c.loading[b]) {  // X-Plane has the older file in memory: a long flight must not fill the disk
+            band_suffix(suffix, sizeof suffix, b, (uint16_t)(j.wgen - 1));
+            j.old_path = g_gen_dir + c.path + suffix;
+        }
         push_job(std::move(j));
     } else if (c.fstate[b] == 2 && (!c.obj[b] || c.stale[b]) && !c.loading[b]) {
         g_load_reqs.push_back({c.near_m, ci, b});
@@ -1091,25 +1180,30 @@ int first_band(const Cell& c) {
     return -1;
 }
 
-// The view moved on (direction or steepness): the band in use is written again with new strips; the old file
-// stays on screen until the new one is loaded, then they swap in one frame (loaded_cb).
-void radial_check(int ci) {
+// The view moved on: the far lamps of the piece are chosen and written again. The old file stays on screen until the new
+// one is loaded, then it dissolves into it (take_loaded); most lamps are the same in both, the others a little
+// brighter or dimmer.
+void far_check(int ci) {
     Cell& c = g_cells[ci];
-    const int b = c.want;
-    if (b < 0 || c.fstate[b] != 2 || c.wk[b] == 0) return;
-    const float cell = band_cell(c, b);
-    if (cell <= 0) return;
-    int k, sec;
-    radial_for(c, cell, c.wk[b], c.ws[b], k, sec);
-    if (k == c.wk[b] && (k <= 1 || sec == c.ws[b])) return;
-    --g_radial_budget;
-    c.fstate[b] = 0;
-    if (c.obj[b]) c.stale[b] = true;
+    if (c.want != kFarBand || c.fstate[kFarBand] != 2 || !c.obj[kFarBand] || c.stale[kFarBand] || c.loading[kFarBand] || c.fade_step != 255 || c.ghosts) return;
+    const spike::FarView now = far_view(c);
+    spike::FarView then = now;
+    then.x = c.seen[0]; then.y = c.seen[1]; then.z = c.seen[2];
+    if (spike::view_change(then, now) < spike::kViewChange) return;
+    --g_far_budget;
+    c.fstate[kFarBand] = 0;
+    c.stale[kFarBand] = true;
 }
 
-void visit(int ci, double cx, double cy, double cz) {
+void visit(const Node& n, double cx, double cy, double cz) {
+    const int ci = n.cell;
     Cell& c = g_cells[ci];
     cell_near(c, cx, cy, cz);
+    // A big piece much closer than it is ever shown from: its small pieces are, so it needs no file of its own.
+    if (!n.kids.empty() && c.near_m < 0.7 * kSplitK * c.size_m) {
+        c.want = c.near_m > g_vis_radius ? -1 : want_band(c);
+        return;
+    }
     if (c.near_m > g_vis_radius) {  // beyond the visible radius: prepare the band it will enter with, draw nothing yet
         c.want = -1;
         c.prep = want_band(c);
@@ -1118,7 +1212,7 @@ void visit(int ci, double cx, double cy, double cz) {
     }
     c.want = want_band(c);
     // Every 16th walk of its tile (far tiles are walked every 4th frame, so frame/4 keeps every cell in turn).
-    if (g_radial_budget > 0 && ((ci + (g_frame >> 2)) & 15) == 0) radial_check(ci);
+    if (g_far_budget > 0 && ((ci + (g_frame >> 2)) & 15) == 0) far_check(ci);
     ensure(ci, c.want);
     if (c.want > 0 && c.near_m < kBands[c.want - 1].far_m * 1.35) ensure(ci, c.want - 1);  // 1.35: edges move +-15 %
 }
@@ -1162,11 +1256,11 @@ void walk(Node& n, double cx, double cy, double cz, bool force = false) {
     const double split = kSplitK * c.size_m;
     const bool want_sub = wants_sub(n, c);
     if (c.near_m < split * 1.3 || n.sub || want_sub)
-        for (Node& k : n.kids) visit(k.cell, cx, cy, cz);  // prefetch the next level
+        for (Node& k : n.kids) visit(k, cx, cy, cz);  // prefetch the next level
     bool switched = false;
     if (want_sub && !n.sub && c.cur < 0 && !n.kids_live) {
         // Too coarse for its distance and showing nothing: hand straight over to the pieces (nothing to hand over,
-        // so no forced switches); its own pre-merged lights would only show as a grid of big dots.
+        // so no forced switches).
         n.sub = true;
     } else if (want_sub != n.sub) {
         bool ready = true;
@@ -1212,7 +1306,8 @@ bool cut_ready(const Node& n) {
 std::vector<int> g_fading;
 
 // hidden: instances are made invisible (a replacement tile getting ready); the sweep shows them.
-void apply(Node& n, bool covered = false, bool hidden = false) {
+// dis: the dissolve this node is part of (its parent, or one above, is handing over).
+void apply(Node& n, bool covered = false, bool hidden = false, Dissolve* dis = nullptr) {
     Cell& c = g_cells[n.cell];
     int tgt = g_on ? c.tgt : -1;
     if (g_day_off && tgt >= 0) {  // daylight: no instances at all (every light would be hidden anyway)
@@ -1221,8 +1316,13 @@ void apply(Node& n, bool covered = false, bool hidden = false) {
         else tgt = c.cur;  // taken down over a few frames, not all in one
     }
     const bool was = c.cur >= 0, kids_were = n.kids_live;
+    Dissolve own;
+    const bool mine = !dis && (tgt != c.cur || n.sub != n.kids_live) && (was || kids_were) && !hidden && can_dissolve(c);
+    if (mine) dis = &own;
     if (tgt != c.cur) {
-        inst_drop(n.cell);
+        end_dissolves_of(n.cell);
+        if (dis && c.inst && !c.hidden) ghost_out(*dis, n.cell, nullptr);
+        else inst_drop(n.cell);
         c.cur = tgt;
         if (c.cur >= 0) {
             if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
@@ -1232,9 +1332,11 @@ void apply(Node& n, bool covered = false, bool hidden = false) {
             c.must_show = false;
             XPLMInstanceSetAutoShift(c.inst);
             const bool fade = !hidden && !was && !covered && !kids_were && !g_sync_load && g_fx[0] > 0;
-            float fx[3] = {fade || hidden ? 0.0f : g_fx[0], g_fx[1], g_fx[2]};
+            const bool part = dis && !fade && !hidden;
+            float fx[3] = {fade || hidden || part ? 0.0f : g_fx[0], g_fx[1], g_fx[2]};
             c.fade_step = fade ? 0 : 255;
             c.hidden = hidden;
+            if (part) dissolve_in(*dis, n.cell);
             if (fade) { c.fade_t0 = qpc_us(); g_fading.push_back(n.cell); }
             xp_pos(c.inst, &c.pose, fx);
             c.ver_all = g_ver_all;
@@ -1243,9 +1345,10 @@ void apply(Node& n, bool covered = false, bool hidden = false) {
         ++g_swaps;
     }
     if (n.sub || n.kids_live) {  // one more pass after a merge, to take the children's instances away
-        for (Node& k : n.kids) apply(k, covered || was, hidden);
+        for (Node& k : n.kids) apply(k, covered || was, hidden, dis);
         n.kids_live = n.sub;
     }
+    if (mine) start_dissolve(std::move(own));
 }
 
 bool try_swap(Tile& t);
@@ -1259,7 +1362,8 @@ void select_lamps() {
     g_switch_denied = 0;
     take_late_loads();
     run_reveal();
-    g_radial_budget = g_sync_load ? 0 : 16;
+    g_far_budget = g_sync_load ? 0 : 4;
+    g_cam_ecef = geo::to_ecef(g_cam_lat, g_cam_lon, g_cam_alt);
     int swaps_left = g_sync_load ? (1 << 30) : 1;  // tile replacements taking over: one per frame
     int ti = 0;
     for (auto& [k, t] : g_tiles) {
@@ -1269,7 +1373,7 @@ void select_lamps() {
         // Far tiles change slowly: each is walked every 4th frame (in turn), near ones every frame.
         ++ti;
         if (g_tune.stagger && !g_sync_load && !t.fresh && t.near_m > kStaggerM && ((g_frame + ti) & 3) != 0) continue;
-        visit(t.root.cell, cx, cy, cz);
+        visit(t.root, cx, cy, cz);
         walk(t.root, cx, cy, cz, t.fresh);  // just swapped in: shows everything it has now, whatever the budget
         apply(t.root, t.fresh);
         t.fresh = false;
@@ -1307,7 +1411,7 @@ void select_lamps() {
     for (int n = 0; n < 512 && !g_cells.empty() && (!g_xp_busy || g_sync_load); ++n) {
         int ci = (int)(g_unload_cursor++ % g_cells.size());
         Cell& c = g_cells[ci];
-        if (!c.alive) continue;
+        if (!c.alive || c.ghosts) continue;
         bool reach = g_frame - c.stamp < 90;
         for (int b = 0; b < kNumBands; ++b) {
             if (!c.obj[b] || b == c.cur) continue;
@@ -1318,6 +1422,7 @@ void select_lamps() {
 }
 
 void destroy_all_instances() {
+    end_dissolves();
     while (!g_live.empty()) {
         const int ci = g_live.back();
         inst_drop(ci);
@@ -1465,22 +1570,6 @@ void update_tiles() {
             g_guard.limit_km > 0 ? ", shortened by the FPS guard" : g_range_km > 0 ? ", distance set in settings" : "");
     g_vis_radius = rr.vis;
     g_radius = rr.load;
-    // Screen pixel size for the quality merge: X-Plane's horizontal field of view over the window width (zoom
-    // included); a headset: ~100 degrees over ~2,000 pixels per eye.
-    {
-        XPLMCameraPosition_t cp;
-        XPLMReadCameraPosition(&cp);
-        const bool vr = dr_vr && XPLMGetDatai(dr_vr) != 0;
-        const double fov = dr_fov ? std::clamp((double)XPLMGetDataf(dr_fov), 20.0, 170.0) : 60.0;
-        const int W = dr_win_w ? XPLMGetDatai(dr_win_w) : 1920;
-        const double px = vr ? 100.0 * geo::kDeg / 2000.0 : fov * geo::kDeg / std::max(0.2f, cp.zoom) / std::max(640, W);
-        const double db = g_tune.radial ? g_qspec.px * px : 0.0;
-        if (std::fabs(db - g_dbeta) > 0.05 * std::max(db, 1e-9)) {
-            log("stream: quality %s: lights within %.1f px of each other along the view are merged (field of view %.0f deg, %d px wide%s)",
-                spike::quality_name(g_quality), g_qspec.px, fov, W, vr ? ", headset" : "");
-            g_dbeta = db;
-        }
-    }
     // Poles: tiles stop at 89 N / -90 S; near them every longitude is close, so the whole ring is scanned.
     double coslat = std::max(0.02, std::cos(std::min(89.0, std::fabs(g_cam_lat)) * geo::kDeg));
     double reach = g_radius + (g_ahead_ok ? kAheadMaxM : 0.0);
@@ -1532,13 +1621,12 @@ bool finish_tile_build(Tile& t, double budget_us) {
         Cell& c = g_cells[ci];
         c.level = cb.level;
         c.size_m = cb.size_m;
-        c.premerge = premerge_for(cb.level, cb.size_m);
         c.lat = cb.lat;
         c.lon = cb.lon;
         c.h = cb.h;
         c.radius = cb.radius;
         c.src = cb.src;
-        if (c.src) g_src_bytes += c.src->size() * sizeof(spike::PackedLight);
+        if (c.src) g_src_bytes += c.src->bytes();
         c.path = t.dir + plat::kSep + cb.name;
         c.stamp = g_frame;
         cell_of[i] = ci;
@@ -1667,7 +1755,7 @@ bool try_swap(Tile& t) {
     Tile& r = *t.repl;
     bool go = r.state == T_EMPTY;
     if (r.state == T_READY && r.root.cell >= 0) {
-        visit(r.root.cell, g_cx, g_cy, g_cz);
+        visit(r.root, g_cx, g_cy, g_cz);
         const int budget = g_switch_budget, denied = g_switch_denied;
         if (!r.handing) g_switch_budget = 1 << 30;  // deciding only: no X-Plane calls, so no budget used
         walk(r.root, g_cx, g_cy, g_cz);
@@ -1942,12 +2030,11 @@ const Scene kScenes[] = {
 };
 constexpr int kNumScenes = (int)(sizeof kScenes / sizeof kScenes[0]);
 // Each scene is measured with every variant: "new" (all 1.2 efficiency switches on), "before" (all off: the
-// checkpoint's light files and behaviour), "no_merge" (all on but the merge along the view).
+// 1.1.2 behaviour).
 struct Variant { const char* name; Tune t; };
 const Variant kVariants[] = {
-    {"new", {true, true, false, true}},
-    {"before", {false, false, false, false}},
-    {"no_merge", {true, true, false, false}},
+    {"new", {true, true, false}},
+    {"before", {false, false, false}},
 };
 constexpr int kNumVariants = (int)(sizeof kVariants / sizeof kVariants[0]);
 constexpr int kRounds = 4;  // per variant: OFF, ON, OFF, ON
@@ -1979,7 +2066,7 @@ XPLMCommandRef g_cmd_pause = nullptr, g_cmd_unpause = nullptr, g_cmd_shot = null
 // Nothing left to read, build, write, load, switch or fade.
 bool stream_idle() {
     // In daylight or with lamps OFF nothing is shown on purpose: switches held back then are not "still loading".
-    if (g_loads_pending > 0 || !g_load_reqs.empty() || !g_fading.empty() || !g_dying.empty() || !g_late_loads.empty() || !g_reveal.items.empty() ||
+    if (g_loads_pending > 0 || !g_load_reqs.empty() || !g_fading.empty() || !g_dissolves.empty() || !g_dying.empty() || !g_late_loads.empty() || !g_reveal.items.empty() ||
         (g_switch_denied > 0 && !g_day_off && g_on))
         return false;
     for (auto& [k, t] : g_tiles)
@@ -2029,10 +2116,9 @@ int suite_cam(XPLMCameraPosition_t* p, int losing, void*) {
 
 void refresh_light_files();
 void apply_tune(const Tune& t) {
-    const bool rewrite = t.static_night != g_tune.static_night || t.radial != g_tune.radial;
+    const bool rewrite = t.static_night != g_tune.static_night;
     g_tune = t;
     g_write_night = t.static_night ? (int)g_fx[1] : -1;
-    g_last_tile_update = 0;  // quality merge size again on the next frame
     if (rewrite) refresh_light_files();
 }
 
@@ -2488,6 +2574,7 @@ float loop_cb(float, float, int, void*) {
         update_night_and_flicker();
         pace_fx();
         tick_fades();
+        tick_dissolves();
         b = qpc_us(); step_time(S_FX, b - a);
         a = b;
         probe_tiles();
@@ -2625,7 +2712,7 @@ void load_prefs() {
     g_opt = g_set.opt;
     g_cd_scale = g_set.bright;
     g_color = g_set.color;
-    g_merge_boost = g_set.merge_boost;
+    g_far_power = 0.25f + g_set.merge_boost;
     g_late_night = g_set.late_night;
     g_range_km = g_set.range_km;
     set_quality(g_set.quality);
@@ -2648,7 +2735,7 @@ void apply_settings(const Settings& s) {
     g_alt_factor = spike::alt_dim_factor(g_alt_level, s.alt_dim);
     g_cd_scale = s.bright * g_alt_factor;
     g_color = s.color;
-    g_merge_boost = s.merge_boost;
+    g_far_power = 0.25f + s.merge_boost;
     set_quality(s.quality);
     if (placed) {
         g_opt = s.opt;
@@ -3136,10 +3223,10 @@ void show_settings() {
         };
         slider("Brightness / dot size", 25, 200, g_sl_bright, g_v_bright,
                "How bright the lights are. In X-Plane, brighter lights are also bigger dots. Lower it for smaller, sharper dots; raise it for a stronger city glow.");
-        slider("Quality (far lights merged)", 0, 3, g_sl_quality, g_v_quality,
-               "How many far-away lights are combined into one.\nHigh (recommended): looks like 1.1.1.\nMedium / Low: fewer lights, more FPS, for slower PCs. Far cities look a bit grainier and can shift slightly when you turn the camera.\nUltra: more lights than normal, for strong PCs.");
+        slider("Quality (far streets drawn)", 0, 3, g_sl_quality, g_v_quality,
+               "How many streets of far-away cities are drawn. Small streets go first, highways last.\nHigh (recommended): every street you could tell apart.\nMedium / Low: fewer far streets, more FPS, for slower PCs.\nUltra: more small streets far away, for strong PCs.");
         slider("Far lights brightness match", 0, 60, g_sl_boost, g_v_boost,
-               "Far away, several lights are combined into one dot, which can look a bit darker than up close. This makes those dots brighter to match.\nMove it right if you see a line where the city suddenly gets darker further away; left if far away looks too bright. 0 = off.");
+               "Far away, not every small street is drawn, so the ones that are get a bit brighter to make up for it.\nMove it right if far cities look too dark compared to close up; left if they look too bright.");
         slider("Lamp colour (orange - white)", 0, 200, g_sl_color, g_v_color,
                "Middle: the real mix of old orange sodium and white LED lamps for each country.\nLeft: more orange, like cities 15 years ago.\nRight: more white LED, like modern cities.");
         slider("Distance (right = horizon)", kRangeMinKm, kRangeHorizon, g_sl_range, g_v_range,
@@ -3266,7 +3353,7 @@ const char* const kAboutLines[] = {
     "- No lights near airports you list; Make bug report (one file to send)",
     "- Optional fade near the ground; bindable commands (see README.txt)",
     "- Lamps load during the loading screen, so flights start fully lit",
-    "- Far lamps are merged and streamed on background threads to keep it light",
+    "- Far streets are thinned and streamed on background threads to keep it light",
     "",
     "Built and optimized by Claude (Anthropic).",
     "Tested by saantiqz.",
@@ -3831,6 +3918,7 @@ PLUGIN_API void XPluginStop() {
     for (auto& t : g_workers)
         if (t.joinable()) t.join();
     if (!g_csv.empty()) dump_csv();
+    end_dissolves();
     for (size_t i = 0; i < g_cells.size(); ++i) {
         Cell& c = g_cells[i];
         if (c.inst) XPLMDestroyInstance(c.inst);

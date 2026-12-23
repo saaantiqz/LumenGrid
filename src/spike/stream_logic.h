@@ -64,8 +64,8 @@ struct Settings {
     float color = 0.0f;     // -1 all orange sodium .. 0 regional mix .. +1 all white LED (street lamps only)
     float alt_dim = 0.0f;   // 0-0.7: brightness taken off at high altitude (0 = off)
     bool late_night = true; // part-night switch-off and dimming after 00:30 local, where that is the practice
-    int quality = 2;        // 0 Low, 1 Medium, 2 High, 3 Ultra: how far lights that overlap on screen are merged
-    float merge_boost = 0.25f;  // 0-0.6: merged far lights written brighter by (lamps merged)^this, so detail levels match
+    int quality = 2;        // 0 Low, 1 Medium, 2 High, 3 Ultra: how many of the far streets and lamps are drawn
+    float merge_boost = 0.25f;  // 0-0.6: how much brighter a far lamp is drawn for the ones it stands for (FarView::power = 0.25 + this)
     // Per computer (kept when a preset is loaded or settings are pasted; not written into presets):
     int fps_target = 0;     // FPS guard: 0 off, else 15-120
     std::string off_near;   // airports where LumenGrid stays off: "EGLL KJFK:8" (ICAO[:km])
@@ -151,40 +151,20 @@ inline bool keep_band(int band, int want, int prep, bool in_reach, bool root) {
     return (in_reach && band >= w - 1 && band <= w + 1) || (root && band == want);
 }
 
-// ---- quality: lights that overlap on screen are merged (1.2) -------------------------------------
-// Seen at a shallow angle, a city is squashed vertically: lamps one behind the other along the line of sight
-// land within a pixel or two of each other on screen. Those are merged into one light (summed intensity)
-// along the view direction; across the view nothing changes, so the far city keeps its width and density.
-// px: largest vertical spread on screen (pixels) merged into one light. hscale: merge cells across the view
-// (1 = as 1.1.1). kmax: longest merge strip, in merge cells. Ultra: no merging along the view (1.1.1 look).
-struct QualitySpec { float px, hscale; int kmax; };
+// ---- quality: how much of a far city is drawn (docs/07) ---------------------------------------------
+// alpha: lamps closer together than this on screen (radians, at low altitude) are left out along their street;
+// rows: streets closer together than rows x alpha are left out whole (FarView, far_look.h). The look stays the same
+// net of streets in every step: lower steps draw fewer streets, never blocks or big dots.
+struct QualitySpec { float alpha, rows; };
 inline QualitySpec quality_spec(int q) {
     switch (std::clamp(q, 0, 3)) {
-        // Merging along the view follows the camera, so lights shift a little when it turns or zooms: only for
-        // slower PCs. High (default) and Ultra never do it (1.2 testing: blinking and moving lights).
-        case 0: return {2.5f, 1.4f, 16};  // Low
-        case 1: return {1.0f, 1.0f, 8};   // Medium: lights that overlap within a pixel
-        case 2: return {0.0f, 1.0f, 1};   // High (default): as 1.1.1
-        default: return {0.0f, 0.8f, 1};  // Ultra: smaller merge cells, more lights
+        case 0: return {0.0018f, 3.0f};   // Low
+        case 1: return {0.0013f, 2.8f};   // Medium
+        case 2: return {0.0010f, 2.5f};   // High (default): about as many lights as 1.2
+        default: return {0.0008f, 1.8f};  // Ultra: about 1.6x as many
     }
 }
 const char* quality_name(int q);
-constexpr int kRadialSectors = 64;  // merge strips point at the camera in steps of 360/64 = 5.6 degrees
-// How many merge cells long a strip along the view can be: the vertical screen angle `dbeta` (radians) seen
-// at ground distance `rho` from a camera `h_rel` metres above the ground there, over the cell size (earth's
-// curvature lowers far ground, which makes it steeper). 0 when the camera is at or below the ground.
-inline double radial_ratio(double dbeta, double rho, double h_rel, double cell_m) {
-    const double h = h_rel + rho * rho / (2.0 * 6371000.0);
-    if (h < 20.0 || cell_m <= 0 || dbeta <= 0) return 0.0;
-    return dbeta * rho * rho / (h * cell_m);
-}
-// Strip length in cells (1, 2, 4, 8, 16) for a ratio, with hysteresis around the current one: a change rewrites
-// the light file, so it only changes when the ratio has clearly moved past a step.
-int radial_k(double ratio, int cur_k, int kmax);
-// Direction step (0..kRadialSectors-1) for an angle in radians; `cur` is kept while the angle stays within
-// 1.25 half-steps of its centre. sector_angle: the step's centre.
-int radial_sector(double ang, int cur);
-inline double sector_angle(int s) { return (s + 0.5) * 6.283185307179586 / kRadialSectors; }
 
 // ---- the list of pieces ---------------------------------------------------------------------------
 // Grows in blocks and never moves what it holds. A plain vector copies everything when it is full: 10 ms at

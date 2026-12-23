@@ -47,15 +47,21 @@ bool write_palette_textures(const std::string& dir);  // lamp_alb.png, lamp_lit.
 void palette_uv(int color, int level, float& s, float& t);
 
 bool write_b1_lights_obj(const std::string& path, const std::vector<ObjLamp>& lamps, double intensity_cd, float max_dist_m = 100000);
-// Merged-light LOD object: one LIGHT_PARAM spot_params_bb_pm per light, grouped in ATTR_LOD ranges.
-// cls: 0 street/flood lamp, 1 traffic, 2 house light. Classes are never merged together, so late-night
-// effects can treat them differently (traffic thins out, houses go dark, lamps follow the council policy).
-struct LodLight { float x, y, z, r, g, b, cd; uint8_t far_only = 0, cls = 0; uint16_t n = 1; };  // n: lamps merged into it
+// One light of a light file (LIGHT_PARAM spot_params_bb_pm). cls: 0 street/flood lamp, 1 traffic, 2 house light,
+// 3 motorway lamp: late-night effects treat them differently (traffic thins out, houses go dark, lamps follow the
+// council's policy).
+struct LodLight {
+    float x, y, z, r, g, b, cd;
+    uint8_t far_only = 0, cls = 0;
+    uint8_t road = 0, dir = 0, step = 255, gap = 255, block = 255;  // its street (lamps::RoadLamp); defaults: never left out
+    uint8_t pal = 255;  // the region's own colour for this lamp (lamp_color), blended in with distance; 255: none
+    uint8_t rnd = 0;    // the lamp's random number (switch-on order, night switch-off); used when step != 255
+};
 struct LodLevel { float near_m, far_m; std::vector<LodLight> lights; };
 // A piece's lights as kept in RAM (1.2: 16 bytes a light instead of 32, so the lamp data in RAM halves):
 // positions in steps of `scale` metres (y in quarter metres), colour in 8 bits a channel, intensity on a log
-// scale (0.03 % steps), unpacked only while a light file is written.
-struct PackedLight { int16_t x, y, z; uint8_t r, g, b, flags; uint16_t cd, n, spare; };
+// scale (4 % steps), unpacked only while a light file is written.
+struct PackedLight { int16_t x, y, z; uint8_t r, g, b, flags, cd, rnd, dir, step, gap, block; };
 struct PackedLights {
     float scale = 1;
     std::vector<PackedLight> v;
@@ -67,17 +73,19 @@ std::vector<LodLight> unpack_lights(const PackedLights& p);
 // (fixed colour/intensity from X-Plane's lights.txt, used to compare per-light cost).
 bool write_lod_lights_obj(const std::string& path, const std::vector<LodLevel>& levels, const char* named_light = nullptr);
 // Realistic variant: each light gets a switch-on group (0..kDuskGroups-1, from a hash of its position, so
-// single lamps switch one by one and merged far lights switch by block) and a slight colour drift (aging,
+// lamps switch one by one) and a slight colour drift (aging,
 // binning: +-4 %). Group k is wrapped in ANIM_hide while `dusk_dataref` <= (k + 0.5) / kDuskGroups.
 constexpr int kDuskGroups = 4;
+// Dissolve: a value of kLeaving + s/kDuskGroups hides the groups below s and shows the rest, just the opposite of the
+// value s/kDuskGroups. A new file coming in and the one it replaces so show each lamp once between them, at every step.
+constexpr float kLeaving = 2.0f;
 int dusk_group(const LodLight& l);
 bool write_lod_lights_obj_dusk(const std::string& path, const std::vector<LodLevel>& levels, const char* dusk_dataref);
 
 // Night effects, all driven by per-instance datarefs (null = effect off):
 //  - aim: lights face up (what an aircraft sees is the lit road and the lamp from above). LED full-cutoff
 //    heads fade towards the horizon (billboard width 0.25), sodium drop-lens heads stay more omni (0.7).
-//  - late-night switch-off: `night_off` of small-street lights (< 20,000 cd, i.e. single residential lamps)
-//    hide while night_dataref > 0.5.
+//  - late-night switch-off: `night_off` of the lamps on side streets hide while night_dataref > 0.5.
 //  - late-night dimming: `night_dim` of LED lights are written twice, full and at dim_factor, and swap on night_dataref.
 //  - flicker: with `flicker` set, ~1/300 of sodium and ~1/1000 of LED lights hide for 30 % of a cycle
 //    (flicker_dataref runs 0..1), each with its own phase, like failing lamps cycling.
@@ -94,10 +102,6 @@ struct LightFx {
     // switched by night_dataref (LED lamps stored twice); 0 = evening (every lamp, full); 1 = late night
     // (part-night lamps and the late share of traffic/houses left out, dimmed lamps written dimmed).
     int night_state = -1;
-    // Merged lights written brighter by n^merge_alpha (1.2): X-Plane draws one light of 4x the intensity
-    // dimmer than 4 lights, so a merged level looked darker than the one nearer it (a line across cities).
-    float merge_alpha = 0.0f;
-    float cell_m = 0;  // merge cell size the lights were made with (0 = single lamps): see merged_cd
     // Late night by district (1.2): the piece's origin (degrees) places each light in a ~3 km district;
     // night_off is the share of districts going dark, night_half the share of lamps that go in such a district,
     // hwy_off the share of motorway lamps (class 3) switched off.
@@ -106,30 +110,8 @@ struct LightFx {
 };
 // Light classes (LodLight::cls): 0 street lamp, 1 traffic, 2 house light, 3 motorway lamp.
 constexpr uint8_t kClsStreet = 0, kClsTraffic = 1, kClsHouse = 2, kClsMotorway = 3;
-// Intensity a merged light (n lamps, summed intensity l.cd) is drawn with, in cells of cell_m metres:
-//  - a few lamps merged close up must not look like one big lamp hanging in the air: at most K times their
-//    average, K = 1.3 up to 88 m cells (out to ~25 km), then growing a little faster than the cell area, so the
-//    light per area climbs smoothly with distance (1.2 had full sums from 200 m cells: a step at 25 km);
-//  - far merged lights get the boost n^alpha (X-Plane draws one bright light smaller than the many it
-//    replaces), phased in from 88 m to 500 m cells and halved again towards the 1.5 km cells at the horizon,
-//    so the horizon is a softer glow instead of big white dots.
-float merged_cd(const LodLight& l, float alpha, float cell_m);
 struct FxCounts { size_t lights = 0, night_off = 0, dimmed = 0, flicker = 0; };
 bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& levels, const LightFx& fx, FxCounts* counts = nullptr);
-
-// Sub-pixel merging: lamps falling in the same horizontal cell of `cell_m` metres become one light at
-// their intensity-weighted centroid, with the summed intensity and weighted colour (light is conserved).
-// cell_m <= 0 keeps every lamp.
-struct LodSpec { float near_m, far_m, cell_m; };
-// rgb: a colour of its own (linear, max channel 1) instead of the palette's, when rgb[0] >= 0.
-struct SrcLamp { float x, y, z; uint8_t color, level; float cd; uint8_t far_only = 0, cls = 0; float rgb[3] = {-1, 0, 0}; };
-std::vector<LodLevel> build_lod_levels(const std::vector<SrcLamp>& lamps, const std::vector<LodSpec>& specs);
-// The same merge applied to already-merged lights (merging is associative: per-channel intensities add,
-// positions are intensity-weighted). cell_m <= 0 returns the input.
-std::vector<LodLight> merge_lights(const std::vector<LodLight>& in, float cell_m);
-// Merge along the view: cells `cell_m` wide across and k * cell_m long along the direction `ang` (radians, in
-// the x-z plane, pointing at the camera), fixed in the world. k <= 1 is merge_lights.
-std::vector<LodLight> merge_lights_aniso(const std::vector<LodLight>& in, float cell_m, int k, float ang);
 
 // ---- Far carpet (hybrid v2) ----------------------------------------------------------------------
 // One small emissive octahedron per merged light, for distances where X-Plane's own lights cost too

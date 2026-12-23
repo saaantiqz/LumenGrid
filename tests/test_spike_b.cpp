@@ -3,13 +3,18 @@
 // Unit tests: PNG writer, instance orientation math, lamp OBJ generation (path-B spike).
 #include "common/png_write.h"
 #include "common/xp_orient.h"
+#include "lamps/streets.h"
+#include "spike/far_look.h"
 #include "spike/lamp_obj.h"
+#include "spike/stream_logic.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 
@@ -127,20 +132,6 @@ int main(int argc, char** argv) {
         CHECK(lg::spike::write_lod_lights_obj(tmp + "t_lodn.obj", lv, "LPS_street_light"));
         CHECK(slurp(tmp + "t_lodn.obj").find("LIGHT_NAMED LPS_street_light 4.0 5.0 6.0\n") != std::string::npos);
     }
-    {
-        // two lamps 10 m apart merge in a 30 m cell; light is conserved; a far lamp stays separate
-        std::vector<lg::spike::SrcLamp> src = {{0, 8, 0, 0, 0, 14500}, {10, 8, 0, 2, 0, 14500}, {100, 8, 0, 2, 0, 14500}};
-        auto lv = lg::spike::build_lod_levels(src, {{0, 5000, 0}, {5000, 15000, 30}});
-        CHECK(lv.size() == 2 && lv[0].lights.size() == 3 && lv[1].lights.size() == 2);
-        if (lv.size() == 2 && lv[1].lights.size() == 2) {
-            const auto& m = lv[1].lights[0];
-            CHECK(std::fabs(m.x - 5.0f) < 1e-3);
-            CHECK(std::fabs(m.r - 1.0f) < 1e-6);
-            // summed linear light per channel: red = 14500 + 14500 = 29000
-            CHECK(std::fabs(m.cd * m.r - 29000.0f) < 1.0f);
-            CHECK(std::fabs(m.cd * m.g - 14500.0f * (lg::spike::kColorLin[0][1] + lg::spike::kColorLin[2][1])) < 1.0f);
-        }
-    }
     CHECK(lg::spike::write_palette_textures(tmp));
     CHECK(slurp(tmp + "lamp_lit.png").size() > 100);
 
@@ -174,21 +165,6 @@ int main(int argc, char** argv) {
         CHECK(t.find("TEXTURE_LIT carpet_lit.png") != std::string::npos);
         CHECK(t.find("ATTR_LOD 0 200000\nANIM_begin\nANIM_hide -1 0.0005 lumengrid/spike/gain\nATTR_light_level 0 1 lumengrid/spike/gain\nTRIS 0 48\nANIM_end") !=
               std::string::npos);
-    }
-
-    // --- merge_lights: light is conserved and merging twice equals merging once at the coarser cell
-    {
-        std::vector<lg::spike::SrcLamp> src;
-        for (int i = 0; i < 400; ++i)
-            src.push_back({(float)((i * 37) % 1000), 5.0f, (float)((i * 91) % 1000), (uint8_t)(i % 3), (uint8_t)(i % 4), 10000.0f + 50.0f * (i % 7)});
-        auto fine = lg::spike::build_lod_levels(src, {{0, 0, 60}})[0].lights;
-        auto direct = lg::spike::build_lod_levels(src, {{0, 0, 300}})[0].lights;
-        auto twice = lg::spike::merge_lights(fine, 300);
-        auto total = [](const std::vector<lg::spike::LodLight>& v) { double r = 0, g = 0, b = 0; for (auto& l : v) { r += l.r * l.cd; g += l.g * l.cd; b += l.b * l.cd; } return std::vector<double>{r, g, b}; };
-        auto t1 = total(fine), t2 = total(twice), t3 = total(direct);
-        for (int k = 0; k < 3; ++k) CHECK(std::fabs(t1[k] - t2[k]) < 1e-3 * t1[k] && std::fabs(t3[k] - t2[k]) < 1e-3 * t3[k]);
-        CHECK(twice.size() == direct.size());
-        CHECK(lg::spike::merge_lights(fine, 0).size() == fine.size());
     }
 
     // --- dusk groups: every light written once, inside its group's ANIM_hide block; groups roughly even
@@ -265,15 +241,9 @@ int main(int argc, char** argv) {
         CHECK(count(" 0 1 0 0.25") > 0 && count(" 0 1 0 0.70") > 0);       // LED aimed narrower than sodium (when aim is on)
     }
 
-    // --- light classes: a lamp, a car and a house in one merge cell stay three lights; late at night the
-    // traffic and house classes thin out everywhere (no council policy needed), lamps do not.
+    // --- light classes: late at night the traffic and house classes thin out everywhere (no council policy needed),
+    // lamps do not.
     {
-        std::vector<lg::spike::SrcLamp> src = {{1, 8, 1, 2, 0, 9000, 1, 0}, {2, 1, 2, 4, 0, 3600, 1, 1}, {3, 3, 3, 6, 0, 1300, 1, 2}};
-        auto lv = lg::spike::build_lod_levels(src, {{0, 1000, 50}});
-        CHECK(lv.size() == 1 && lv[0].lights.size() == 3);
-        auto again = lg::spike::merge_lights(lv[0].lights, 60);
-        CHECK(again.size() == 3);
-        CHECK(lg::spike::merge_lights(lv[0].lights, 400).size() == 1);  // far bands merge every class
         std::vector<lg::spike::LodLight> many;
         for (int i = 0; i < 3000; ++i) {
             uint8_t cls = (uint8_t)(i % 3);
@@ -289,70 +259,197 @@ int main(int argc, char** argv) {
         CHECK(fc.flicker == 0 && fc.dimmed == 0);
     }
 
-    // --- 1.2 merge along the view: strips k cells long pointing at the camera, fixed in the world
+    // --- the far look (far_look.h, docs/07): which lamps of a city are drawn from where
     {
-        using lg::spike::LodLight;
-        std::vector<LodLight> row;  // 40 lamps every 10 m along +x (the view direction), white, 1000 cd each
-        for (int i = 0; i < 40; ++i) row.push_back({5.0f + 10.0f * i, 0, 5.0f, 1, 1, 1, 1000});
-        auto sq = lg::spike::merge_lights(row, 160);
-        auto k1 = lg::spike::merge_lights_aniso(row, 160, 1, 0.0f);
-        CHECK(k1.size() == sq.size() && sq.size() == 3);  // k = 1: the same as square cells
-        auto k4 = lg::spike::merge_lights_aniso(row, 160, 4, 0.0f);  // strips along x (angle 0): 640 m long
-        CHECK(k4.size() == 1);
-        double sum = 0;
-        for (auto& l : k4) sum += l.cd;
-        CHECK(std::fabs(sum - 40000) < 1);  // light is conserved
-        auto across = lg::spike::merge_lights_aniso(row, 160, 4, 1.5707963f);  // strips along z: the row lies across them
-        CHECK(across.size() == 3);  // nothing merged across the view beyond the square cells
-        std::vector<LodLight> grid;  // 100 x 100 m grid, 10 m spacing
-        for (int i = 0; i < 10; ++i)
-            for (int j = 0; j < 10; ++j) grid.push_back({5.0f + 10 * i, 0, 5.0f + 10 * j, 1, 0.5f, 0.2f, 500});
-        CHECK(lg::spike::merge_lights_aniso(grid, 20, 2, 0.3f).size() < lg::spike::merge_lights(grid, 20).size());
-        auto m1 = lg::spike::merge_lights_aniso(grid, 20, 2, 0.3f), m2 = lg::spike::merge_lights_aniso(grid, 20, 2, 0.3f);
-        bool same = m1.size() == m2.size();
-        for (size_t i = 0; same && i < m1.size(); ++i) same = m1[i].x == m2[i].x && m1[i].z == m2[i].z && m1[i].cd == m2[i].cd;
-        CHECK(same);  // deterministic
-        // lamps merged are counted (also through a second merge), and written brighter by n^alpha
-        CHECK(sq.size() == 3 && sq[0].n == 16 && k4[0].n == 40);
-        auto twice = lg::spike::merge_lights(sq, 200);
-        CHECK(twice.size() == 2 && twice[0].n + twice[1].n == 40);
-        CHECK(lg::spike::merged_cd(row[0], 0.25f, 160) == 1000.0f);  // a single lamp: as it is
-        CHECK(k4[0].cd == 1000.0f * k4[0].n);                        // merging conserves light
-        // far cells (500 m+): the full sum, boosted by n^alpha; no boost without alpha
-        CHECK(std::fabs(lg::spike::merged_cd(k4[0], 0.25f, 600) - k4[0].cd * std::pow((float)k4[0].n, 0.25f)) < 1);
-        CHECK(lg::spike::merged_cd(k4[0], 0.0f, 600) == k4[0].cd);
-        // near cells: three lamps a few metres apart are drawn as one lamp of 1.3x their average, not 3x
-        std::vector<LodLight> tri = {{1, 0, 1, 1, 1, 1, 1000}, {6, 0, 2, 1, 1, 1, 1000}, {3, 0, 6, 1, 1, 1, 800}};
-        auto t1 = lg::spike::merge_lights(tri, 14);
-        CHECK(t1.size() == 1 && std::fabs(t1[0].cd - 2800.0f) < 1 && t1[0].n == 3);
-        CHECK(std::fabs(lg::spike::merged_cd(t1[0], 0.25f, 14) - 2800.0f * 1.3f / 3) < 1);
-        // no step with distance: the same lamps never get dimmer in a coarser cell, and over a city (lamps per
-        // cell growing with its area) the light per area climbs at most 2.5x from one band to the next
-        for (float rho : {5e-4f, 2e-4f}) {
-            float prev = 0, prev_fixed = 0;
-            for (float c : {88.0f, 200.0f, 320.0f, 700.0f, 1500.0f}) {
-                const float n = std::max(1.0f, rho * c * c);
-                LodLight m{0, 0, 0, 1, 1, 1, 1000 * n, 0, 0, (uint16_t)n}, f{0, 0, 0, 1, 1, 1, 20000, 0, 0, 20};
-                const float area = lg::spike::merged_cd(m, 0.25f, c) / (c * c), fixed = lg::spike::merged_cd(f, 0.25f, c);
-                CHECK(prev == 0 || (area <= prev * 2.5f && area >= prev * 0.6f));
-                CHECK(fixed >= prev_fixed * 0.999f || c > 700);
-                prev = area;
-                prev_fixed = fixed;
+        using namespace lg::spike;
+        // A 12.8 x 12.8 km town: a side street every 100 m both ways, a lamp every 33 m, every 16th a main road, every 64th a
+        // motorway; streets ranked and lamps numbered as lamps/streets.cpp does (the town goes on around it).
+        auto low = [](int v, int most) { int k = 0; while (k < most && !(v >> k & 1)) ++k; return k; };  // trailing zeros
+        std::vector<LodLight> town;
+        std::vector<int> street;  // of each light
+        for (int ns = 0; ns < 2; ++ns)
+            for (int s = 0; s < 128; ++s) {
+                const int rank = low(s ^ 21, 7), road = s % 64 == 32 ? 3 : s % 16 == 8 ? 2 : 1;
+                for (int i = 0; i < 384; ++i) {
+                    const float a = s * 100.0f - 6400, b = i * 33.3f - 6400;
+                    LodLight l{ns ? a : b, 8, ns ? b : a, 1, 0.8f, 0.6f, 10000};
+                    l.road = (uint8_t)road;
+                    l.dir = ns ? 0 : 128;  // bearing 0 or 90 degrees
+                    l.step = (uint8_t)(1 + low(i ^ 11, 9));
+                    l.gap = lg::lamps::gap_code(road == 3 ? 6400.0 * (1 + s / 64) : road == 2 ? 1600.0 * (1 << (s / 16 % 4)) : 100.0 * (1 << rank));
+                    l.block = lg::lamps::gap_code(100);
+                    l.rnd = (uint8_t)(i * 37 + s * 11);
+                    town.push_back(l);
+                    street.push_back(ns * 128 + s);
+                }
             }
+        auto at = [&](double km, double h, double bearing, const std::vector<LodLight>& in) {
+            FarView v;
+            v.x = km * 1000 * std::sin(bearing); v.z = -km * 1000 * std::cos(bearing); v.y = h;
+            std::vector<LodLight> o;
+            far_lights(in, v, o);
+            return o;
+        };
+        auto key = [](const LodLight& l) { return ((int64_t)std::lround(l.x * 10) << 32) ^ (uint32_t)std::lround(l.z * 10); };
+        std::map<int64_t, size_t> where;
+        for (size_t i = 0; i < town.size(); ++i) where[key(town[i])] = i;
+        {   // near: every lamp, exactly as it is
+            std::vector<LodLight> near_by;
+            for (const auto& l : town) if (std::hypot(l.x, l.z) < 1500) near_by.push_back(l);
+            auto o = at(3, 800, 0.4, near_by);
+            CHECK(o.size() == near_by.size());
+            bool same = o.size() == near_by.size();
+            for (size_t i = 0; same && i < o.size(); ++i) same = o[i].x == near_by[i].x && o[i].z == near_by[i].z && o[i].cd == near_by[i].cd && std::fabs(o[i].g - near_by[i].g) < 0.02f;
+            CHECK(same);
+        }
+        size_t last = town.size() + 1;
+        for (double km : {25.0, 45.0, 80.0, 150.0}) {
+            auto o = at(km, 3000, 0.5, town);
+            CHECK(o.size() < last && o.size() > 100);  // fewer and fewer, never none
+            last = o.size();
+            // Only real lamps, in their real places; and what is left of a street is evenly spaced: a line, not
+            // scattered dots.
+            std::map<int, std::vector<float>> on;
+            std::map<int, float> strongest;
+            for (const auto& l : o) { auto it = where.find(key(l)); if (it != where.end()) { float& m = strongest[street[it->second]]; m = std::max(m, l.cd); } }
+            bool real = true;
+            int cls[4] = {}, had[4] = {};
+            for (const auto& l : o) {
+                auto it = where.find(key(l));
+                real = real && it != where.end();
+                if (it != where.end() && l.cd > 0.5f * strongest[street[it->second]]) on[street[it->second]].push_back(l.dir ? l.x : l.z);
+            }
+            CHECK(real);
+            size_t lines = 0, lamps_on = 0;
+            for (auto& [s, pos] : on) {
+                std::sort(pos.begin(), pos.end());
+                lamps_on += pos.size();
+                float most = 0;
+                for (size_t i = 1; i < pos.size(); ++i) most = std::max(most, pos[i] - pos[i - 1]);
+                const float mean = pos.size() > 1 ? (pos.back() - pos.front()) / (pos.size() - 1) : 1e9f;
+                if (pos.size() >= 4 && most < 2.6f * mean) lines += pos.size();  // (its far end may be gone already)
+            }
+            CHECK(lines > lamps_on * 0.97);
+            // The important roads are the ones that stay.
+            for (int s = 0; s < 256; ++s) { const int r = s % 64 == 32 ? 3 : s % 16 == 8 ? 2 : 1; ++had[r]; cls[r] += on.count(s) != 0; }
+            CHECK(cls[3] == had[3] && cls[2] * had[1] >= cls[1] * had[2]);
+        }
+        // No step anywhere: from 5 to 200 km the light a town sends (as X-Plane shows it) changes smoothly, and a lamp's
+        // own brightness never jumps from one view to one 5 % further.
+        {
+            auto shown = [](const std::vector<LodLight>& o) { double s = 0; for (const auto& l : o) s += std::pow(l.cd, 0.55); return s; };
+            double prev = 0;
+            float jump = 0;
+            std::map<int64_t, float> before;
+            for (double km = 7; km < 200; km *= 1.05) {
+                auto o = at(km, 2300, 0.7, town);
+                const double s = shown(o);
+                CHECK(prev == 0 || (s / prev > 0.82 && s / prev < 1.05));
+                prev = s;
+                std::map<int64_t, float> now;
+                for (const auto& l : o) now[key(l)] = std::pow(l.cd / 10000.0f, 0.55f);
+                if (km > 13) for (const auto& [k, b] : now) { auto it = before.find(k); jump = std::max(jump, b - (it == before.end() ? 0.0f : it->second)); }
+                before.swap(now);
+            }
+            CHECK(jump < 0.6f);
+        }
+        // The same lamps whatever piece they are in, and none missing from a piece that keeps only what KeepRule says.
+        {
+            const double from = 30000;
+            const QualitySpec finest = quality_spec(3);
+            KeepRule rule(from, finest.alpha, finest.rows);
+            std::vector<LodLight> kept;
+            for (const auto& l : town) if (rule.keep(l)) kept.push_back(l);
+            CHECK(kept.size() < town.size() * 0.8);
+            for (int q = 0; q < 4; ++q)
+                for (double h : {200.0, 2300.0, 6000.0, 11000.0, 13500.0})
+                    for (double b = 0.1 * q; b < 3.1; b += 0.8) {
+                        FarView v;
+                        const double ground = std::sqrt((from + 9200) * (from + 9200) - h * h);  // every lamp at least 30 km away
+                        v.x = ground * std::sin(b); v.z = -ground * std::cos(b); v.y = h;
+                        v.alpha = quality_spec(q).alpha; v.rows = quality_spec(q).rows;
+                        std::vector<LodLight> a, k;
+                        far_lights(town, v, a);
+                        far_lights(kept, v, k);
+                        CHECK(a.size() == k.size());
+                    }
+            std::vector<LodLight> moved = town;
+            for (auto& l : moved) { l.x += 5000; l.z -= 2000; }
+            FarView v, w;
+            v.x = 40000; v.y = 2000; v.z = 9000;
+            w = v; w.x += 5000; w.z -= 2000;
+            std::vector<LodLight> a, m;
+            far_lights(town, v, a);
+            far_lights(moved, w, m);
+            bool same = a.size() == m.size();
+            for (size_t i = 0; same && i < a.size(); ++i) same = std::fabs(a[i].cd - m[i].cd) < 5 && dusk_group(a[i]) == dusk_group(m[i]);
+            CHECK(same);  // and the same switch-on group
+            // A big piece reads the lamps of its small pieces: same places, seen from its own origin.
+            auto part = [&](double la, double lo, double h, float x, float z) {
+                auto p = std::make_shared<PieceSrc>();
+                p->lat = la; p->lon = lo; p->h = h;
+                LodLight l{x, 5, z, 1, 0.8f, 0.6f, 9000};
+                l.step = 3; l.rnd = 99;
+                p->own = pack_lights({l, l});
+                return p;
+            };
+            PieceSrc big;
+            big.lat = 34.05; big.lon = -118.2; big.h = 80;
+            big.parts = {part(34.05, -118.2, 100, 30, -40), part(34.08, -118.15, 60, 0, 0)};
+            auto all = piece_lights(big);
+            CHECK(all.size() == 4 && std::fabs(all[0].x - 30) < 0.1f && std::fabs(all[0].y - 25) < 0.3f && std::fabs(all[0].z + 40) < 0.1f && all[3].rnd == 99);
+            CHECK(std::fabs(all[2].x - 0.05 * 111320 * std::cos(34.08 * 0.0174533)) < 20 && std::fabs(all[2].z + 0.03 * 110900) < 20 && all[2].y < -15 && all[2].y > -25);
+        }
+        // When a file is written again: never for a piece close by or a camera that has not moved, always after a big move.
+        {
+            FarView a, b;
+            a.x = 30000; a.y = 2000;
+            CHECK(view_change(a, a) == 0);
+            b = a; b.x *= 1.04;
+            CHECK(view_change(a, b) < kViewChange);
+            b = a; b.x *= 1.6;
+            CHECK(view_change(a, b) > kViewChange);
+            b = a; b.y *= 2;
+            CHECK(view_change(a, b) > kViewChange);
+            a.x = 3000; a.y = 600; b = a; b.z = 2500;
+            CHECK(view_change(a, b) == 0);
+        }
+        // Each quality step draws more than the one below.
+        size_t n[4];
+        for (int q = 0; q < 4; ++q) {
+            FarView v;
+            v.x = 35000; v.y = 2500; v.z = 12000; v.alpha = quality_spec(q).alpha; v.rows = quality_spec(q).rows;
+            std::vector<LodLight> o;
+            far_lights(town, v, o);
+            n[q] = o.size();
+        }
+        CHECK(n[0] < n[1] && n[1] < n[2] && n[2] < n[3]);
+        // A placed lamp as a light: X-Plane's colour and intensity where it copies one of X-Plane's lamps.
+        {
+            XpLight table[lg::lamps::kNumXpLights];
+            table[2] = {{0.6f, 0.8f, 1.0f}, 8000};
+            lg::lamps::RoadLamp r{34.1, -118.2, 9, 0, 0, (uint8_t)(2 << 2 | 1), 0, 1, 10, 3, 40, 20};
+            LodLight l = lamp_light(r, 1, 2, 3, table);
+            CHECK(l.b == 1.0f && std::fabs(l.cd - 10000) < 1 && l.road == 1 && l.step == 3 && l.gap == 40 && l.pal == 0 && l.cls == kClsStreet);
+            r.kind = 1; r.road = 2;
+            CHECK(lamp_light(r, 1, 2, 3, table).cd > 15000);  // a main road is never dimmer than a real one
+            r.level = 1;
+            CHECK(lamp_light(r, 1, 2, 3, table).r == 1.0f && lamp_light(r, 1, 2, 3, table).rnd == l.rnd);
         }
     }
     // --- 1.2 packed lights (16 bytes): positions, colour, intensity and counts survive the round trip
     {
-        std::vector<lg::spike::LodLight> ls = {{-12000.5f, 812.25f, 9000.0f, 1, 0.463f, 0.176f, 7500, 1, 3, 1},
-                                               {35.2f, -40.0f, -11999, 0.62f, 0.07f, 1, 2.5e6f, 0, 1, 900}};
+        std::vector<lg::spike::LodLight> ls = {{-12000.5f, 812.25f, 9000.0f, 1, 0.463f, 0.176f, 7500, 1, 3, 2, 77, 4, 90, 31, 7, 200},
+                                               {35.2f, -40.0f, -11999, 0.62f, 0.07f, 1, 80000, 0, 1, 1, 255, 0, 0, 255, 2, 1}};
         auto p = lg::spike::pack_lights(ls);
         auto u = lg::spike::unpack_lights(p);
         CHECK(sizeof(lg::spike::PackedLight) == 16 && u.size() == 2);
         bool ok = true;
         for (size_t i = 0; i < 2; ++i)
             ok = ok && std::fabs(u[i].x - ls[i].x) < 0.3f && std::fabs(u[i].z - ls[i].z) < 0.3f && std::fabs(u[i].y - ls[i].y) < 0.13f &&
-                 std::fabs(u[i].g - ls[i].g) < 0.003f && std::fabs(u[i].cd / ls[i].cd - 1) < 0.001f && u[i].n == ls[i].n && u[i].cls == ls[i].cls &&
-                 u[i].far_only == ls[i].far_only;
+                 std::fabs(u[i].g - ls[i].g) < 0.003f && std::fabs(u[i].cd / ls[i].cd - 1) < 0.025f && u[i].cls == ls[i].cls && u[i].far_only == ls[i].far_only &&
+                 u[i].road == ls[i].road && u[i].dir == ls[i].dir && u[i].step == ls[i].step && u[i].gap == ls[i].gap && u[i].block == ls[i].block &&
+                 u[i].pal == ls[i].pal && u[i].rnd == ls[i].rnd;
         CHECK(ok);
     }
     // --- 1.2 late-night state in the file: no hidden copies, no night animation
@@ -381,6 +478,22 @@ int main(int argc, char** argv) {
         const size_t ndyn = count(tmp + "t_dyn.obj", "LIGHT_PARAM"), neve = count(tmp + "t_eve.obj", "LIGHT_PARAM"),
                      nlate = count(tmp + "t_late.obj", "LIGHT_PARAM");
         CHECK(neve == 2000);                          // evening: every lamp once
+        {   // Dissolve: at every step each group is shown by exactly one of the file coming in and the one going.
+            const std::string txt = slurp(tmp + "t_eve.obj");
+            std::vector<std::vector<std::pair<double, double>>> groups;
+            for (size_t p = 0; (p = txt.find("ANIM_begin", p)) != std::string::npos; ++p) {
+                std::vector<std::pair<double, double>> hides;
+                size_t q = txt.find('\n', p) + 1;
+                double a = 0, b = 0;
+                while (std::sscanf(txt.c_str() + q, "ANIM_hide %lf %lf lumengrid/dusk", &a, &b) == 2) { hides.push_back({a, b}); q = txt.find('\n', q) + 1; }
+                groups.push_back(hides);
+            }
+            auto shown = [](const std::vector<std::pair<double, double>>& h, double v) { for (auto [a, b] : h) if (v >= a && v <= b) return false; return true; };
+            CHECK(groups.size() == (size_t)lg::spike::kDuskGroups);
+            for (int s = 0; s <= 4; ++s)
+                for (auto& g : groups) CHECK(g.size() == 2 && shown(g, s / 4.0) != shown(g, lg::spike::kLeaving + s / 4.0));
+            for (auto& g : groups) CHECK(shown(g, 1.0) && !shown(g, 0.0) && shown(g, lg::spike::kLeaving));
+        }
         CHECK(ndyn == 2000 + dyn.dimmed);             // dynamic: dimmed lamps stored twice
         CHECK(nlate == 2000 - late.night_off);        // late: part-night lamps left out
         CHECK(eve.night_off == late.night_off && eve.dimmed == late.dimmed && late.dimmed > 600);

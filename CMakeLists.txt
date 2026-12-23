@@ -54,6 +54,7 @@ find_package(Threads REQUIRED)
 add_library(lg_core STATIC
   src/common/png_write.cpp
   src/spike/lamp_obj.cpp
+  src/spike/far_look.cpp
   src/spike/stream_logic.cpp
   src/spike/tile_cache.cpp
   src/scenery/dsf.cpp
