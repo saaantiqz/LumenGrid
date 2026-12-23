@@ -1616,7 +1616,7 @@ void reload_all_tiles() {
 // tile's lights go: no gap, no double lights.
 // Everything the tile would show has its instance (made hidden while handing over).
 bool all_made(const Node& n) {
-    if (g_day_off) return true;  // daylight: nothing is set up, so there is nothing to wait for
+    if (g_day_off || !g_on) return true;  // daylight or lamps OFF: nothing is set up, so there is nothing to wait for
     const Cell& c = g_cells[n.cell];
     if (n.sub) {
         for (const Node& k : n.kids)
@@ -1978,9 +1978,9 @@ XPLMCommandRef g_cmd_pause = nullptr, g_cmd_unpause = nullptr, g_cmd_shot = null
 
 // Nothing left to read, build, write, load, switch or fade.
 bool stream_idle() {
-    // In daylight nothing is shown on purpose: switches held back then are not "still loading".
+    // In daylight or with lamps OFF nothing is shown on purpose: switches held back then are not "still loading".
     if (g_loads_pending > 0 || !g_load_reqs.empty() || !g_fading.empty() || !g_dying.empty() || !g_late_loads.empty() || !g_reveal.items.empty() ||
-        (g_switch_denied > 0 && !g_day_off))
+        (g_switch_denied > 0 && !g_day_off && g_on))
         return false;
     for (auto& [k, t] : g_tiles)
         if (t.repl || (t.state != T_READY && t.state != T_EMPTY)) return false;
@@ -2336,7 +2336,7 @@ void pace_fx() {
 // Share of lamps on from the sun's elevation (or X-Plane's own street-light switch, if it is further along,
 // e.g. under heavy overcast), in steps of one group. Instances get the new value only when a step changes.
 bool g_fade_low = false;  // user option: thin our lights out near the ground so runway lights stand out
-XPLMDataRef dr_agl = nullptr;
+XPLMDataRef dr_agl = nullptr, dr_elev = nullptr;  // aircraft: height above the ground, above sea level
 constexpr double kFadeTopM = 457.0, kFadeKeep = 0.3;  // full below 1,500 ft AGL fades to 30 % at the ground
 
 void update_dusk() {
@@ -2387,11 +2387,12 @@ void update_comfort(float frame_ms, double now) {
     g_comfort_t = now;
     // High-altitude dimming: 4 levels; a change rewrites the light files in the background (nothing goes dark).
     if (!g_sync_load) {
-        int lv = spike::alt_dim_level(g_cam_alt, g_alt_level);
+        const double ground = dr_agl && dr_elev ? XPLMGetDatad(dr_elev) - XPLMGetDataf(dr_agl) : NAN;
+        int lv = spike::alt_dim_level(spike::alt_dim_height(g_cam_alt, ground), g_alt_level);
         float f = spike::alt_dim_factor(lv, g_set.alt_dim);
         g_alt_level = lv;
         if (std::fabs(f - g_alt_factor) > 1e-3f) {
-            log("stream: high-altitude dimming: camera at %.0f m, brightness x%.2f", g_cam_alt, f);
+            log("stream: high-altitude dimming: camera at %.0f m, ground at %.0f m, brightness x%.2f", g_cam_alt, ground, f);
             g_alt_factor = f;
             g_cd_scale = g_set.bright * f;
             refresh_light_files();
@@ -3152,7 +3153,7 @@ void show_settings() {
         slider("Car parks and junction masts", 0, 200, g_sl_extras, g_v_extras,
                "Bright lights in big car parks (malls, stores) and the tall light poles at motorway junctions.");
         slider("Dimmer at high altitude", 0, 70, g_sl_altdim, g_v_altdim,
-               "Makes lights softer as you climb (steps at 2,000, 4,500 and 7,000 m), so cities do not look like a glowing carpet from cruise. 0 = off.");
+               "Makes lights softer as you climb (steps at 2,000, 4,500 and 7,000 m), so cities do not look like a glowing carpet from cruise. Never on the ground, also at high airports. 0 = off.");
         const char* three[3] = {"Auto (by region)", "Lit", "Dark"};
         auto info = [&](const char* tip) {  // (i) at the right end of the current row
             InfoTip it;
@@ -3732,6 +3733,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     dr_flicker_own = reg(kFlickerDataref, 2);
     dr_local_time = XPLMFindDataRef("sim/time/local_time_sec");
     dr_agl = XPLMFindDataRef("sim/flightmodel/position/y_agl");
+    dr_elev = XPLMFindDataRef("sim/flightmodel/position/elevation");
     dr_vr = XPLMFindDataRef("sim/graphics/VR/enabled");
     dr_run_time = XPLMFindDataRef("sim/time/total_running_time_sec");
     dr_lat_ref = XPLMFindDataRef("sim/flightmodel/position/lat_ref");

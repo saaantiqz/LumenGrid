@@ -130,6 +130,13 @@ int main() {
         CHECK(alt_dim_level(500, 0) == 0 && alt_dim_level(2300, 0) == 1 && alt_dim_level(2100, 0) == 0);
         CHECK(alt_dim_level(1900, 1) == 1 && alt_dim_level(1700, 1) == 0);  // no flip-flop at the boundary
         CHECK(alt_dim_level(11000, 0) == 3 && alt_dim_level(100, 3) == 0 && alt_dim_level(NAN, 2) == 2);
+        auto lv = [](double alt, double ground, int cur) { return alt_dim_level(alt_dim_height(alt, ground), cur); };
+        CHECK(lv(4066, 4061, 0) == 0 && lv(4066, 4061, 3) == 0);                  // parked at La Paz: never dimmed
+        CHECK(lv(5300, 4061, 0) == 1 && lv(8000, 4061, 1) == 3);                  // climbing out: step by step
+        for (double a : {500.0, 2300.0, 4800.0, 7300.0, 11000.0})                 // low ground: as before
+            CHECK(lv(a, 0, 0) == alt_dim_level(a, 0) && lv(a, 30, 0) == alt_dim_level(a, 0) && lv(a, NAN, 0) == alt_dim_level(a, 0));
+        for (double g = 0; g <= 4800; g += 100) CHECK(lv(11000, g, 3) == 3);      // cruise over the Alps: steady
+        CHECK(lv(400, 450, 0) == 0 && std::isnan(alt_dim_height(NAN, NAN)));      // camera below the aircraft's ground
         CHECK(alt_dim_factor(0, 0.6f) == 1.0f && std::fabs(alt_dim_factor(3, 0.6f) - 0.4f) < 1e-6f && alt_dim_factor(3, 0) == 1.0f);
     }
     // --- FPS guard

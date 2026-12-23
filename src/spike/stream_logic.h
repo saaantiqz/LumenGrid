@@ -97,6 +97,13 @@ void shift_color(float rgb[3], float shift);
 // High-altitude dimming in 4 levels (each change rewrites the light files, so few, with 250 m hysteresis):
 // level 0 below 2,000 m, 1 to 4,500 m, 2 to 7,000 m, 3 above. Brightness factor = 1 - amount * level / 3.
 int alt_dim_level(double alt_m, int cur);
+// The height it goes by: above sea level, but at most twice the height above the ground, so it starts from nothing
+// at a high airport (La Paz, 4,060 m: 1.2 dimmed on the ground). Twice, so at cruise mountains passing below do
+// not switch the level (and rewrite the light files) back and forth. ground_m unknown (NaN): above sea level.
+inline double alt_dim_height(double alt_m, double ground_m) {
+    if (!std::isfinite(ground_m)) return alt_m;
+    return std::min(alt_m, 2.0 * std::max(0.0, alt_m - ground_m));
+}
 inline float alt_dim_factor(int level, float amount) { return 1.0f - std::clamp(amount, 0.0f, 0.7f) * level / 3.0f; }
 
 // FPS guard: when the frame rate stays under the target, the drawing distance shrinks step by step (to at

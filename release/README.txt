@@ -136,7 +136,8 @@ Changes apply on their own about a second after you stop moving a slider.
                            bright. 0 = off
 - Highway traffic, House lights, Car parks and junction masts: 0-200 %
 - Dimmer at high altitude  0-70 %: lights get a bit softer as you climb
-                           (in steps at 2,000 / 4,500 / 7,000 m). Off = 0
+                           (in steps at 2,000 / 4,500 / 7,000 m), never on
+                           the ground, also at high airports. Off = 0
 - Motorways / Roads between towns: Auto (dark in Europe, USA, Canada), Lit
                            or Dark
 - Fade near the ground     thins LumenGrid's lights below 1,500 ft so
