@@ -46,6 +46,46 @@ bool replace_file(const std::string& from, const std::string& to) {
 }
 void remove_dir(const std::string& dir) { RemoveDirectoryA(dir.c_str()); }
 
+namespace {
+std::wstring wide_part(const std::string& s) {  // UTF-8; anything else is Windows' code page (X-Plane's folder may come that way)
+    if (s.empty()) return L"";
+    UINT cp = CP_UTF8;
+    int n = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) { cp = CP_ACP; n = MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), nullptr, 0); }
+    std::wstring w((size_t)std::max(0, n), L'\0');
+    if (n > 0) MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+std::wstring wide(const std::string& path) {  // folder and name on their own: they may be written differently
+    const size_t p = path.find_last_of("\\/");
+    return p == std::string::npos ? wide_part(path) : wide_part(path.substr(0, p + 1)) + wide_part(path.substr(p + 1));
+}
+std::string narrow(const wchar_t* w) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)std::max(1, n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    s.resize(std::strlen(s.c_str()));
+    return s;
+}
+}  // namespace
+std::vector<DirEntry> list_dir_u8(const std::string& dir) {
+    std::vector<DirEntry> out;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((wide(dir) + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (std::wcscmp(fd.cFileName, L".") && std::wcscmp(fd.cFileName, L".."))
+            out.push_back({narrow(fd.cFileName), (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0});
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
+std::FILE* open_file(const std::string& path, const char* mode) { return _wfopen(wide(path).c_str(), wide_part(mode).c_str()); }
+bool replace_file_u8(const std::string& from, const std::string& to) {
+    return MoveFileExW(wide(from).c_str(), wide(to).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+void delete_file_u8(const std::string& path) { DeleteFileW(wide(path).c_str()); }
+
 void lower_thread_priority() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
 
 // Main-thread CPU time from its cycle count; cycles per second measured once against the clock.
@@ -85,14 +125,16 @@ void process_mem_mb(double& resident, double& priv) {
 }
 
 bool clipboard_set(const std::string& text) {
+    const std::wstring w = wide_part(text);
     if (!OpenClipboard(nullptr)) return false;
     EmptyClipboard();
-    HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
     bool ok = false;
-    if (m) {
-        std::memcpy(GlobalLock(m), text.c_str(), text.size() + 1);
-        GlobalUnlock(m);
-        ok = SetClipboardData(CF_TEXT, m) != nullptr;
+    if (HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t))) {
+        if (void* p = GlobalLock(m)) {
+            std::memcpy(p, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(m);
+            ok = SetClipboardData(CF_UNICODETEXT, m) != nullptr;
+        }
         if (!ok) GlobalFree(m);
     }
     CloseClipboard();
@@ -101,9 +143,9 @@ bool clipboard_set(const std::string& text) {
 bool clipboard_get(std::string& out) {
     if (!OpenClipboard(nullptr)) return false;
     bool ok = false;
-    if (HANDLE m = GetClipboardData(CF_TEXT)) {
-        if (const char* p = (const char*)GlobalLock(m)) {
-            out.assign(p, strnlen(p, 8192));
+    if (HANDLE m = GetClipboardData(CF_UNICODETEXT)) {  // Windows also makes this from plain text
+        if (const wchar_t* p = (const wchar_t*)GlobalLock(m)) {
+            out = narrow(std::wstring(p, wcsnlen(p, 8192)).c_str());
             ok = true;
             GlobalUnlock(m);
         }
@@ -111,7 +153,6 @@ bool clipboard_get(std::string& out) {
     CloseClipboard();
     return ok;
 }
-
 void open_external(const std::string& what) { ShellExecuteA(nullptr, "open", what.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
 
 std::string https_get(const char* host, const char* path, const char* user_agent) {
@@ -193,6 +234,12 @@ std::vector<DirEntry> list_dir(const std::string& dir) {
 void delete_file(const std::string& path) { unlink(path.c_str()); }
 bool replace_file(const std::string& from, const std::string& to) { return rename(from.c_str(), to.c_str()) == 0; }
 void remove_dir(const std::string& dir) { rmdir(dir.c_str()); }
+
+// File names are UTF-8 already.
+std::vector<DirEntry> list_dir_u8(const std::string& dir) { return list_dir(dir); }
+std::FILE* open_file(const std::string& path, const char* mode) { return std::fopen(path.c_str(), mode); }
+bool replace_file_u8(const std::string& from, const std::string& to) { return replace_file(from, to); }
+void delete_file_u8(const std::string& path) { delete_file(path); }
 
 void lower_thread_priority() {
 #ifdef __APPLE__

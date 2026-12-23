@@ -13,7 +13,7 @@
 //     piece it switches to is loaded, so nothing goes dark while streaming;
 //   - X-Plane itself skips whatever is off screen, so turning the camera never pops anything;
 //   - tiles well past the horizon are unloaded and their files deleted.
-// Built and optimized by Claude. All code original.
+// Built and optimized by Claude. Our own code, except what is in third_party (see its README.md).
 
 #include <XPLMCamera.h>
 #include <XPLMDataAccess.h>
@@ -40,6 +40,9 @@
 #include "spike/lamp_obj.h"
 #include "spike/stream_logic.h"
 #include "spike/tile_cache.h"
+#include "ui/settings_view.h"
+#include "ui/small_views.h"
+#include "ui/xp_window.h"
 
 
 #include <algorithm>
@@ -75,7 +78,7 @@ using namespace spike;  // distance constants (stream_logic.h)
 namespace {
 
 // ---- configuration ------------------------------------------------------------------------------
-constexpr const char* kVersion = "1.2.1";
+constexpr const char* kVersion = "1.3";
 // What a piece shows by its distance: near (every lamp; X-Plane draws its own cars, buildings and lamps up close),
 // middle (every lamp, cars and buildings too), far (spike::far_lights: the lamps this view needs).
 constexpr int kNumBands = 3, kFarBand = 2;
@@ -2669,7 +2672,7 @@ XPLMCommandRef g_cmd_bench = nullptr, g_cmd_suite = nullptr;  // testing tools: 
 std::string prefs_path() { return g_dir + "LumenGrid_prefs.txt"; }
 std::string presets_dir() { return g_dir + "presets" + plat::kSep; }
 bool read_file(const std::string& path, std::string& out) {
-    FILE* f = std::fopen(path.c_str(), "rb");
+    FILE* f = plat::open_file(path, "rb");
     if (!f) return false;
     char buf[4096];
     size_t n = std::fread(buf, 1, sizeof buf - 1, f);
@@ -2681,12 +2684,12 @@ bool read_file(const std::string& path, std::string& out) {
 // a half-written settings file.
 bool write_file(const std::string& path, const std::string& text) {
     const std::string tmp = path + ".tmp";
-    FILE* f = std::fopen(tmp.c_str(), "wb");
+    FILE* f = plat::open_file(tmp, "wb");
     if (!f) { log("stream: cannot write %s", path.c_str()); return false; }
     bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
     ok = (std::fclose(f) == 0) && ok;
-    if (ok) ok = plat::replace_file(tmp, path);
-    if (!ok) { plat::delete_file(tmp); log("stream: cannot write %s", path.c_str()); }
+    if (ok) ok = plat::replace_file_u8(tmp, path);
+    if (!ok) { plat::delete_file_u8(tmp); log("stream: cannot write %s", path.c_str()); }
     return ok;
 }
 void save_prefs() {
@@ -2759,9 +2762,11 @@ void set_fade(bool on) {
 struct Preset { std::string name; Settings s; bool user = false; };
 std::vector<Preset> g_presets;
 int g_preset_i = 0;
+int g_presets_gen = 0;  // counts scans, so the window knows when to list them again
 void scan_presets() {
     std::string keep = g_presets.empty() ? "" : g_presets[g_preset_i].name;
     g_presets.clear();
+    ++g_presets_gen;
     Settings d;
     g_presets.push_back({"Default (auto by region)", d});
     { Settings s = d; s.bright = 0.5f; g_presets.push_back({"Sharp small dots", s}); }
@@ -2776,7 +2781,7 @@ void scan_presets() {
     { Settings s = d; s.color = 1.0f; g_presets.push_back({"Modern white LED everywhere", s}); }
     plat::make_dir(presets_dir());
     std::vector<Preset> user;
-    for (const auto& e : plat::list_dir(presets_dir())) {
+    for (const auto& e : plat::list_dir_u8(presets_dir())) {
         std::string fn = e.name, t;
         if (e.is_dir || fn.size() < 5 || fn.compare(fn.size() - 4, 4, ".txt") != 0) continue;
         Preset p{fn.substr(0, fn.size() - 4), Settings{}, true};
@@ -2801,6 +2806,7 @@ XPWidgetID g_sl_color, g_v_color, g_sl_fps, g_v_fps, g_sl_altdim, g_v_altdim, g_
 XPWidgetID g_rb_mw[3], g_rb_cr[3], g_cb_fade, g_bt_apply, g_bt_prev, g_bt_next, g_bt_load, g_bt_save, g_bt_copy, g_bt_paste, g_bt_folder, g_bt_rescan;
 Settings g_ui;  // what the window shows; applied on its own ~1 s after the last change (distance and fade at once)
 double g_ui_changed_at = 0;
+bool g_ui_synced = false;  // g_ui holds the real settings (a settings window was opened); before that it must never be applied
 constexpr int kRangeHorizon = kRangeMaxKm;  // slider end: "to the horizon"
 
 void set_status(const char* msg) { if (g_status) XPSetWidgetDescriptor(g_status, msg); }
@@ -2820,7 +2826,19 @@ Settings ui_settings() {
     return s;
 }
 void make_bug_report();
+// These two act at once, while the slider moves.
+void set_fps_now(int fps) {
+    g_ui.fps_target = g_set.fps_target = fps;
+    save_prefs();
+}
+void set_range_now(int km) {  // only changes how far out lamps are shown
+    g_ui.range_km = g_set.range_km = km;
+    g_range_km = km;
+    g_last_tile_update = 0;
+    save_prefs();
+}
 void ui_values() {
+    if (!g_swin) return;
     char b[64];
     std::snprintf(b, sizeof b, "%.0f %%", g_ui.bright * 100); XPSetWidgetDescriptor(g_v_bright, b);
     XPSetWidgetDescriptor(g_v_quality, spike::quality_name(g_ui.quality));
@@ -2845,8 +2863,9 @@ void ui_values() {
     XPSetWidgetDescriptor(g_bt_apply, ui_pending() ? "Applying in a moment..." : "All changes applied.");
 }
 void sync_settings_ui() {
-    if (!g_swin) return;
     g_ui = g_set;
+    g_ui_synced = true;
+    if (!g_swin) return;
     XPSetWidgetProperty(g_sl_bright, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.bright * 100));
     XPSetWidgetProperty(g_sl_quality, xpProperty_ScrollBarSliderPosition, g_ui.quality);
     XPSetWidgetProperty(g_sl_boost, xpProperty_ScrollBarSliderPosition, std::lround(g_ui.merge_boost * 100));
@@ -2883,18 +2902,10 @@ int settings_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t p2) {
         else if (w == g_sl_color) g_ui.color = std::abs(v - 100) < 3 ? 0.0f : (v - 100) / 100.0f;  // snaps to "real mix" in the middle
         else if (w == g_sl_altdim) g_ui.alt_dim = v / 100.0f;
         else if (w == g_sl_fps) {  // acts at once, like the distance
-            g_ui.fps_target = v < 15 ? 0 : v;
-            g_set.fps_target = g_ui.fps_target;
-            save_prefs();
+            set_fps_now(v < 15 ? 0 : v);
         }
         else if (w == g_sl_range) {  // acts at once: only changes how far out lamps are shown
-            g_ui.range_km = v >= kRangeHorizon ? 0 : v;
-            Settings s = g_set;
-            s.range_km = g_ui.range_km;
-            g_set.range_km = s.range_km;
-            g_range_km = s.range_km;
-            g_last_tile_update = 0;
-            save_prefs();
+            set_range_now(v >= kRangeHorizon ? 0 : v);
         }
         ui_values();
         return 1;
@@ -3012,6 +3023,9 @@ void update_progress() {
 
 // Called every frame: applies the window's changes once the sliders have been still for a moment, so a drag
 // does not reload the lamps at every step.
+void windows_tick();
+void vr_changed();
+bool g_vr_switch = false;  // entered or left VR: the windows follow on the next frame, when X-Plane has switched
 void settings_tick() {
     const double now = qpc_us();
     if (g_bright_pending >= 0 && now - g_bright_at > 0.8e6) {
@@ -3021,10 +3035,11 @@ void settings_tick() {
         apply_settings(s);
         sync_settings_ui();
     }
-    if (!g_swin) return;
+    if (g_vr_switch) { g_vr_switch = false; vr_changed(); }
+    windows_tick();
     static double last_progress = 0;
-    if (now - last_progress > 1e6 && XPIsWidgetVisible(g_swin)) { last_progress = now; update_progress(); }
-    if (!ui_pending() || now - g_ui_changed_at < 1.2e6) return;
+    if (g_swin && now - last_progress > 1e6 && XPIsWidgetVisible(g_swin)) { last_progress = now; update_progress(); }
+    if (!g_ui_synced || !ui_pending() || now - g_ui_changed_at < 1.2e6) return;
     const bool placed = !(g_ui.opt == g_set.opt);
     apply_settings(ui_settings());
     set_status(placed ? "Applied: lamps are being placed again, nearest first (a little while)."
@@ -3185,7 +3200,7 @@ void info_tips_tick() {
 }
 
 void settings_fallback();
-void show_settings() {
+void show_settings_plain() {  // the old window: only if the new one cannot start
     log("stream: settings: opening (window %s)", g_swin ? "exists" : "new");
     if (!g_swin) {
         const int W = 540, H = 762;
@@ -3243,7 +3258,7 @@ void show_settings() {
                "Bright lights in big car parks (malls, stores) and the tall light poles at motorway junctions.");
         slider("Dimmer at high altitude", 0, 70, g_sl_altdim, g_v_altdim,
                "Makes lights softer as you climb (steps at 2,000, 4,500 and 7,000 m), so cities do not look like a glowing carpet from cruise. Never on the ground, also at high airports. 0 = off.");
-        const char* three[3] = {"Auto (by region)", "Lit", "Dark"};
+        const char* three[3] = {"Auto (by region)", "Dark", "Lit"};  // -1, 0, 1 (up to 1.2.1 the last two were swapped)
         auto info = [&](const char* tip) {  // (i) at the right end of the current row
             InfoTip it;
             it.icon = XPCreateCustomWidget(x0 + 512, y - 1, x0 + 528, y - 17, 1, "", 0, g_swin, info_icon_cb);
@@ -3332,8 +3347,9 @@ void show_settings() {
 
 // ---- About window: plain text in an X-Plane floating window ---------------------------------------
 XPLMWindowID g_about = nullptr;
+const std::string kAboutName = std::string("LumenGrid ") + kVersion;
 const char* const kAboutLines[] = {
-    "LumenGrid 1.2.1",
+    kAboutName.c_str(),
     "",
     "Street lights for every city in X-Plane 12, from up close to the horizon.",
     "",
@@ -3377,7 +3393,7 @@ void about_key(XPLMWindowID, char, XPLMKeyFlags, char, void*, int) {}
 XPLMCursorStatus about_cursor(XPLMWindowID, int, int, void*) { return xplm_CursorDefault; }
 int about_wheel(XPLMWindowID, int, int, int, int, void*) { return 1; }
 
-void show_about() {
+void show_about_plain() {
     if (!g_about) {
         int sl, st, sr, sb;
         XPLMGetScreenBoundsGlobal(&sl, &st, &sr, &sb);
@@ -3396,6 +3412,7 @@ void show_about() {
         cw.decorateAsFloatingWindow = xplm_WindowDecorationRoundRectangle;
         cw.layer = xplm_WindowLayerFloatingWindows;
         g_about = XPLMCreateWindowEx(&cw);
+        if (!g_about) { log("stream: about: X-Plane did not create the window"); return; }
         XPLMSetWindowTitle(g_about, "About LumenGrid");
         XPLMSetWindowPositioningMode(g_about, xplm_WindowPositionFree, -1);
     }
@@ -3466,7 +3483,7 @@ void reload_prefs_file() {
     if (!settings_from_text(t, s)) { log("stream: reload settings: nothing usable in %s", prefs_path().c_str()); return; }
     log("stream: reload settings: applied %s", prefs_path().c_str());
     apply_settings(s);
-    if (g_swin) sync_settings_ui();
+    if (g_ui_synced) sync_settings_ui();
 }
 
 // ---- short on-screen notice (commands: brightness, presets) ------------------------------------------
@@ -3483,7 +3500,8 @@ void toast_draw(XPLMWindowID w, void*) {
     XPLMDrawString(gold, l + 12, t - 20, (char*)g_toast_text.c_str(), nullptr, xplmFont_Proportional);
 }
 int toast_mouse(XPLMWindowID w, int, int, XPLMMouseStatus, void*) { XPLMSetWindowIsVisible(w, 0); return 1; }
-void toast(const std::string& text) {
+void toast(const std::string& text);
+void toast_plain(const std::string& text) {
     log("stream: %s", text.c_str());
     g_toast_text = text;
     g_toast_until = qpc_us() + 3e6;
@@ -3525,11 +3543,13 @@ void step_brightness(float d) {
     g_bright_at = qpc_us();
     toast("LumenGrid brightness " + std::to_string((int)std::lround(g_bright_pending * 100)) + " %");
 }
+void set_active_preset(const std::string& name);
 void step_preset(int d) {
     if (g_presets.empty()) scan_presets();
     const int n = (int)g_presets.size();
     if (!n) return;
     g_preset_i = ((g_preset_i + d) % n + n) % n;
+    set_active_preset(g_presets[g_preset_i].name);
     apply_settings(spike::keep_machine(g_presets[g_preset_i].s, g_set));
     sync_settings_ui();
     toast("LumenGrid preset: " + g_presets[g_preset_i].name);
@@ -3540,6 +3560,8 @@ void step_preset(int d) {
 // top of Log.txt (system and graphics card) and LumenGrid's own lines in it, never another program's text. The
 // X-Plane folder, the user's home folder and email addresses are replaced. Nothing is sent anywhere: the user
 // decides what to share.
+bool g_set_open = false;  // the settings window; our own note, so a closed window costs one test per frame
+void ui_note_text(bool ok, const char* text);
 void make_bug_report() {
     std::string r = "LumenGrid bug report\nPlease read it before you post it. Nothing was sent anywhere.\n\n";
     char b[512];
@@ -3564,7 +3586,7 @@ void make_bug_report() {
     g_mons.clear();
     XPLMGetAllMonitorBoundsGlobal(mon_cb, nullptr);
     std::snprintf(b, sizeof b, "Screen %d,%d,%d,%d, %zu full-screen monitors, settings window %s\n", sl, st, sr, sb, g_mons.size(),
-                  !g_swin ? "never opened" : XPIsWidgetVisible(g_swin) ? "open" : "closed");
+                  g_swin ? "old one in use" : g_set_open ? "open" : "closed");
     r += b;
     int ready = 0, empty = 0, busy = 0;
     for (auto& [k, t] : g_tiles) (t.state == T_READY ? ready : t.state == T_EMPTY ? empty : busy)++;
@@ -3601,10 +3623,12 @@ void make_bug_report() {
     if (write_file(out, r)) {
         log("stream: bug report written to %s", out.c_str());
         set_status("Bug report saved: LumenGrid_bug_report.txt (folder opened). Read it, then send it.");
-        toast("LumenGrid: bug report saved in the LumenGrid folder");
+        ui_note_text(true, "Bug report saved. Read it before you send it.");
+        if (!g_set_open) toast("LumenGrid: bug report saved in the LumenGrid folder");
         plat::open_external(g_dir);
     } else {
         set_status("Could not write the bug report (see Log.txt).");
+        ui_note_text(false, "Could not write the bug report (see Log.txt).");
     }
 }
 
@@ -3664,7 +3688,9 @@ int update_cb(XPWidgetMessage msg, XPWidgetID, intptr_t p1, intptr_t) {
     XPHideWidget(g_upd_win);
     return 1;
 }
-void show_update_notice(const std::string& text, bool offer) {
+std::string g_newer;  // a version newer than this one, once known
+void show_update_notice(const std::string& head, const std::string& text, bool offer);
+void show_update_notice_plain(const std::string& text, bool offer) {
     if (!g_upd_win) {
         int l, t, r, b;
         XPLMGetScreenBoundsGlobal(&l, &t, &r, &b);
@@ -3696,20 +3722,24 @@ void update_tick() {
     { std::lock_guard<std::mutex> lk(g_upd_mx); latest = g_upd_latest; }
     if (latest.empty()) {
         log("stream: update check: could not reach GitHub");
-        if (g_upd_manual) show_update_notice("Could not check for updates (no connection to GitHub).", false);
+        if (g_upd_manual) show_update_notice("Could not check", "There was no answer from GitHub. Try again later, or look at the download page.", false);
         return;
     }
     const bool newer = version_less(kVersion, latest);
     log("stream: update check: latest %s, this is %s%s", latest.c_str(), kVersion, newer ? " - update available" : "");
     if (!newer) {
-        if (g_upd_manual) show_update_notice(std::string("You have the latest version (") + kVersion + ").", false);
+        if (g_upd_manual) show_update_notice("You are up to date", std::string("LumenGrid ") + kVersion + " is the latest version.", false);
         return;
     }
+    g_newer = latest;
     std::string item = "Update available: " + latest + " (open download page)";
     if (g_mi_update >= 0) XPLMSetMenuItemName(g_menu, g_mi_update, item.c_str(), 0);
     if (g_upd_manual || latest != g_skip_ver)
-        show_update_notice("LumenGrid " + latest + " is out (you have " + kVersion + "). Replace the LumenGrid folder to update.", true);
+        show_update_notice("LumenGrid " + latest + " is out", std::string("You have ") + kVersion + ". To update, replace the LumenGrid folder.", true);
 }
+
+void place_settings();
+#include "spike/windows.inc"
 
 void menu_cb(void*, void* item) {
     switch ((intptr_t)item) {
@@ -3850,6 +3880,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     XPLMAppendMenuSeparator(g_menu);
     XPLMAppendMenuItem(g_menu, "Settings and presets...", (void*)M_SETTINGS, 0);
     load_prefs();
+    load_winstate();
     g_cmd_toggle = XPLMCreateCommand("lumengrid/toggle", "LumenGrid: lamps on/off");
     g_cmd_fade = XPLMCreateCommand("lumengrid/fade_low_toggle", "LumenGrid: fade near the ground on/off");
     XPLMRegisterCommandHandler(g_cmd_toggle, cmd_cb, 1, nullptr);
@@ -3899,6 +3930,7 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
 PLUGIN_API void XPluginStop() {
     if (g_suite.cam) XPLMDontControlCamera();
     g_suite = Suite{};
+    destroy_windows();
     if (g_about) { XPLMDestroyWindow(g_about); g_about = nullptr; }
     if (g_sfb) { XPLMDestroyWindow(g_sfb); g_sfb = nullptr; }
     if (g_toast) { XPLMDestroyWindow(g_toast); g_toast = nullptr; }
@@ -3995,6 +4027,7 @@ void preload() {
 }
 
 PLUGIN_API void XPluginReceiveMessage(XPLMPluginID, int msg, void*) {
+    if (msg == XPLM_MSG_ENTERED_VR || msg == XPLM_MSG_EXITING_VR) { g_vr_switch = true; return; }
     if (msg != XPLM_MSG_SCENERY_LOADED) return;
     g_scenery_msg_t = qpc_us();
     g_await_idle_t = g_scenery_msg_t;

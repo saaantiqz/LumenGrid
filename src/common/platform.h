@@ -3,8 +3,16 @@
 #pragma once
 // Everything that differs between Windows, macOS and Linux, behind one small interface.
 // Implementations: platform.cpp (#ifdef _WIN32 / __APPLE__ / Linux). No third-party code.
+#include <cstdio>
 #include <string>
 #include <vector>
+
+#ifdef LG_TEST_SYSTEM  // tests/test_settings.cpp brings its own
+#define clipboard_set clipboard_set_real
+#define clipboard_get clipboard_get_real
+#define open_external open_external_real
+#define https_get https_get_real
+#endif
 
 namespace plat {
 
@@ -26,6 +34,12 @@ void delete_file(const std::string& path);
 // Moves `from` over `to` in one step (the old file stays whole until the new one is in place).
 bool replace_file(const std::string& from, const std::string& to);
 void remove_dir(const std::string& dir);  // must be empty
+
+// The same with names in any language, as UTF-8 (settings and presets; the functions above use Windows' own code page).
+std::vector<DirEntry> list_dir_u8(const std::string& dir);
+std::FILE* open_file(const std::string& path, const char* mode);
+bool replace_file_u8(const std::string& from, const std::string& to);
+void delete_file_u8(const std::string& path);
 
 void lower_thread_priority();  // for background workers
 

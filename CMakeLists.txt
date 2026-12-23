@@ -77,8 +77,10 @@ target_include_directories(lg_common PUBLIC src)
 target_link_libraries(lg_common PUBLIC xplm lg_core Threads::Threads)
 
 # ---- Checkpoint 3 test: lamps on the real roads (path B1, X-Plane photometric lights via XPLMInstance) ----
-add_library(LumenGrid SHARED src/spike/spike_stream.cpp)
-target_link_libraries(LumenGrid PRIVATE lg_common)
+add_library(LumenGrid SHARED src/spike/spike_stream.cpp src/ui/xp_window.cpp src/ui/gl_min.cpp)
+target_link_libraries(LumenGrid PRIVATE lg_common lg_ui)
+add_custom_command(TARGET LumenGrid POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts" "${CMAKE_BINARY_DIR}/plugins/LumenGrid/fonts")
 set_target_properties(LumenGrid PROPERTIES
   OUTPUT_NAME "LumenGrid" SUFFIX ".xpl" PREFIX ""   # <folder>/<win|mac|lin>_x64/<folder>.xpl
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/LumenGrid/${LG_PLATFORM_DIR}"
@@ -97,6 +99,7 @@ add_library(lg_ui STATIC
   src/ui/ui_core.cpp
   src/ui/kit.cpp
   src/ui/settings_view.cpp
+  src/ui/small_views.cpp
   third_party/imgui/imgui.cpp
   third_party/imgui/imgui_draw.cpp
   third_party/imgui/imgui_tables.cpp
@@ -153,6 +156,20 @@ add_executable(ui_pictures tests/ui_pictures.cpp)
 target_link_libraries(ui_pictures PRIVATE fake_xp)
 add_dependencies(test_ui LumenGridUITest)
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/ui_pics")
+# The whole plugin in the stand-in: every control of the settings window against the settings file.
+add_executable(test_settings tests/test_settings.cpp src/spike/spike_stream.cpp src/common/log.cpp src/common/platform.cpp)
+target_link_libraries(test_settings PRIVATE fake_xp)
+foreach(v "values;1.0" "values;1.5" "roads;1.0" "presets;1.0" "menus;1.0" "window;1.0" "window;2.0" "fresh;1.0" "refused;1.0" "undrawn;1.0")
+  list(GET v 0 part)
+  list(GET v 1 sc)
+  add_test(NAME settings_${part}_${sc} COMMAND test_settings "${CMAKE_BINARY_DIR}/test_tmp" "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts" ${part} ${sc})
+  set_tests_properties(settings_${part}_${sc} PROPERTIES TIMEOUT 90)
+endforeach()
+if(WIN32)
+  add_test(NAME settings_old_1.0 COMMAND test_settings "${CMAKE_BINARY_DIR}/test_tmp" "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts" old 1.0)
+endif()
+# The test has its own clipboard, web and folder opening: it must not touch the real ones.
+set_source_files_properties(src/common/platform.cpp TARGET_DIRECTORY test_settings PROPERTIES COMPILE_DEFINITIONS "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,test_settings>:LG_TEST_SYSTEM>")
 foreach(v "1.0;panel" "1.25;panel" "2.0;panel" "1.0;nofont")
   list(GET v 0 sc)
   list(GET v 1 mode)
