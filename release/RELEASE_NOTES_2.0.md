@@ -12,6 +12,14 @@
 - Moving an outside camera no longer makes the city load again piece by piece: the lights around your aircraft are made for the whole round the camera can fly, so they stay as they are.
 - The Quality setting now sets how many far streets are drawn.
 
+**Same picture, much less work for X-Plane**
+- Lights that fall on the same pixel of your screen are drawn once, by one real lamp. Over Los Angeles that is 64 to 79 % fewer lights on screen on Ultra than earlier 2.0 test versions, with the same look; it follows your screen size and zoom.
+- Lights behind hills are not drawn. On the ground at an airport, lamps you cannot see are left out one by one.
+- Medium and Low are clearly lighter than High and still show real streets.
+- Fewer small freezes: nothing is changed while X-Plane loads scenery, and the work is spread over more frames.
+- With the camera still, LumenGrid writes no files and changes nothing. By day it costs next to nothing.
+- Uses less memory; saved lights of older versions are cleaned up.
+
 The saved lights are rebuilt once, so the first flight over each area loads slower. Settings and presets stay.
 
 **New settings window**

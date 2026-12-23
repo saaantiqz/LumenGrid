@@ -16,7 +16,8 @@
 
 | | Shot 1 | Shot 2 | Shot 3 |
 |---|---|---|---|
-| Lights on screen [C] | 737,358 | 616,080 | 537,744 |
+| Lights on screen [C] | 732,986 | 616,081 | 537,737 |
+| Hidden second copies [C] | 437,455 | 474,381 | 453,616 |
 | Light spots a 1080p screen can show apart (0.8 pixel) [C] | about 185,000 | about 243,000 | about 211,000 |
 
 1. **One file had to do for every camera place.** Each piece of the city was written for a circle of up to 15 km around the aircraft, and
@@ -36,12 +37,36 @@ Every far piece has two files:
 - **The lean file** has only what the camera needs now: the lamps of the wide file, in the strength they have there now. A lamp closer than
   0.8 pixel to a more important one gives its light to that one. Real lamps, real places; no grid, nothing moves.
 
-The lean file is good for places around the camera (3 % of the distance) and ahead along the flight path. When the camera leaves them,
+**How far ahead a file may be for.** The light of a city hangs on how many of its lamps are drawn, so a file must hold the lamps wanted
+for about where the camera is. A lean file made for "now" and used for 45 s of flight lost a quarter of the light over New York 9–16 km
+ahead; a file with the lamps for 60 s ahead was up to 1.6 times too bright. [C] So the way a file is for is shortened until the lamps
+wanted at both ends differ by no more than the old build allowed anyway (`same_look`), and the lamps are those for its middle.
+
+The lean file is good for places around the camera (3 % of the distance) and that far ahead along the flight path. When the camera leaves them,
 zooms in or swings around, the piece shows its wide file at once, and gets a new lean file when the camera is calm. So a fast swing looks
 like before.
 
 **Hills.** A worker works out the skyline seen from the camera: how high the ground reaches in 1,440 directions. A piece that is behind it as a whole
-is not shown, but stays loaded. When in doubt it counts as in sight.
+is not shown, but stays loaded. When in doubt it counts as in sight. It is looked at from the camera and from where it will be in 4 s,
+both 15–40 m higher than they are; a piece goes after 3 s and only with 20 m to spare, and is back at once. Ground squares without
+a height hide nothing. While the camera is slow (parked, taxiing, an outside view at rest) lean files also leave out single lamps that cannot
+be seen from any of five places around and above it (`HillCut`).
+
+**One strength.** A piece holds both strengths only while the glow is changing across it. The two far files are written with what each
+corner needs, so the glow follows the camera as before.
+
+**The tree.** Pieces are split until they are about a quarter of their distance in size, 430 m at the smallest. What is seen is loaded and shown
+first; what is behind the camera waits.
+
+**Lamp data.** 12 bytes a lamp in RAM instead of 16; no value lost.
+
+**While X-Plane loads scenery** (dataref `async_scenery_load_in_progress`) nothing is changed unless somebody would miss it, and after a call
+that blocked for 20 ms or more nothing for 2 s. That these freezes come from scenery loading is likely, not proven: the log now counts them.
+
+**Work per frame.** At most 200 new files asked for, 24 files being loaded, and X-Plane calls for 2.5 ms (4 ms while pieces on screen wait).
+Tiles with nothing to do are looked at every 4th frame. With the camera still there are no calls, no files and no memory taken.
+
+**Levels.** Ultra and High: a spot of 0.8 pixel. Medium 1.2, Low 1.6: clearly fewer lamps, still real ones on real streets.
 
 ### What each part was chosen over
 
@@ -50,7 +75,9 @@ is not shown, but stays loaded. When in doubt it counts as in sight.
 | Lights that share a pixel | (a) wider gaps for all: visible; (b) grid merging: gave rows and orbs before; (c) nested levels of detail like point clouds [R]: a lamp's strength cannot change without a new file; (d) one real lamp for each 0.8 pixel | (d): 61–75 % fewer [C], difference below a quarter-pixel turn |
 | Camera circle | (a) smaller circle: reloads the city; (b) only on-screen parts: tried before, lights popped in; (c) wide file as reserve | (c): nothing to wait for when the camera swings |
 | Second strength | (a) a value for each instance: X-Plane's cheap lights have none [R]; (b) both only where the glow changes | (b) |
-| Behind hills | (a) each lamp in the file: a new file for every climb; (b) whole pieces, by a skyline | (b): needs no files |
+| Behind hills | (a) each lamp in the file: a new file for every climb; (b) whole pieces, by a skyline; (c) both, (a) only at rest | (c): (b) needs no files; (a) took another half off on the ground, where it lasts |
+| Files in flight | (a) lean files with the lamps of both ends of the way: 1.5–1.7 times too bright; (b) lamps for now: too dark later; (c) lamps for the middle of a way as long as the look allows | (c) |
+| Files written again and again | (a) cached lean files for fixed places: many more lamps or many more files; (b) written when needed on a worker, twice as fast as before | (b) |
 | Lamps X-Plane also draws | (a) leave ours out; (b) keep | (b): X-Plane's look 0.45 times as bright as ours there (docs/07-far-look section 6), so without ours the city gets dimmer |
 
 Techniques read about before choosing [R, from summaries]: nested point-cloud levels (Potree), random simplification of fine detail that keeps
@@ -63,3 +90,51 @@ preload, far tiles, brightness changes, distance setting, day. The lean file nee
 it changes within the places it is for), late night (written for the state it is in; the wide file covers the switch), dusk groups and
 dissolves (each lamp keeps its group), brightness and colour settings (written again), zoom and screen size (pixel size is part of it),
 day (no instances).
+
+## 4. Result
+
+Lights on screen at rest, 1080p [C]. `look-2.0-keep` → now. Hidden second copies are 0 everywhere but at FL350.
+
+| Place | Ultra | High |
+|---|---|---|
+| Shot 1 | 732,986 → 151,366 (−79 %) | 548,557 → 134,760 (−75 %) |
+| Shot 2 | 616,081 → 223,487 (−64 %) | 446,303 → 198,453 (−56 %) |
+| Shot 3 | 537,737 → 186,802 (−65 %) | 415,389 → 172,031 (−59 %) |
+| Los Angeles, runway | 184,845 → 32,353 (−82 %) | |
+| Los Angeles, cockpit | 292,250 → 125,038 (−57 %) | 163,184 → 88,120 (−46 %) |
+| Passenger window | 83,124 → 36,863 (−56 %) | |
+| New York 600 / 3,050 m | 204,908 → 100,705 / 404,191 → 190,465 | |
+| Frankfurt 900 / 1,524 m | 166,933 → 54,001 / 257,597 → 90,604 | |
+| Paris 914 / 2,300 m | 298,664 → 151,059 / 389,152 → 180,111 | |
+| Germany FL350 | 117,558 → 76,110 (−35 %) | 52,573 → 48,516 (−8 %) |
+| Chicago FL350 | 162,409 → 118,728 (−27 %) | |
+
+Medium: 88,457 / 126,263 / 111,447 in the three shots (before 411,045 / 328,759 / 316,256). Low: 59,344 / 80,432 / 73,446 (277,643 / 218,389 / 216,800).
+
+The picture [C]: total light −0.3 to −2.9 %, half of all blocks of the picture within 1.3 of 255 levels, single pixels change about as much as when the
+camera turns by a quarter of a pixel (Los Angeles 5.0–6.0 levels against 4.1–4.3; elsewhere about that or less). The worst single block is 1.6–19.4 levels off.
+
+In flight [C]: New York 600 m 246,497 → 132,804, Los Angeles 2,500 m 319,878 → 178,855, cockpit along the coast 147,746 → 55,940. In fast
+swings the wide files are shown, so there it costs what it did.
+
+## 5. What was tried and dropped
+
+- Lamps X-Plane draws itself: leaving ours out there makes the city dimmer. Not done.
+- 1.5 pixels for Medium, 2.2 for Low: too much light lost. Lean files kept in the cache, or in levels that add up: see the table above.
+- No wide file as reserve: fast swings would wait for files.
+- Wide files that also hold the lamps for a minute ahead: too bright in flight.
+
+## 6. Numbers in the report before that were wrong
+
+| | Report | Counted |
+|---|---|---|
+| Hidden copies, three shots | 343,465 / 365,988 / 347,077 | 437,455 / 474,381 / 453,616 |
+| Lights behind hills | ~176,000 / ~66,000 / ~78,000 | 201,000 / 68,000 / 89,000 |
+| "The picture tool counts 26 % fewer lights" | unknown cause | its camera circle was around the camera, not the aircraft; fixed |
+| 7 ms worst frame | "our own code" | mostly 48 new instances in one frame: the limit for it did not work |
+
+## 7. Limits
+
+- Files in steady low flight over a dense city: 60–100 a second, as before (cockpit along the coast 8–19). They are written by a worker, not in the frame.
+  Fewer would need lamps chosen by X-Plane while it draws, which the public SDK cannot do for the cheap kind of light.
+- Not tested: VR, Mac and Linux in the simulator. What the new build does to the frame rate in X-Plane itself is an estimate until it is flown.
