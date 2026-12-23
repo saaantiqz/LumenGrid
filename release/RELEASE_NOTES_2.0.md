@@ -6,7 +6,7 @@
 - Highways have their lamps and can be followed without a break.
 - Brightness and colour change smoothly with distance, also where X-Plane's own lamps end.
 - Seen from high up, streets keep their glow over the whole city: it no longer stops at a line about 14 km away, also while the camera moves or zooms.
-- X-Plane's power lines no longer draw long dark lines through the far lights.
+- Lamps on hills stand exactly on the ground. Before, some hung several metres in the air or were hidden in the slope.
 - Main roads and highways are brighter than small streets far away, as in real life.
 - Lights no longer change in whole squares while you fly: the new ones come in lamp by lamp.
 - Moving an outside camera no longer makes the city load again piece by piece: the lights around your aircraft are made for the whole round the camera can fly, so they stay as they are.

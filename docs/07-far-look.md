@@ -139,9 +139,8 @@ part of it.
 (simHeaven's "aerials" and the road overlays): it draws their wires at least a pixel thick out to 20 km, and they cover the
 lights behind them. Our own rule leaves no such gaps: with every lamp drawn the picture tool showed none.
 
-Lights 5–24 km away are now drawn a little nearer the camera (`pull_for`), 35 m higher than the lamp and so in front of the
-wires, and that much smaller, so each one stays where it is on screen. Hills still hide them, except for their top 35 m.
-That X-Plane draws its wires before the lights (so that this helps) is likely, but only the sim can show it.
+Lights 5–24 km away were then drawn a little nearer the camera, in front of the wires. That failed in the sim and is gone:
+see section 12. The dark lines are X-Plane's own wires and can be seen again.
 
 ## 10. Lights that jump, tiles that lose and gain glow (2026-12-23)
 
@@ -242,3 +241,36 @@ further out. Flown again, the same swings at 3 km/s change 0.0 %, and up and dow
 Not known without the sim: how it looks, FPS, and how many files X-Plane really loads per frame (the stand-in finishes 8).
 The line "far files:" in Log.txt says which round is used, what was written again and why, and how many pieces had nothing
 to show.
+
+## 12. Lights that float and move with the camera (2026-12-23)
+
+Seen in the sim with the build of section 11: lights hung in the air and stood in front of buildings, and all of them moved a
+little up or down when the camera was shaken. Two causes.
+
+**Lights drawn nearer the camera** (section 9, against the dark lines of the wires). Up to 5 % of the way: a light 2 km away
+stood 100 m too close, in front of the building that should hide it. It only looked right from the exact place the plugin
+thought the camera was at, and X-Plane moves an outside camera after the plugin has read it: every light was one frame behind.
+Section 11 made it worse, because pieces next to the camera got it too. The flight test missed it, since it looked from where
+the plugin thought the camera was. It now looks from where the camera is one frame later, and measures metres from the real place:
+
+| town, share of lights | with it | now |
+|---|---|---|
+| 1,500 m up, 2 km/s: off by over half a pixel | 25 %, up to 4.0 px | 0, 0.00 px |
+| up and down, 0.8 to 5.8 km | 65 % on average, 99.5 % at worst, up to 6.9 px | 0, 0.00 px |
+| furthest piece from its real place | 1,057 m | 0 m |
+
+It is taken out altogether. No light is ever moved; a test checks that. The price: X-Plane's power lines draw their dark lines
+through far streets again.
+
+**Heights.** The ground was measured every 250 m (terrain probes) and lamps in between took the average. Against the triangles
+of X-Plane's ground mesh, Los Angeles:
+
+| lamps | over 2 m too high | over 5 m | over 2 m too low | highest 1 % |
+|---|---|---|---|---|
+| +33-119 (LAX, flat), 505,148 | 2.4 % | 0.6 % | 2.7 % | 3.7 m and more |
+| +34-119 (hills), 967,234 | 12.7 % | 5.2 % | 7.2 % | 12.4 m and more |
+| both, now | 0 | 0 | 0 | 0.0 m |
+
+The mesh was read anyway (water). Now its triangles give each lamp's height (`GroundMesh`): 0.15-0.3 s more per tile, in a
+worker, and no probes in the sim. Probes are left for a mesh that cannot be read. Saved tiles are read again once.
+Log.txt compares up to 200 lamps near the camera with X-Plane's own ground ("lamp heights against X-Plane's ground").
