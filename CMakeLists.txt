@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 # macOS: one universal plugin for Apple Silicon and Intel; X-Plane 12 needs macOS 12 or later anyway.
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "")
-project(LumenGrid VERSION 0.1.0 LANGUAGES CXX)
+project(LumenGrid VERSION 2.0.0 LANGUAGES CXX)
 
 # LumenGrid: full-range street lights for X-Plane 12. Built and optimized by Claude.
 

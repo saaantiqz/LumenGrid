@@ -44,7 +44,7 @@ int main(int argc, char** argv) {
     m.lights = page == 0 ? "1.2 million" : "2.1 million";
     m.draw_km = 180; m.load_km = 210;
     m.guard_fps = page == 0 ? 27 : 0;
-    m.news_title = "Version 1.3";
+    m.news_title = "Version 2.0";
     m.news_line = "New window, brighter horizon.";
     m.news_button = "What\xE2\x80\x99s new?";
     if (page == 1) { m.note = ui::Model::kDone; m.note_text = "Applied"; }

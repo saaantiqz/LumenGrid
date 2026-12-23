@@ -1,4 +1,4 @@
-# Draft: next version (number not chosen yet). Goes together with everything in RELEASE_NOTES_1.2.1.md
+# LumenGrid 2.0
 
 **Far cities, done again from scratch**
 - Every far light is now a real lamp on a real street. You see streets as lines with dark gaps between them, all the way out: small streets blend together first, then main roads, then highways.

@@ -15,7 +15,7 @@
 
 namespace lg::sim {
 
-// A lamp cache file (.lgc, format 2, or 1 from before 1.3: spike/tile_cache.cpp) read without checking its key: for looking at what a
+// A lamp cache file (.lgc, format 2, or 1 from before 2.0: spike/tile_cache.cpp) read without checking its key: for looking at what a
 // flight showed, whatever the settings were then.
 inline bool load_lgc(const std::string& path, int lat, int lon, std::vector<lamps::RoadLamp>& lamps_out, std::vector<float>& ground) {
     FILE* f = std::fopen(path.c_str(), "rb");

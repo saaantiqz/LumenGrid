@@ -312,7 +312,7 @@ int main(int argc, char** argv) {
         check(fake::log_text.find("the new windows do not work here") != std::string::npos, "the log says why");
         const std::string now_ = slurp(dir + "LumenGrid_prefs.txt");
         check(now_ == old, "settings are untouched: " + now_);
-        fake::menu("About LumenGrid 1.3"); fake::command("lumengrid/brightness_up"); frames(5);
+        fake::menu("About LumenGrid 2.0"); fake::command("lumengrid/brightness_up"); frames(5);
     } else {
         fake::menu("Settings and presets..."); frames(4);
         check(fake::windows_visible() == 1, "the settings window opens");
@@ -334,7 +334,7 @@ int main(int argc, char** argv) {
     XPluginDisable();
     XPluginStop();
     check(fake::live_textures() == 0, "no texture is left behind");
-    if (mode != "refused" && mode != "undrawn" && mode != "fresh") check(slurp(dir + "LumenGrid_window.txt").find("seen_version 1.3\n") != std::string::npos, "dismissed news are remembered");
+    if (mode != "refused" && mode != "undrawn" && mode != "fresh") check(slurp(dir + "LumenGrid_window.txt").find("seen_version 2.0\n") != std::string::npos, "dismissed news are remembered");
     spit((root / "log.txt").u8string(), fake::log_text);
     std::printf("%s: %d checks, %d failed\n", mode.c_str(), checks, fails);
     return fails ? 1 : 0;

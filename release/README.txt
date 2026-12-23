@@ -1,4 +1,4 @@
-LumenGrid 1.2.1
+LumenGrid 2.0
 Street lights for every city in X-Plane 12, from up close to the horizon.
 Built and optimized by Claude (Anthropic). Tested by saantiqz.
 
@@ -162,7 +162,7 @@ forum message. Presets don't change your FPS guard or airport list. Built
 in: "VR" (softer, smaller dots, 120 km, a bit less traffic and houses),
 "Classic orange sodium everywhere" and "Modern white LED everywhere".
 The window's own place and size are kept in LumenGrid_window.txt.
-Defaults (1.2): brightness 80 %, traffic 70 %, house lights 70 %, roads
+Defaults: brightness 80 %, traffic 70 %, house lights 70 %, roads
 between towns by region. Pick "Default" in the presets to get them back.
 
 IF THE SETTINGS WINDOW DOES NOT OPEN

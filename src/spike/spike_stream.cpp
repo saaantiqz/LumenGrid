@@ -78,7 +78,7 @@ using namespace spike;  // distance constants (stream_logic.h)
 namespace {
 
 // ---- configuration ------------------------------------------------------------------------------
-constexpr const char* kVersion = "1.3";
+constexpr const char* kVersion = "2.0";
 // What a piece shows by its distance: near (every lamp; X-Plane draws its own cars, buildings and lamps up close),
 // middle (every lamp, cars and buildings too), far (spike::far_lights: the lamps this view needs).
 constexpr int kNumBands = 3, kFarBand = 2;
