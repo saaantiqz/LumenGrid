@@ -5,7 +5,7 @@
 - No more grids, wavy columns, layers or big dots.
 - Highways have their lamps and can be followed without a break.
 - Brightness and colour change smoothly with distance, also where X-Plane's own lamps end.
-- Seen from high up, streets keep their glow over the whole city: it no longer stops at a line about 14 km away.
+- Seen from high up, streets keep their glow over the whole city: it no longer stops at a line about 14 km away, also while the camera moves or zooms.
 - X-Plane's power lines no longer draw long dark lines through the far lights.
 - Main roads and highways are brighter than small streets far away, as in real life.
 - Lights no longer change in whole squares while you fly: the new ones come in lamp by lamp.

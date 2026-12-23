@@ -130,17 +130,7 @@ from the lamps (heights 11,470 m, 8,247 m and 1,514 m; the log says 11,292, 8,22
 - That fits the light X-Plane's lamps throw **on the ground**, which ends closer than the lamps themselves (21 km, docs/06).
   It is concluded from these measurements, not from X-Plane's documentation.
 
-`glow()` in `far_look.cpp` gives side-street lamps that light where it ends (main roads 45 % and motorways 35 % of it, so
-they stay the brighter ones). Light per lamp in the 8 km view, 16 km before = 1:
-
-| km | sim before | model before | model now |
-|---|---|---|---|
-| 12 | 2.9 | 3.2 | 3.4 |
-| 13 | 2.2 | 2.3 | 3.4 |
-| 14 | 1.6 | 1.3 | 3.3 |
-| 15 | 1.1 | 1.0 | 3.0 |
-| 18 | 1.0 | 1.0 | 2.6 |
-| 25 | 0.8 | 0.8 | 1.7 |
+The first answer (one fixed glow from 12 to 15 km, written into the files) failed in the sim: see section 10.
 
 At 5,000 ft a side street lost two thirds of its light between 3 and 7 km. Up to 1.5 x the light from 8.5 km on makes up for
 part of it.
@@ -153,12 +143,48 @@ Lights 5–24 km away are now drawn a little nearer the camera (`pull_for`), 35 
 wires, and that much smaller, so each one stays where it is on screen. Hills still hide them, except for their top 35 m.
 That X-Plane draws its wires before the lights (so that this helps) is likely, but only the sim can show it.
 
-**Cost.** Lights in view and held are the same as before in all three views. Files written again in simulated flights:
+## 10. Lights that jump, tiles that lose and gain glow (2026-12-23)
 
-| | before | now |
+Seen in the sim with that first answer, with an outside camera moving fast and a wider view (four screenshots). The checks
+before it had only flown straight on, with one field of view. `tests/test_flight.cpp` now flies the whole plugin in real
+time in a stand-in for X-Plane, over a made-up town (a ctest) or over Los Angeles from a real installation, and compares
+every frame with where each piece should be and how bright. It shows the same faults in that build:
+
+| Los Angeles, share of lights | first build | now |
 |---|---|---|
-| 5,000 ft, 130 m/s | 24.7 /s | 25.3 /s |
-| 27,000 ft, 230 m/s | 24.3 /s | 27.0 /s |
-| 37,000 ft, 235 m/s | 18.8 /s | 22.5 /s |
+| over half a pixel out of place, camera at 9 km/s, worst frame | 29 %, up to 10 px | 0, up to 0.13 px |
+| the same, 1,500 m up at 2 km/s | 18 %, up to 39 px | 0, up to 0.16 px |
+| glow wrong by over 1.35 x, camera at 3 / 9 km/s, average | 10 % / 19 % | 0 % / 1 % |
+| the same, up and down between 4 and 13 km | 17 % | 10 % |
+| the same, 1,500 m up at 2 km/s | 53 % | 9 % |
 
-Pieces moved to follow the camera: 300 per second at 5,000 ft, 20–45 higher up. X-Plane's log gives 1 µs for such a call.
+(The first build was flown at 30 frames per second, the new one at 20, which is harder. Right after a jump of the camera by
+kilometres it takes 2-4 s until all is right again; that is not in the table.)
+
+**Jumping.** Lights drawn in front of the wires have to follow the camera. Only 40 pieces a frame did, none of those fading.
+Now all of them do in the same frame (`tick_follow`), about 1 us each.
+
+**Where the line is.** In a picture with a view 83 degrees wide the ground light is half gone at 12.35 km, against 14.0 and
+13.5 km at 72 and 73 degrees. `ground_light_mid()` goes with the square root of the zoom: a fit to three pictures, not a
+rule from X-Plane.
+
+**How strong.** Lamps made 7 x stronger came out 1.7 x brighter than the usual power of 0.55 says, so there was a dim ring
+and then streets that were too bright. `cd_for()` uses what was measured. Light per lamp in the picture tool, near side = 1:
+
+| km (83 degrees, 7,650 m) | sim, first build | no glow | now |
+|---|---|---|---|
+| 10 | 1.06 | 0.96 | 0.96 |
+| 12 | 0.71 | 0.72 | 0.96 |
+| 13 | 0.84 | 0.47 | 0.87 |
+| 14.5 | 1.64 | 0.42 | 0.82 |
+| 18 | 1.26 | 0.41 | 0.70 |
+
+**Glow that follows the camera.** Files cannot be written as fast as an outside camera moves. Pieces near the line hold each
+street lamp in two strengths, one of them hidden; four values per piece (`lumengrid/glow0-3`, one per corner) say how many
+show the far one. They are worked out for the camera of every frame, so neighbours agree. They also make up for a file
+written for another height. A file that is too wrong for that is written again at once and loaded before anything that is
+not on screen, and a piece that waited unseen is brought up to date before it takes over.
+
+**Cost.** The number of lights drawn stays the same. About 390,000 of 850,000 lamps held near Los Angeles are stored twice; whether hidden
+copies cost X-Plane anything is not known outside the sim. The plugin itself takes 0.4-1 ms a frame in cruise and up to
+1.5 ms (worst frame 4) with a camera at 2-9 km/s. A narrower zone (a fifth fewer copies) was tried and made the glow lag.

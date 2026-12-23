@@ -96,6 +96,7 @@ as orange and 835 as white. So the road turns white and disappears.
 - In F-off X-Plane's lamps end on a **circle about 21 km around the camera** (20.9–21.3 km in the middle of the
   picture, 19–21 km on the left). Lit pixels fall from 40 % at 18–20 km to 1.4 % at 22–24 km.
 - The circle moved with the aircraft and did not change with zoom (51° in F, 100° in F-off).
+  The light on the ground is another matter: it ends closer, and a wide view ends it sooner (docs/07 section 10).
 - The lamp objects themselves say 750 m (`ATTR_LOD 0 750`). X-Plane's docs say it
   [may draw lights farther than that](https://developer.x-plane.com/article/lighting-level-of-detail/).
 - **What decides the 21 km: not solved.** The drawing-range slider sets a factor of 5 / 3.375 / 2.25 / 1.5 / 1, so it
