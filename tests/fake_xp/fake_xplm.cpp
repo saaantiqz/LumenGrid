@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
+#include "fake_xp/fake_xplm.h"
+
+#include <XPLMDataAccess.h>
+#include <XPLMDisplay.h>
+#include <XPLMGraphics.h>
+#include <XPLMMenus.h>
+#include <XPLMPlugin.h>
+#include <XPLMProcessing.h>
+#include <XPLMUtilities.h>
+#include <XPStandardWidgets.h>
+#include <XPWidgets.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <set>
+
+#include "ui/gl_min.h"
+#include "ui/panel_api.h"
+
+namespace fake {
+Config cfg;
+int errors = 0, draw_calls = 0, vertices = 0;
+namespace {
+struct Win { XPLMCreateWindow_t p; int content = 0; };
+std::vector<Win*> g_wins;  // back to front
+std::vector<uint8_t> g_fb;
+int W = 0, H = 0, g_cycle = 1, g_mx = -1, g_my = -1;
+Win* g_grab = nullptr;
+enum { kNone, kPanel, kGl } g_drawing = kNone;
+void bad(const char* s) { ++errors; std::printf("MISUSE: %s\n", s); }
+
+// ---- Panel Graphics in software ----
+struct Xf { float a = 1, d = 1, x = 0, y = 0; };
+std::vector<Xf> g_xf{Xf{}};
+struct Tex { int w, h; std::vector<uint8_t> px; };
+std::set<Tex*> g_tex;
+void push() { if (g_drawing != kPanel) bad("TransformPush outside a panel draw callback"); g_xf.push_back(g_xf.back()); }
+void pop() { if (g_xf.size() < 2) bad("TransformPop without push"); else g_xf.pop_back(); }
+void translate(float dx, float dy) { Xf& t = g_xf.back(); t.x += t.a * dx; t.y += t.d * dy; }
+void scale(float sx, float sy) { Xf& t = g_xf.back(); t.a *= sx; t.d *= sy; }
+void* tex_make(const unsigned char* p, int w, int h) { Tex* t = new Tex{w, h, {p, p + (size_t)w * h * 4}}; g_tex.insert(t); return t; }
+void tex_drop(void* p) { if (!g_tex.erase((Tex*)p)) bad("DestroyTexture with an unknown texture"); else delete (Tex*)p; }
+
+struct V { double x, y; float u, v; float c[4]; };
+void sample(const Tex& t, float u, float v, float* o) {
+    const float x = u * t.w - 0.5f, y = v * t.h - 0.5f;
+    const int x0 = (int)std::floor(x), y0 = (int)std::floor(y);
+    const float fx = x - x0, fy = y - y0;
+    for (int k = 0; k < 4; ++k) {
+        auto at = [&](int i, int j) { return (float)t.px[((size_t)std::clamp(j, 0, t.h - 1) * t.w + std::clamp(i, 0, t.w - 1)) * 4 + k]; };
+        o[k] = ((at(x0, y0) * (1 - fx) + at(x0 + 1, y0) * fx) * (1 - fy) + (at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx) * fy) / 255.0f;
+    }
+}
+// One triangle with a graphics card's fill rule (shared edges are drawn once), clip rectangle in pixels.
+void tri(V a, V b, V c, const Tex& t, int cx0, int cy0, int cx1, int cy1) {
+    auto fix = [](double v) { return (int64_t)std::llround(v * 256); };
+    int64_t X[3] = {fix(a.x), fix(b.x), fix(c.x)}, Y[3] = {fix(a.y), fix(b.y), fix(c.y)};
+    int64_t area = (X[1] - X[0]) * (Y[2] - Y[0]) - (Y[1] - Y[0]) * (X[2] - X[0]);
+    if (!area) return;
+    if (area < 0) { std::swap(b, c); std::swap(X[1], X[2]); std::swap(Y[1], Y[2]); area = -area; }
+    const int x0 = std::max<int>(cx0, (int)(std::min({X[0], X[1], X[2]}) >> 8)), x1 = std::min<int>(cx1, (int)(std::max({X[0], X[1], X[2]}) >> 8) + 1);
+    const int y0 = std::max<int>(cy0, (int)(std::min({Y[0], Y[1], Y[2]}) >> 8)), y1 = std::min<int>(cy1, (int)(std::max({Y[0], Y[1], Y[2]}) >> 8) + 1);
+    const V* v[3] = {&a, &b, &c};
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            const int64_t px = x * 256 + 128, py = y * 256 + 128;
+            double w[3];
+            bool in = true;
+            for (int i = 0; i < 3 && in; ++i) {  // weight of corner i from the edge across it
+                const int j = (i + 1) % 3, k = (i + 2) % 3;
+                const int64_t dx = X[k] - X[j], dy = Y[k] - Y[j], e = dx * (py - Y[j]) - dy * (px - X[j]);
+                in = e > 0 || (e == 0 && (dy < 0 || (dy == 0 && dx > 0)));
+                w[i] = (double)e / area;
+            }
+            if (!in) continue;
+            float u = 0, tv = 0, col[4] = {}, s[4];
+            for (int i = 0; i < 3; ++i) {
+                u += (float)w[i] * v[i]->u; tv += (float)w[i] * v[i]->v;
+                for (int k = 0; k < 4; ++k) col[k] += (float)w[i] * v[i]->c[k];
+            }
+            sample(t, u, tv, s);
+            const float al = col[3] * s[3];
+            uint8_t* d = &g_fb[((size_t)y * W + x) * 4];
+            for (int k = 0; k < 3; ++k) d[k] = (uint8_t)std::lround(std::clamp((col[k] * s[k] * al + d[k] / 255.0f * (1 - al)) * 255.0f, 0.0f, 255.0f));
+        }
+}
+void draw(const ui::PanelMesh* m, int n, const ui::PanelDrawCall* dc) {
+    if (g_drawing != kPanel) { bad("DrawCalls outside a panel draw callback"); return; }
+    const Xf xf = g_xf.back();
+    vertices += m->vertex_count;
+    auto to = [&](float x, float y, double& ox, double& oy) { ox = (xf.x + (double)xf.a * x) * cfg.scale; oy = H - (xf.y + (double)xf.d * y) * cfg.scale; };
+    for (int i = 0; i < n; ++i) {
+        const ui::PanelDrawCall& c = dc[i];
+        ++draw_calls;
+        if (!g_tex.count((Tex*)c.tex_ref)) { bad("draw call with an unknown texture"); continue; }
+        if (c.element_count % 3 || c.idx_offset + c.element_count > m->index_count) { bad("draw call with wrong indices"); continue; }
+        double ax, ay, bx, by;
+        to(c.scissors[0], c.scissors[1], ax, ay); to(c.scissors[2], c.scissors[3], bx, by);
+        const int x0 = std::clamp((int)std::lround(std::min(ax, bx)), 0, W), x1 = std::clamp((int)std::lround(std::max(ax, bx)), 0, W);
+        const int y0 = std::clamp((int)std::lround(std::min(ay, by)), 0, H), y1 = std::clamp((int)std::lround(std::max(ay, by)), 0, H);
+        for (int e = 0; e < c.element_count; e += 3) {
+            V v[3];
+            for (int k = 0; k < 3; ++k) {
+                const int idx = m->indices[c.idx_offset + e + k] + c.vtx_offset;
+                if (idx >= m->vertex_count) { bad("index past the vertices"); return; }
+                const float* p = m->vertices + idx * 5;
+                to(p[0], p[1], v[k].x, v[k].y);
+                v[k].u = p[2]; v[k].v = p[3];
+                uint8_t cc[4];
+                std::memcpy(cc, p + 4, 4);
+                for (int q = 0; q < 4; ++q) v[k].c[q] = cc[q] / 255.0f;
+            }
+            tri(v[0], v[1], v[2], *(const Tex*)c.tex_ref, x0, y0, x1, y1);
+        }
+    }
+}
+
+// ---- OpenGL (Windows): a hidden window, drawing into a texture of the screen's size ----
+bool g_gl = false;
+#if defined(_WIN32)
+bool gl_begin() {
+    HWND h = CreateWindowA("STATIC", "fake", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
+    HDC dc = GetDC(h);
+    using namespace ui::gl;
+    LoadLibraryA("opengl32.dll");
+    HMODULE m = GetModuleHandleA("opengl32.dll");
+    PIXELFORMATDESCRIPTOR pf{};
+    pf.nSize = sizeof pf; pf.nVersion = 1; pf.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL; pf.cColorBits = 32;
+    SetPixelFormat(dc, ChoosePixelFormat(dc, &pf), &pf);
+    auto make = (HGLRC(WINAPI*)(HDC))(void*)GetProcAddress(m, "wglCreateContext");
+    auto cur = (BOOL(WINAPI*)(HDC, HGLRC))(void*)GetProcAddress(m, "wglMakeCurrent");
+    auto ext = (PROC(WINAPI*)(LPCSTR))(void*)GetProcAddress(m, "wglGetProcAddress");
+    HGLRC rc = make ? make(dc) : nullptr;
+    if (!rc || !cur(dc, rc) || !load()) return false;
+    auto gen = (void(__stdcall*)(int, unsigned*))(void*)ext("glGenFramebuffers");
+    auto bind = (void(__stdcall*)(unsigned, unsigned))(void*)ext("glBindFramebuffer");
+    auto att = (void(__stdcall*)(unsigned, unsigned, unsigned, unsigned, int))(void*)ext("glFramebufferTexture2D");
+    if (!gen || !bind || !att) return false;
+    int tex = 0;
+    unsigned fbo = 0;
+    XPLMGenerateTextureNumbers(&tex, 1);
+    XPLMBindTexture2d(tex, 0);
+    TexParameteri(TEXTURE_2D, MIN_FILTER, LINEAR);
+    TexImage2D(TEXTURE_2D, 0, RGBA, W, H, 0, RGBA, UBYTE, nullptr);
+    gen(1, &fbo); bind(0x8D40, fbo); att(0x8D40, 0x8CE0, TEXTURE_2D, (unsigned)tex, 0);
+    return true;
+}
+template <class F> F glf(const char* n) { return (F)(void*)GetProcAddress(GetModuleHandleA("opengl32.dll"), n); }
+void gl_ready() {
+    using namespace ui::gl;
+    glf<void(__stdcall*)(int, int, int, int)>("glViewport")(0, 0, W, H);
+    MatrixMode(0x1701);
+    glf<void(__stdcall*)()>("glLoadIdentity")();
+    glf<void(__stdcall*)(double, double, double, double, double, double)>("glOrtho")(0, cfg.w, cfg.gl_flipped ? cfg.h : 0, cfg.gl_flipped ? 0 : cfg.h, -1, 1);
+    MatrixMode(MODELVIEW);
+    glf<void(__stdcall*)()>("glLoadIdentity")();
+    if (cfg.gl_flipped) Enable(CULL_FACE); else Disable(CULL_FACE);
+}
+void gl_copy(bool to_gl) {  // between our picture (top row first) and OpenGL's
+    std::vector<uint8_t> t(g_fb.size());
+    auto flip = [&](const uint8_t* s, uint8_t* d) { for (int y = 0; y < H; ++y) std::memcpy(d + (size_t)y * W * 4, s + (size_t)(cfg.gl_flipped ? y : H - 1 - y) * W * 4, (size_t)W * 4); };
+    using namespace ui::gl;
+    if (to_gl) {
+        flip(g_fb.data(), t.data());
+        PixelStorei(UNPACK_ALIGNMENT, 4);
+        glf<void(__stdcall*)(unsigned, int, int, int, int, int, unsigned, unsigned, const void*)>("glTexSubImage2D")(TEXTURE_2D, 0, 0, 0, W, H, RGBA, UBYTE, t.data());
+    } else {
+        glf<void(__stdcall*)(int, int, int, int, unsigned, unsigned, void*)>("glReadPixels")(0, 0, W, H, RGBA, UBYTE, t.data());
+        flip(t.data(), g_fb.data());
+        for (size_t i = 3; i < g_fb.size(); i += 4) g_fb[i] = 255;
+    }
+}
+int g_screen_tex = 1;
+#else
+bool gl_begin() { return false; }
+void gl_ready() {}
+void gl_copy(bool) {}
+int g_screen_tex = 0;
+#endif
+
+struct Loop { XPLMCreateFlightLoop_t p; bool on = false; };
+std::vector<Loop*> g_loops;
+struct Item { XPLMMenuHandler_f f; void* mref; void* ref; std::string name; };
+std::vector<Item> g_items;
+XPLMMenuHandler_f g_handler = nullptr;
+
+Win* under(int x, int y) {
+    for (size_t i = g_wins.size(); i-- > 0;) {
+        Win* w = g_wins[i];
+        if (w->p.visible && x >= w->p.left && x < w->p.right && y <= w->p.top && y > w->p.bottom) return w;
+    }
+    return nullptr;
+}
+}  // namespace
+
+bool begin() {
+    W = (int)std::lround(cfg.w * cfg.scale); H = (int)std::lround(cfg.h * cfg.scale);
+    g_fb.assign((size_t)W * H * 4, 255);
+    g_gl = gl_begin();
+    return true;
+}
+void mouse(int x, int y) { g_mx = x; g_my = y; }
+void button(bool down) {
+    Win* w = down ? under(g_mx, g_my) : g_grab;
+    g_grab = down ? w : nullptr;
+    if (w) w->p.handleMouseClickFunc(w, g_mx, g_my, down ? xplm_MouseDown : xplm_MouseUp, w->p.refcon);
+}
+void wheel(int clicks) { if (Win* w = under(g_mx, g_my)) w->p.handleMouseWheelFunc(w, g_mx, g_my, 0, clicks, w->p.refcon); }
+void frame() {
+    ++g_cycle;
+    draw_calls = vertices = 0;
+    for (size_t i = 0; i < g_loops.size(); ++i) {
+        Loop* l = g_loops[i];
+        if (l->on) l->on = l->p.callbackFunc(0.02f, 0.02f, g_cycle, l->p.refcon) != 0;
+    }
+    if (g_grab) g_grab->p.handleMouseClickFunc(g_grab, g_mx, g_my, xplm_MouseDrag, g_grab->p.refcon);
+    else if (Win* w = under(g_mx, g_my)) w->p.handleCursorFunc(w, g_mx, g_my, w->p.refcon);
+    for (int y = 0; y < H; ++y)  // something like a night sky and ground behind the windows
+        for (int x = 0; x < W; ++x) {
+            uint8_t* p = &g_fb[((size_t)y * W + x) * 4];
+            const int g = y < H / 2 ? 40 + 50 * y / H : 90;
+            p[0] = (uint8_t)(g * 7 / 10); p[1] = (uint8_t)(g * 8 / 10); p[2] = (uint8_t)g; p[3] = 255;
+        }
+    const std::vector<Win*> order = g_wins;
+    for (Win* w : order) {
+        if (!w->p.visible) continue;
+        if (w->content == ui::kContentPanelGraphics) {
+            g_drawing = kPanel;
+            w->p.drawWindowFunc(w, w->p.refcon);
+            if (g_xf.size() != 1) { bad("TransformPush without pop"); g_xf.resize(1); }
+        } else if (g_gl) {
+            g_drawing = kGl;
+            XPLMBindTexture2d(g_screen_tex, 0);
+            gl_copy(true);
+            gl_ready();
+            w->p.drawWindowFunc(w, w->p.refcon);
+            ui::gl::Disable(ui::gl::SCISSOR_TEST);
+            if (const unsigned e = ui::gl::GetError()) { char b[64]; std::snprintf(b, sizeof b, "OpenGL error 0x%X", e); bad(b); }
+            gl_copy(false);
+        }
+        g_drawing = kNone;
+    }
+}
+bool menu(const char* item) {
+    for (Item& i : g_items)
+        if (i.name == item) { i.f(i.mref, i.ref); return true; }
+    return false;
+}
+std::vector<uint8_t> shot(int& w, int& h) { w = W; h = H; return g_fb; }
+int windows_visible() { return (int)std::count_if(g_wins.begin(), g_wins.end(), [](Win* w) { return w->p.visible; }); }
+int live_textures() { return (int)g_tex.size(); }
+}  // namespace fake
+
+using namespace fake;
+
+// ---- the X-Plane calls ---------------------------------------------------------------------------------
+void XPLMDebugString(const char* s) { std::fputs(s, stdout); }
+void XPLMGetVersions(int* xp, int* sdk, XPLMHostApplicationID* host) { *xp = 12441; *sdk = cfg.sdk; *host = xplm_Host_XPlane; }
+void XPLMGetSystemPath(char* p) { std::strcpy(p, cfg.system_path.c_str()); }
+void XPLMEnableFeature(const char*, int) {}
+void* XPLMFindSymbol(const char* n) {
+    if (!cfg.panel_graphics) return nullptr;
+    static const std::map<std::string, void*> k = {
+        {"XPLMTransformPush", (void*)push}, {"XPLMTransformPop", (void*)pop}, {"XPLMTransformTranslate", (void*)translate}, {"XPLMTransformScale", (void*)scale},
+        {"XPLMCreateTexture", (void*)tex_make}, {"XPLMDestroyTexture", (void*)tex_drop}, {"XPLMDrawCalls", (void*)draw}};
+    auto it = k.find(n);
+    return it == k.end() ? nullptr : it->second;
+}
+XPLMPluginID XPLMGetMyID(void) { return 1; }
+void XPLMGetPluginInfo(XPLMPluginID, char* name, char* path, char*, char*) {
+    if (name) std::strcpy(name, "test");
+    if (path) std::strcpy(path, cfg.plugin_path.c_str());
+}
+
+enum { kScale = 1, kBuild, kMv, kPr, kVp };
+XPLMDataRef XPLMFindDataRef(const char* n) {
+    static const std::map<std::string, intptr_t> k = {{"sim/graphics/misc/user_interface_scale", kScale}, {"sim/version/xplane_internal_version", kBuild},
+        {"sim/graphics/view/modelview_matrix", kMv}, {"sim/graphics/view/projection_matrix", kPr}, {"sim/graphics/view/viewport", kVp}};
+    auto it = k.find(n);
+    if (it == k.end()) std::printf("unknown dataref %s\n", n);
+    return it == k.end() ? nullptr : (XPLMDataRef)it->second;
+}
+float XPLMGetDataf(XPLMDataRef r) { return (intptr_t)r == kScale ? cfg.scale : 0; }
+int XPLMGetDatai(XPLMDataRef r) { return (intptr_t)r == kBuild ? cfg.build : 0; }
+int XPLMGetDatavf(XPLMDataRef r, float* o, int, int n) {
+    const float s = cfg.gl_flipped ? -1.0f : 1.0f;
+    const float id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, pr[16] = {2.0f / cfg.w, 0, 0, 0, 0, s * 2.0f / cfg.h, 0, 0, 0, 0, -1, 0, -1, -s, 0, 1};
+    std::memcpy(o, (intptr_t)r == kMv ? id : pr, sizeof(float) * n);
+    return n;
+}
+int XPLMGetDatavi(XPLMDataRef, int* o, int, int n) { const int v[4] = {0, 0, W, H}; std::memcpy(o, v, sizeof(int) * n); return n; }
+
+XPLMWindowID XPLMCreateWindowEx(XPLMCreateWindow_t* p) {
+    Win* w = new Win;
+    if (p->structSize == (int)sizeof(ui::CreateWindow440) && cfg.sdk >= 440) w->content = ((ui::CreateWindow440*)p)->content_type;
+    else if (p->structSize != (int)sizeof(XPLMCreateWindow_t)) { bad("XPLMCreateWindowEx: wrong structSize"); delete w; return nullptr; }
+    w->p = *p;
+    g_wins.push_back(w);
+    return w;
+}
+void XPLMDestroyWindow(XPLMWindowID id) { g_wins.erase(std::remove(g_wins.begin(), g_wins.end(), (Win*)id), g_wins.end()); if (g_grab == id) g_grab = nullptr; delete (Win*)id; }
+void XPLMSetWindowTitle(XPLMWindowID, const char*) {}
+void XPLMSetWindowPositioningMode(XPLMWindowID, XPLMWindowPositioningMode, int) {}
+void XPLMGetWindowGeometry(XPLMWindowID id, int* l, int* t, int* r, int* b) { auto& p = ((Win*)id)->p; *l = p.left; *t = p.top; *r = p.right; *b = p.bottom; }
+void XPLMSetWindowGeometry(XPLMWindowID id, int l, int t, int r, int b) { auto& p = ((Win*)id)->p; p.left = l; p.top = t; p.right = r; p.bottom = b; }
+int XPLMGetWindowIsVisible(XPLMWindowID id) { return ((Win*)id)->p.visible; }
+void XPLMSetWindowIsVisible(XPLMWindowID id, int v) { ((Win*)id)->p.visible = v; }
+int XPLMWindowIsInVR(XPLMWindowID) { return 0; }
+void XPLMBringWindowToFront(XPLMWindowID id) { auto it = std::find(g_wins.begin(), g_wins.end(), (Win*)id); if (it != g_wins.end()) std::rotate(it, it + 1, g_wins.end()); }
+void XPLMGetScreenBoundsGlobal(int* l, int* t, int* r, int* b) { *l = 0; *b = 0; *r = cfg.w; *t = cfg.h; }
+void XPLMGetMouseLocationGlobal(int* x, int* y) { *x = g_mx; *y = g_my; }
+
+int XPLMGetCycleNumber(void) { return g_cycle; }
+XPLMFlightLoopID XPLMCreateFlightLoop(XPLMCreateFlightLoop_t* p) { g_loops.push_back(new Loop{*p}); return g_loops.back(); }
+void XPLMDestroyFlightLoop(XPLMFlightLoopID id) { g_loops.erase(std::remove(g_loops.begin(), g_loops.end(), (Loop*)id), g_loops.end()); delete (Loop*)id; }
+void XPLMScheduleFlightLoop(XPLMFlightLoopID id, float t, int) { ((Loop*)id)->on = t != 0; }
+
+XPLMMenuID XPLMFindPluginsMenu(void) { return (XPLMMenuID)1; }
+XPLMMenuID XPLMCreateMenu(const char*, XPLMMenuID, int, XPLMMenuHandler_f h, void*) { g_handler = h; return (XPLMMenuID)2; }
+int XPLMAppendMenuItem(XPLMMenuID m, const char* n, void* ref, int) { if (m == (XPLMMenuID)2) g_items.push_back({g_handler, nullptr, ref, n}); return 0; }
+void XPLMDestroyMenu(XPLMMenuID) { g_items.clear(); }
+
+void XPLMDrawString(float*, int, int, const char*, int*, XPLMFontID) { if (g_drawing == kPanel) bad("XPLMDrawString in a Panel Graphics window"); }
+void XPLMSetGraphicsState(int, int tex, int, int, int blend, int depth, int) {
+    if (g_drawing == kPanel) { bad("XPLMSetGraphicsState in a Panel Graphics window"); return; }
+    if (!g_gl) return;
+    using namespace ui::gl;
+    if (tex) Enable(TEXTURE_2D); else Disable(TEXTURE_2D);
+    if (blend) Enable(BLEND); else Disable(BLEND);
+    if (depth) Enable(DEPTH_TEST); else Disable(DEPTH_TEST);
+    if (BlendFuncSeparate) BlendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA);
+}
+#if defined(_WIN32)
+void XPLMGenerateTextureNumbers(int* id, int n) { ((void(__stdcall*)(int, int*))(void*)GetProcAddress(GetModuleHandleA("opengl32.dll"), "glGenTextures"))(n, id); }
+void XPLMBindTexture2d(int id, int) { ((void(__stdcall*)(unsigned, int))(void*)GetProcAddress(GetModuleHandleA("opengl32.dll"), "glBindTexture"))(0x0DE1, id); }
+#else
+void XPLMGenerateTextureNumbers(int* id, int n) { for (int i = 0; i < n; ++i) id[i] = i + 1; }
+void XPLMBindTexture2d(int, int) {}
+#endif
+
+// Widgets: only so the test plugin links; nothing is drawn.
+XPWidgetID XPCreateWidget(int, int, int, int, int, const char*, int, XPWidgetID, XPWidgetClass) { return (XPWidgetID)1; }
+XPWidgetID XPCreateCustomWidget(int, int, int, int, int, const char*, int, XPWidgetID, XPWidgetFunc_t) { return (XPWidgetID)1; }
+void XPDestroyWidget(XPWidgetID, int) {}
+void XPAddWidgetCallback(XPWidgetID, XPWidgetFunc_t) {}
+void XPSetWidgetProperty(XPWidgetID, XPWidgetPropertyID, intptr_t) {}
+void XPGetWidgetGeometry(XPWidgetID, int* l, int* t, int* r, int* b) { *l = *t = *r = *b = 0; }
+void XPShowWidget(XPWidgetID) {}
+void XPHideWidget(XPWidgetID) {}
