@@ -23,7 +23,7 @@ struct AirportIndex {
 
     static int key(int lat, int lon) { return (lat + 90) * 360 + (lon + 180); }
     // Adds one apt.dat. Airports already added (by an earlier, higher-priority file) are skipped.
-    bool add_file(const std::string& path, std::unordered_map<std::string, bool>& seen);
+    bool add_file(const std::string& path, std::unordered_map<std::string, bool>& seen, size_t block_bytes = 8u << 20);
     void add_text(const std::string& text, std::unordered_map<std::string, bool>& seen);
     // Marks airport cells (1) in an n x n grid over tile (lat, lon); cell row j is latitude lat + (j + 0.5) / n.
     void mask(int lat, int lon, int n, std::vector<uint8_t>& cell) const;

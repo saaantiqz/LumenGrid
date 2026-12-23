@@ -721,7 +721,7 @@ void worker_main(int id) {
             for (const auto& f : files) h = spike::fnv1a(spike::file_sig(f) + "\n", h);
             g_apt_fp = hex64(h);
         }
-        const std::string akey = std::string("LumenGrid airports 1|") + kVersion + "|" + g_apt_fp;
+        const std::string akey = std::string("LumenGrid airports 2|") + kVersion + "|" + g_apt_fp;
         const bool acached = g_airports.load(g_cache_dir + "airports.lga", akey);
         if (!acached) {
             for (auto& f : files) g_airports.add_file(f, seen);

@@ -349,6 +349,35 @@ int main(int argc, char** argv) {
                     "1 0 0 0 HELI h\n130 b\n111 41.0 -74.0\n111 41.0 -73.98\n113 41.02 -73.98\n", seen2);
         CHECK(std::fabs(a2.centers["DATM"].lat - 40.5) < 1e-9 && std::fabs(a2.centers["DATM"].lon + 73.5) < 1e-9);
         CHECK(std::fabs(a2.centers["HELI"].lat - 41.01) < 1e-9);  // boundary only
+        {  // read from a file in blocks of any size: the same as in one go (1.2 lost the airport at each block edge)
+            const std::string txt = "I\r\n1200 Generated\r\n\r\n1 100 0 0 DATM x\r\n1302 datum_lat 40.5\r\n1302 datum_lon -73.5\r\n"
+                "100 45.00 1 0 0.25 0 2 0 09 40.000 -73.000 0 0 3 0 0 0 27 40.000 -72.960 0 0 3 0 0 0\r\n120 line\r\n111 1 1\r\n113 1 2\r\n"
+                "130 b\r\n111 41.0 -74.0\r\n112 41.0 -73.98 41 -73.9\r\n111 41.01 -73.97\r\n113 41.02 -73.98\r\n111 41.005 -73.99\r\n113 41.006 -73.98\r\n"
+                "1 0 0 0 DATM twice\n130 b\n111 43.0 -74.0\n111 43.0 -73.98\n113 43.02 -73.98\n17 0 0 0 HELI h\n130 b\n111 42.0 -74.0\n111 42.0 -73.98\n115 42.02 -73.98";
+            const std::string f = (std::filesystem::temp_directory_path() / "lumengrid_apt_blocks.dat").u8string();
+            FILE* fp = std::fopen(f.c_str(), "wb");
+            CHECK(fp && std::fwrite(txt.data(), 1, txt.size(), fp) == txt.size() && std::fclose(fp) == 0);
+            scen::AirportIndex whole;
+            std::unordered_map<std::string, bool> s0;
+            whole.add_text(txt, s0);
+            CHECK(whole.airports == 2 && whole.runways == 1 && whole.boundaries == 2 && whole.polys.size() == 3);
+            int same = 0;
+            for (size_t blk = 1; blk <= txt.size() + 1; ++blk) {
+                scen::AirportIndex x;
+                std::unordered_map<std::string, bool> s1;
+                bool ok = x.add_file(f, s1, blk) && x.airports == whole.airports && x.runways == whole.runways && x.boundaries == whole.boundaries &&
+                          x.polys.size() == whole.polys.size() && x.centers.size() == whole.centers.size() && x.by_tile.size() == whole.by_tile.size();
+                for (size_t i = 0; ok && i < x.polys.size(); ++i) {
+                    ok = x.polys[i].pts.size() == whole.polys[i].pts.size();
+                    for (size_t k = 0; ok && k < x.polys[i].pts.size(); ++k)
+                        ok = x.polys[i].pts[k].lat == whole.polys[i].pts[k].lat && x.polys[i].pts[k].lon == whole.polys[i].pts[k].lon;
+                }
+                for (auto& [k, c] : whole.centers) ok = ok && x.centers.count(k) && x.centers[k].lat == c.lat && x.centers[k].lon == c.lon;
+                same += ok;
+            }
+            CHECK(same == (int)txt.size() + 1);
+            std::filesystem::remove(std::filesystem::u8path(f));
+        }
         {  // parsed index saved and read back (1.2 airport cache): same masks and centres; other key refused
             const std::string f = (std::filesystem::temp_directory_path() / "lumengrid_apt_test.lga").u8string();
             CHECK(ai.save(f, "k1"));

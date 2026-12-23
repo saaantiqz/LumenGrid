@@ -27,32 +27,46 @@ int fields(const char* p, const char* end, const char** f, int maxf) {
 double fnum(const char* s) { return std::strtod(s, nullptr); }
 }  // namespace
 
-void AirportIndex::add_text(const std::string& text, std::unordered_map<std::string, bool>& seen) {
-    const char* p = text.data();
-    const char* end = p + text.size();
+namespace {
+// Reads one apt.dat, handed over in pieces of whole lines. What it is in the middle of is kept from one piece to
+// the next: 1.2 forgot it, so every airport that lay across an 8 MB block lost the rest of its ground.
+struct AptReader {
+    AirportIndex& ix;
+    std::unordered_map<std::string, bool>& seen;
     bool skip = true;  // inside an airport we don't take
     std::vector<LL> ring;
     bool in_boundary = false, ring_done = false;
     std::string cur;    // ICAO of the airport being read
     int center_q = 0;   // quality of its centre so far: 0 none, 1 boundary, 2 runway, 3 datum
     double dlat = 1e9;  // row 1302 datum_lat, waiting for datum_lon
-    auto set_center = [&](double lat, double lon, int q) {
+
+    void set_center(double lat, double lon, int q) {
         if (cur.empty() || q <= center_q || !std::isfinite(lat) || !std::isfinite(lon) || std::fabs(lat) > 90 || std::fabs(lon) > 180) return;
         if (lat == 0 && lon == 0) return;
-        centers[cur] = LL{lon, lat};
+        ix.centers[cur] = LL{lon, lat};
         center_q = q;
-    };
-    auto finish = [&](std::vector<LL> pts) {
+    }
+    void finish(std::vector<LL> pts) {
         if (pts.size() < 3) return;
-        Poly q{std::move(pts), 1e9, 1e9, -1e9, -1e9};
+        AirportIndex::Poly q{std::move(pts), 1e9, 1e9, -1e9, -1e9};
         for (auto& v : q.pts) { q.w = std::min(q.w, v.lon); q.e = std::max(q.e, v.lon); q.s = std::min(q.s, v.lat); q.n = std::max(q.n, v.lat); }
         if (q.e - q.w > 0.5 || q.n - q.s > 0.5) return;  // broken data: no airport is 50 km across
         set_center(0.5 * (q.s + q.n), 0.5 * (q.w + q.e), 1);
-        uint32_t id = (uint32_t)polys.size();
+        uint32_t id = (uint32_t)ix.polys.size();
         for (int la = (int)std::floor(q.s); la <= (int)std::floor(q.n); ++la)
-            for (int lo = (int)std::floor(q.w); lo <= (int)std::floor(q.e); ++lo) by_tile[key(la, lo)].push_back(id);
-        polys.push_back(std::move(q));
-    };
+            for (int lo = (int)std::floor(q.w); lo <= (int)std::floor(q.e); ++lo) ix.by_tile[AirportIndex::key(la, lo)].push_back(id);
+        ix.polys.push_back(std::move(q));
+    }
+    void feed(const std::string& text);
+    void end_file() {
+        if (in_boundary && !ring_done && ring.size() >= 3) finish(ring);
+        in_boundary = false;
+    }
+};
+
+void AptReader::feed(const std::string& text) {
+    const char* p = text.data();
+    const char* end = p + text.size();
     const char* f[32];
     while (p < end) {
         const char* nl = (const char*)std::memchr(p, '\n', size_t(end - p));
@@ -72,7 +86,7 @@ void AirportIndex::add_text(const std::string& text, std::unordered_map<std::str
                 dlat = 1e9;
                 if (n >= 5) {
                     std::string icao(f[4], (size_t)(std::strcspn(f[4], " \t\r\n")));
-                    if (!seen.count(icao)) { seen[icao] = true; skip = false; ++airports; cur = icao; }
+                    if (!seen.count(icao)) { seen[icao] = true; skip = false; ++ix.airports; cur = icao; }
                 }
             } else if (!skip && code == 1302 && n >= 3) {
                 const size_t kl = std::strcspn(f[1], " \t\r\n");
@@ -92,14 +106,14 @@ void AirportIndex::add_text(const std::string& text, std::unordered_map<std::str
                         return LL{lo1 + x / kx, la1 + y / ky};
                     };
                     finish({P(-ext, -half), P(len + ext, -half), P(len + ext, half), P(-ext, half)});
-                    ++runways;
+                    ++ix.runways;
                 }
             } else if (!skip && code == 130) {
                 if (in_boundary && !ring_done && ring.size() >= 3) finish(ring);
                 in_boundary = true;
                 ring_done = false;
                 ring.clear();
-                ++boundaries;
+                ++ix.boundaries;
             } else if (!skip && in_boundary && !ring_done && code >= 111 && code <= 116 && n >= 3) {
                 ring.push_back({fnum(f[2]), fnum(f[1])});
                 if (code >= 113) {  // 113/114 close the ring, 115/116 end the line: first ring is the outer edge
@@ -115,15 +129,22 @@ void AirportIndex::add_text(const std::string& text, std::unordered_map<std::str
         }
         p = le + 1;
     }
-    if (in_boundary && !ring_done && ring.size() >= 3) finish(ring);
+}
+}  // namespace
+
+void AirportIndex::add_text(const std::string& text, std::unordered_map<std::string, bool>& seen) {
+    AptReader r{*this, seen};
+    r.feed(text);
+    r.end_file();
 }
 
-bool AirportIndex::add_file(const std::string& path, std::unordered_map<std::string, bool>& seen) {
+bool AirportIndex::add_file(const std::string& path, std::unordered_map<std::string, bool>& seen, size_t block_bytes) {
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) return false;
     // Read in large blocks, cut at a line end, so a 400 MB file never sits in memory at once.
+    AptReader r{*this, seen};
     std::string buf, carry;
-    std::vector<char> block(8 << 20);
+    std::vector<char> block(block_bytes);
     size_t n;
     while ((n = std::fread(block.data(), 1, block.size(), fp)) > 0) {
         buf = std::move(carry);
@@ -132,9 +153,10 @@ bool AirportIndex::add_file(const std::string& path, std::unordered_map<std::str
         if (cut == std::string::npos) { carry = std::move(buf); continue; }
         carry.assign(buf, cut + 1, std::string::npos);
         buf.resize(cut + 1);
-        add_text(buf, seen);
+        r.feed(buf);
     }
-    if (!carry.empty()) add_text(carry, seen);
+    if (!carry.empty()) r.feed(carry);
+    r.end_file();
     std::fclose(fp);
     return true;
 }
