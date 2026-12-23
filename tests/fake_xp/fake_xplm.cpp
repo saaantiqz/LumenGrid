@@ -20,9 +20,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 
+#include "common/geo.h"
 #include "ui/gl_min.h"
 #include "ui/panel_api.h"
 
@@ -31,6 +33,8 @@ Config cfg;
 int errors = 0, draw_calls = 0, vertices = 0, sim_keys = 0, sim_clicks = 0, widgets_made = 0, instances = 0;
 bool refuse_windows = false, never_draw = false;
 std::string widget_texts, log_text;
+size_t placements = 0;
+void finish_loads();
 namespace {
 struct Win { XPLMCreateWindow_t p; int content = 0, mode = 0; };
 std::vector<Win*> g_wins;  // back to front
@@ -231,6 +235,7 @@ void button(bool down) {
 void wheel(int clicks) { if (Win* w = under(g_mx, g_my)) w->p.handleMouseWheelFunc(w, g_mx, g_my, 0, clicks, w->p.refcon); }
 void frame() {
     ++g_cycle;
+    finish_loads();
     draw_calls = vertices = 0;
     for (size_t i = 0; i < g_loops.size(); ++i) {
         Loop* l = g_loops[i];
@@ -402,19 +407,34 @@ void XPLMCommandOnce(XPLMCommandRef) {}
 void XPLMControlCamera(XPLMCameraControlDuration, XPLMCameraControl_f, void*) {}
 void XPLMDontControlCamera(void) {}
 void XPLMReadCameraPosition(XPLMCameraPosition_t* p) { *p = XPLMCameraPosition_t{}; p->zoom = 1; }
-XPLMInstanceRef XPLMCreateInstance(XPLMObjectRef, const char**) { ++instances; return (XPLMInstanceRef)new int(0); }
-void XPLMDestroyInstance(XPLMInstanceRef i) { --instances; delete (int*)i; }
+namespace { struct Inst { Placed p{}; int n = 0; }; struct Load { XPLMObjectLoaded_f f; void* r; int due; }; std::deque<Load> g_loads; }
+const Placed& fake::placed(const void* i) { return ((const Inst*)i)->p; }
+XPLMInstanceRef XPLMCreateInstance(XPLMObjectRef, const char** refs) { ++instances; Inst* i = new Inst; while (refs[i->n]) ++i->n; return (XPLMInstanceRef)i; }
+void XPLMDestroyInstance(XPLMInstanceRef i) { --instances; delete (Inst*)i; }
 void XPLMInstanceSetAutoShift(XPLMInstanceRef) {}
-void XPLMInstanceSetPositionDouble(XPLMInstanceRef, const XPLMDrawInfoDouble_t*, const float*) {}
+void XPLMInstanceSetPositionDouble(XPLMInstanceRef r, const XPLMDrawInfoDouble_t* p, const float* v) {
+    Inst& i = *(Inst*)r;
+    i.p.x = p->x; i.p.y = p->y; i.p.z = p->z;
+    for (int k = 0; k < i.n && k < 8; ++k) i.p.value[k] = v[k];
+    ++placements;
+}
 XPLMObjectRef XPLMLoadObject(const char*) { return (XPLMObjectRef)new int(0); }
-void XPLMLoadObjectAsync(const char*, XPLMObjectLoaded_f f, void* r) { f((XPLMObjectRef)new int(0), r); }
+void XPLMLoadObjectAsync(const char*, XPLMObjectLoaded_f f, void* r) { if (cfg.load_frames > 0) g_loads.push_back({f, r, g_cycle + cfg.load_frames}); else f((XPLMObjectRef)new int(0), r); }
+void fake::finish_loads() { for (int n = 0; n < 8 && !g_loads.empty() && g_loads.front().due <= g_cycle; ++n) { const Load l = g_loads.front(); g_loads.pop_front(); l.f((XPLMObjectRef)new int(0), l.r); } }
 void XPLMUnloadObject(XPLMObjectRef o) { delete (int*)o; }
 XPLMProbeRef XPLMCreateProbe(XPLMProbeType) { return (XPLMProbeRef)1; }
 void XPLMDestroyProbe(XPLMProbeRef) {}
 XPLMProbeResult XPLMProbeTerrainXYZ(XPLMProbeRef, float, float, float, XPLMProbeInfo_t*) { return xplm_ProbeMissed; }
-// A flat world around 52 N 4 E.
-void XPLMLocalToWorld(double x, double y, double z, double* la, double* lo, double* al) { *la = 52.3 - z / 111000; *lo = 4.7 + x / 68000; *al = y; }
-void XPLMWorldToLocal(double la, double lo, double al, double* x, double* y, double* z) { *z = (52.3 - la) * 111000; *x = (lo - 4.7) * 68000; *y = al; }
+// A flat world around 52 N 4 E, or a round one as X-Plane has it: x east, y up, z south at the origin.
+namespace { struct Round { lg::geo::Vec3 o, e, n, u; Round() { lg::geo::enu_axes(cfg.lat0, cfg.lon0, e, n, u); o = lg::geo::to_ecef(cfg.lat0, cfg.lon0, 0); } }; const Round& round_world() { static const Round r; return r; } bool is_round() { return cfg.lat0 != 0 || cfg.lon0 != 0; } }
+void XPLMLocalToWorld(double x, double y, double z, double* la, double* lo, double* al) {
+    if (is_round()) { const Round& r = round_world(); lg::geo::from_ecef(r.o + r.e * x + r.u * y + r.n * -z, *la, *lo, *al); return; }
+    *la = 52.3 - z / 111000; *lo = 4.7 + x / 68000; *al = y;
+}
+void XPLMWorldToLocal(double la, double lo, double al, double* x, double* y, double* z) {
+    if (is_round()) { const Round& r = round_world(); const lg::geo::Vec3 d = lg::geo::to_ecef(la, lo, al) - r.o; *x = d.dot(r.e); *y = d.dot(r.u); *z = -d.dot(r.n); return; }
+    *z = (52.3 - la) * 111000; *x = (lo - 4.7) * 68000; *y = al;
+}
 void XPLMPlaceUserAtLocation(double, double, float, float, float) {}
 void XPLMDrawTranslucentDarkBox(int, int, int, int) { if (g_drawing == kPanel) bad("dark box in a Panel Graphics window"); }
 void XPLMGetFontDimensions(XPLMFontID, int* w, int* h, int* d) { if (w) *w = 7; if (h) *h = 12; if (d) *d = 0; }

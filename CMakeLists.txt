@@ -168,8 +168,14 @@ endforeach()
 if(WIN32)
   add_test(NAME settings_old_1.0 COMMAND test_settings "${CMAKE_BINARY_DIR}/test_tmp" "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts" old 1.0)
 endif()
-# The test has its own clipboard, web and folder opening: it must not touch the real ones.
-set_source_files_properties(src/common/platform.cpp TARGET_DIRECTORY test_settings PROPERTIES COMPILE_DEFINITIONS "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,test_settings>:LG_TEST_SYSTEM>")
+# The whole plugin flown over a made-up town with a camera as fast as an outside view (or over a real city: see the file).
+add_executable(test_flight tests/test_flight.cpp src/common/log.cpp src/common/platform.cpp)
+target_link_libraries(test_flight PRIVATE fake_xp)
+add_test(NAME flight COMMAND test_flight "${CMAKE_BINARY_DIR}/test_tmp/flight")
+set_tests_properties(flight PROPERTIES TIMEOUT 120)
+# These two have their own clipboard, web and folder opening: they must not touch the real ones.
+set_source_files_properties(src/common/platform.cpp TARGET_DIRECTORY test_settings PROPERTIES
+  COMPILE_DEFINITIONS "$<$<OR:$<STREQUAL:$<TARGET_PROPERTY:NAME>,test_settings>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,test_flight>>:LG_TEST_SYSTEM>")
 foreach(v "1.0;panel" "1.25;panel" "2.0;panel" "1.0;nofont")
   list(GET v 0 sc)
   list(GET v 1 mode)

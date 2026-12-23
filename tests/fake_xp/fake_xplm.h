@@ -21,6 +21,8 @@ struct Config {
     std::vector<std::array<int, 4>> monitors;  // full-screen ones: left, top, right, bottom
     bool paint = true;            // false: check and count everything, but make no picture (much faster)
     bool echo = true;             // log lines to the console
+    double lat0 = 0, lon0 = 0;    // origin of the local coordinates on a round earth; 0, 0: a flat world around 52 N 4 E
+    int load_frames = 0;          // frames until an object asked for is loaded (0: at once), then 8 a frame
 };
 extern Config cfg;
 extern int errors;                  // misuse of the X-Plane calls
@@ -46,6 +48,9 @@ struct Geo { int l, t, r, b; bool vr, popped; };
 bool drawing_window(Geo& g);                          // inside a draw callback: which window
 std::string menu_names();
 extern int widgets_made, instances;
+struct Placed { double x, y, z; float value[8]; };    // where an instance was last put, and its dataref values
+const Placed& placed(const void* instance);
+extern size_t placements;
 extern std::string widget_texts;
 extern std::string log_text;
 }  // namespace fake
