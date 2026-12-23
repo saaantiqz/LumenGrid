@@ -563,11 +563,33 @@ std::string tile_cache_key(const TileWork& w, bool probe) {
     return k + "scenery " + g_scen_fp + "|airports " + g_apt_fp + "|dsf " + hex64(h);
 }
 
-void push_job(Job j) {
-    std::lock_guard<std::mutex> lk(g_mx);
-    g_jobs.push_back(std::move(j));
+// The main thread never waits for a worker: those run at low priority, and one that holds g_mx while other programs or
+// X-Plane's own threads have all cores can keep it for a second. What it wants done is kept here until the list is free.
+bool g_sync_load = false;  // preload: blocking loads, no fades, no per-frame limits
+struct Raise { int cell, band; double prio; };
+std::vector<Job> g_out;       // main thread: jobs not handed over yet
+std::vector<Raise> g_raises;  // ...and files that became more urgent
+bool g_purge_writes = false;  // files of cells that go away need not be written
+void purge_writes();          // (g_mx held)
+bool flush_jobs() {
+    if (g_out.empty() && g_raises.empty() && !g_purge_writes) return true;
+    std::unique_lock<std::mutex> lk(g_mx, std::defer_lock);
+    if (g_sync_load) lk.lock();
+    else if (!lk.try_lock()) return false;
+    for (Job& j : g_out) g_jobs.push_back(std::move(j));
+    g_out.clear();
+    for (const Raise& r : g_raises)
+        for (Job& j : g_jobs) if (j.type == J_WRITE && j.cell == r.cell && j.band == r.band) { j.prio = std::min(j.prio, r.prio); break; }
+    g_raises.clear();
+    if (g_purge_writes) purge_writes();
+    lk.unlock();
     g_cv.notify_all();
 }
+    return true;
+}
+void push_job(Job j) {  // main thread
+    g_out.push_back(std::move(j));
+    if (g_sync_load) flush_jobs();
 
 void job_read(Job& j) {
     TileWork& w = *j.work;
@@ -1076,7 +1098,6 @@ float g_alt_factor = 1.0f;  // its brightness factor
 int eff_range_km() { return spike::guarded_range_km(g_range_km, g_guard.limit_km); }
 uint32_t g_frame = 0;
 int g_loads_pending = 0, g_loads_failed = 0;
-bool g_sync_load = false;
 double g_sync_deadline = 1e300;  // preload: no new synchronous loads after this time
 int g_pose_budget = 0;  // pose precomputes left this frame  // preload while X-Plane loads: objects load at once, not in the background
 size_t g_loads_done = 0, g_unloads = 0, g_writes_done = 0, g_swaps = 0, g_tiles_built = 0, g_unload_cursor = 0;
@@ -1271,7 +1292,6 @@ std::vector<LoadReq> g_load_reqs;
 // took up to ~2 s when many tiles went at once, e.g. after a jump).
 std::vector<std::shared_ptr<const void>> g_trash;
 std::vector<int> g_dying;    // cells of replaced or unloaded tiles, freed a slice per frame
-bool g_purge_writes = false;  // drop queued light-file writes of dying cells
 void free_cell(int ci) {
     end_dissolves_of(ci);
     inst_drop(ci);
@@ -2035,8 +2055,7 @@ void ensure(int ci, int b) {
         }
         push_job(std::move(j));
     } else if (c.fstate[b] == 1 && c.hole == g_frame - 1 && !c.obj[b]) {  // already asked for, before it was this urgent
-        std::lock_guard<std::mutex> lk(g_mx);
-        for (Job& j : g_jobs) if (j.type == J_WRITE && j.cell == ci && j.band == b) { j.prio = std::min(j.prio, c.near_m * urgency(c, b)); break; }
+        if (g_raises.size() < 64) g_raises.push_back({ci, b, c.near_m * urgency(c, b)});
     } else if (c.fstate[b] == 2 && (!c.obj[b] || c.stale[b]) && !c.loading[b]) {
         g_load_reqs.push_back({c.near_m * urgency(c, b), ci, b, urgency(c, b) < 1});
     }
@@ -2386,6 +2405,18 @@ void select_lamps() {
     if (g_walk_all > 0) --g_walk_all;
     double t_walk = qpc_us();
     step_time(S_WALK, t_walk - t_sel0);
+// Processor time of this thread: much less than the clock says means it was waiting (for memory, a disk or another thread).
+double thread_cpu_us() {
+#ifdef _WIN32
+    FILETIME a, b, k, u;
+    if (!GetThreadTimes(GetCurrentThread(), &a, &b, &k, &u)) return 0;
+    return ((double)k.dwLowDateTime + (double)u.dwLowDateTime + 4294967296.0 * ((double)k.dwHighDateTime + (double)u.dwHighDateTime)) / 10;
+#else
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return t.tv_sec * 1e6 + t.tv_nsec / 1e3;
+#endif
+}
     if (t_walk - t_sel0 > 50e3) {
         std::string calls;
         for (int k = 0; k < 4; ++k) {
@@ -2393,7 +2424,9 @@ void select_lamps() {
             std::snprintf(b, sizeof b, "%s %s %u (max %.1f ms, %u slow)", k ? "," : "", kXpNames[k], g_xpf[k].n, g_xpf[k].max / 1000, g_xpf[k].slow);
             calls += b;
         }
-        log("stream: slow frame: walk %.0f ms, of which X-Plane object calls %.0f ms:%s", (t_walk - t_sel0) / 1000, g_xp_frame_us / 1000, calls.c_str());
+        log("stream: slow frame: walk %.0f ms, of which X-Plane object calls %.0f ms:%s; finished files %.0f ms, far files %.0f ms, slowest tile %+03d%+04d %.0f ms; %.0f ms of processor time",
+            (t_walk - t_sel0) / 1000, g_xp_frame_us / 1000, calls.c_str(), (t_late - t_sel0) / 1000, (t_far - t_late) / 1000, tile_lat, tile_lon, tile_most / 1000,
+            (thread_cpu_us() - cpu0) / 1000);
     }
     std::sort(g_load_reqs.begin(), g_load_reqs.end(), [](const LoadReq& a, const LoadReq& b) { return a.prio < b.prio; });
     g_seen_waiting = 0;
@@ -2406,12 +2439,20 @@ void select_lamps() {
         c.loading[r.band] = true;
         ++g_loads_pending;
         char suffix[24];
+    const double t_late = qpc_us(), cpu0 = thread_cpu_us();
         band_suffix(suffix, sizeof suffix, r.band, c.wg[r.band]);
         std::string p = g_rel_gen + c.path + suffix;
+    const double t_far = qpc_us();
+    double tile_most = 0;
+    int tile_lat = 0, tile_lon = 0;
         for (auto& ch : p)
             if (ch == '\\') ch = '/';
         if (g_sync_load) loaded_cb(XPLMLoadObject(p.c_str()), new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us(), c.far_file, r.band == kLeanBand ? c.lean->file : LeanFile{}});
         else XPLMLoadObjectAsync(p.c_str(), loaded_cb, new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us(), c.far_file, r.band == kLeanBand ? c.lean->file : LeanFile{}});
+        struct Clock {  // the slowest tile of the frame, for the log
+            double t0, &most; int &lat, &lon; const Tile& t;
+            ~Clock() { const double us = qpc_us() - t0; if (us > most) { most = us; lat = t.lat; lon = t.lon; } }
+        } clock{qpc_us(), tile_most, tile_lat, tile_lon, t};
     }
     double t_load = qpc_us();
     step_time(S_LOAD, t_load - t_walk);
@@ -2469,16 +2510,7 @@ void retire_tree(Tile& t, std::vector<int>* keep_shown = nullptr) {
 }
 void reap_cells() {
     const double t0 = qpc_us();
-    if (g_purge_writes) {
-        g_purge_writes = false;
-        std::lock_guard<std::mutex> lk(g_mx);
-        g_jobs.erase(std::remove_if(g_jobs.begin(), g_jobs.end(),
-                                    [](const Job& j) {
-                                        return j.type == J_WRITE && j.cell >= 0 && j.cell < (int)g_cells.size() && g_cells[j.cell].dying &&
-                                               g_cells[j.cell].gen == j.gen;
-                                    }),
-                     g_jobs.end());
-    }
+    if (g_purge_writes && !flush_jobs()) return;  // the next frame
     int n = 0;
     while (!g_dying.empty()) {
         if ((++n & 31) == 0 && !g_sync_load && qpc_us() - t0 > 700.0) break;
@@ -2512,6 +2544,15 @@ double tile_need(int lat, int lon) {
 
 // "Off near these airports": ICAO codes from the settings, placed with apt.dat's airport reference points.
 bool g_zones_resolved = false;
+void purge_writes() {
+    g_purge_writes = false;
+    g_jobs.erase(std::remove_if(g_jobs.begin(), g_jobs.end(),
+                                [](const Job& j) {
+                                    return j.type == J_WRITE && j.cell >= 0 && j.cell < (int)g_cells.size() && g_cells[j.cell].dying &&
+                                           g_cells[j.cell].gen == j.gen;
+                                }),
+                 g_jobs.end());
+}
 void resolve_zones() {
     g_zones.clear();
     g_zones_resolved = g_airports_ready;
@@ -2765,7 +2806,9 @@ void refresh_light_files() {
 void process_done() {
     std::vector<Job> done;
     {
-        std::lock_guard<std::mutex> lk(g_mx);
+        std::unique_lock<std::mutex> lk(g_mx, std::defer_lock);
+        if (g_sync_load) lk.lock();
+        else if (!lk.try_lock()) return;  // the next frame takes them
         done.swap(g_done);
     }
     for (Job& j : done) {
@@ -3091,6 +3134,7 @@ int suite_cam(XPLMCameraPosition_t* p, int losing, void*) {
 
 void refresh_light_files();
 void apply_tune(const Tune& t) {
+    if (!flush_jobs()) return false;
     const bool rewrite = t.static_night != g_tune.static_night;
     g_tune = t;
     g_write_night = t.static_night ? (int)g_fx[1] : -1;
@@ -3639,17 +3683,15 @@ float loop_cb(float, float, int, void*) {
         size_t held = held_lights(lv, il);
         int ready = 0, empty = 0, busy = 0;
         for (auto& [k, t] : g_tiles) (t.state == T_READY ? ready : t.state == T_EMPTY ? empty : busy)++;
-        size_t queued;
-        {
-            std::lock_guard<std::mutex> lk(g_mx);
-            queued = g_jobs.size();
-        }
+        static size_t queued = 0;
+        if (std::unique_lock<std::mutex> lk(g_mx, std::try_to_lock); lk) queued = g_jobs.size();
         const size_t src_bytes = g_src_bytes;
         std::string bydepth;
         for (int d = 0; d < kNumLevels; ++d)
             if (il[d]) { char t[48]; std::snprintf(t, sizeof t, " %d:%zu/%zu", d, lv[d], il[d]); bydepth += t; }
         log("stream: %s | radius %.0f km at %.0f m | tiles %d ready, %d no lamps, %d building | lamp data in RAM %.0f MB | %zu lights held "
             "(depth:lights/instances%s) | jobs queued %zu, files written %zu, loads %zu, unloads %zu, swaps %zu | ground light ends at %.1f km (view %.0f deg), "
+        flush_jobs();
             "%zu lamps held in both strengths",
             summarize(g_on ? "ON" : "OFF", g_win).c_str(), g_radius / 1000, g_cam_alt, ready, empty, busy, src_bytes / 1048576.0, held, bydepth.c_str(), queued,
             g_writes_done, g_loads_done, g_unloads, g_swaps, g_ground_mid / 1000, dr_fov ? XPLMGetDataf(dr_fov) : 0.0f, g_both);
