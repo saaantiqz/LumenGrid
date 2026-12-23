@@ -557,6 +557,45 @@ int main(int argc, char** argv) {
         CHECK(wm.at(33.5, -117.52) == 1);                // water, next to the diagonal shore
         CHECK(wm.at(33.1, -117.1) == 0);                 // land half
         CHECK(std::fabs(wm.water_share() - 0.5) < 0.05);
+        // Exact ground: only patches X-Plane stands on (physical), its corners and any point between them.
+        {
+            Buf pool5;  // SW 100 m, NE 300 m, NW 0 m, SE 1000 m
+            const uint16_t lon5[4] = {0, 65535, 0, 65535}, lat5[4] = {0, 65535, 65535, 0}, z5[4] = {100, 300, 0, 1000};
+            pool5.u32(4); pool5.u8(5);
+            const uint16_t* pl5[5] = {lon5, lat5, z5, z5, z5};
+            for (int p = 0; p < 5; ++p) { pool5.u8(0); for (int i = 0; i < 4; ++i) pool5.u16(pl5[p][i]); }
+            Buf geod5;
+            geod5.raw(atom("POOL", pool5));
+            geod5.raw(atom("SCAL", scal));
+            auto mesh_of = [&](uint8_t flags, int op) {
+                Buf cmd;
+                cmd.u8(1); cmd.u16(0); cmd.u8(3); cmd.u8(0);
+                cmd.u8((uint8_t)op); cmd.u8(flags);
+                if (op == 18) for (int i = 0; i < 8; ++i) cmd.u8(0);
+                cmd.u8(23); cmd.u8(6); for (int i : {0, 1, 2, 0, 3, 1}) cmd.u16((uint16_t)i);
+                Buf f;
+                for (char c : std::string("XPLNEDSF")) f.u8((uint8_t)c);
+                f.u32(1);
+                f.raw(atom("DEFN", atom("TERT", tert)));
+                f.raw(atom("GEOD", geod5));
+                f.raw(atom("CMDS", cmd));
+                for (int i = 0; i < 16; ++i) f.u8(0);
+                scen::GroundMesh me;
+                CHECK(scen::read_dsf_terrain_mem(f.b.data(), f.b.size(), 33, -118, 4, g, 64, 5000.0, wm, err, &me) && wm.water_share() == 0);
+                return me;
+            };
+            for (int op : {17, 18}) {
+                const scen::GroundMesh me = mesh_of(1, op);
+                CHECK(me.tri.size() == 6);
+                std::vector<float> h;
+                me.heights(33, -118, {{-118, 33}, {-117.001, 33.999}, {-117.999, 33.998}, {-117.5, 33.5}, {-117.75, 33.75}, {-117.25, 33.5}, {-116.5, 33.5}}, h);
+                CHECK(std::fabs(h[0] - 100) < 0.1f && std::fabs(h[1] - 300) < 2 && std::fabs(h[2] - 0) < 2 && std::fabs(h[3] - 200) < 0.1f);
+                CHECK(std::fabs(h[4] - 100) < 0.1f);   // 0.25 east, 0.75 north: 100 + 0.25 * 300 - 0.75 * 100
+                CHECK(std::fabs(h[5] - 425) < 0.1f);   // 0.75 east, 0.5 north: 100 + 0.75 * 900 - 0.5 * 700
+                CHECK(std::isnan(h[6]));                // another tile
+            }
+            CHECK(mesh_of(2, 17).tri.empty());  // drawn over the ground
+        }
         // a mesh without water terrain: an all-land mask
         CHECK(scen::read_dsf_terrain_mem(file.b.data(), file.b.size(), 33, -118, 2, g, 64, 1000.0, wm, err) && wm.water_share() == 0);
     }

@@ -73,16 +73,25 @@ struct WaterMask {
     double water_share() const;
 };
 
+// The ground of one tile as X-Plane draws it: the triangles of its base mesh.
+struct GroundMesh {
+    std::vector<float> v;       // three per corner: degrees east and north of the tile's corner, metres above sea level
+    std::vector<uint32_t> tri;  // three corners each
+    // Height under each point; NaN where there is no ground (or none with a height of its own). Any order; 1.4 million
+    // triangles and 1 million points take about a third of a second.
+    void heights(int lat_s, int lon_w, const std::vector<LL>& at, std::vector<float>& out) const;
+};
+
 // Terrain elevation from a base-mesh DSF: its 16-bit terrain point pools (POOL/SCAL with >= 5 planes:
 // lon, lat, elevation, normal...). Vertices with the "take from raster" marker (-32768) are skipped.
 // A 7-Zip compressed file yields an empty grid (not an error).
 bool read_dsf_elevation_file(const std::string& path, int lat_s, int lon_w, int n, ElevGrid& out, std::string& err);
 bool read_dsf_elevation_mem(const uint8_t* data, size_t size, int lat_s, int lon_w, int n, ElevGrid& out, std::string& err);
-// Elevation and water in one pass over the base mesh (one decompression). water_n = 0: no water mask.
+// Elevation, water and the ground's triangles in one pass over the base mesh (one decompression). water_n = 0: no water mask.
 bool read_dsf_terrain_file(const std::string& path, int lat_s, int lon_w, int n, ElevGrid& elev, int water_n, double deep_m, WaterMask& water,
-                           std::string& err);
+                           std::string& err, GroundMesh* mesh = nullptr);
 bool read_dsf_terrain_mem(const uint8_t* data, size_t size, int lat_s, int lon_w, int n, ElevGrid& elev, int water_n, double deep_m, WaterMask& water,
-                          std::string& err);
+                          std::string& err, GroundMesh* mesh = nullptr);
 
 bool read_dsf_mem(const uint8_t* data, size_t size, DsfNet& out, std::string& err);
 bool read_dsf_file(const std::string& path, DsfNet& out, std::string& err);

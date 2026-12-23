@@ -155,7 +155,10 @@ struct TileWork {
     std::string cache_key;
     std::vector<std::string> deps;
     bool from_cache = false;
-    std::vector<float> cground;
+    std::vector<float> cground;    // ground under each lamp, if known when it is read
+    bool exact = false;            // from the mesh's triangles
+    struct Check { double lat, lon; float ground; };
+    std::vector<Check> checks;     // a few lamps to compare with X-Plane's own ground (check_ground)
     double lat0 = 0, lon0 = 0, dlat = 0, dlon = 0;  // probe lattice
     std::vector<std::pair<int, int>> keys;
     std::unordered_map<uint64_t, uint32_t> index;
@@ -394,7 +397,7 @@ std::string hex64(uint64_t v) { char b[20]; std::snprintf(b, sizeof b, "%016llx"
 std::string tile_cache_key(const TileWork& w, bool probe) {
     if (!g_airports_ready || g_scen_fp.empty() || g_apt_fp.empty()) return "";  // the flag first: it publishes the strings
     char b[256];
-    std::snprintf(b, sizeof b, "LumenGrid %s lamps 4|X-Plane %d|tile %+03d%+04d|probe %d|motorway %d country %d traffic %.3f houses %.3f extras %.3f|",
+    std::snprintf(b, sizeof b, "LumenGrid %s lamps 5|X-Plane %d|tile %+03d%+04d|probe %d|motorway %d country %d traffic %.3f houses %.3f extras %.3f|",
                   kVersion, g_xp_ver, w.lat, w.lon, probe ? 1 : 0, w.opt.motorway, w.opt.country, w.opt.traffic, w.opt.houses, w.opt.extras);
     std::string k = b;
     for (const auto& z : w.zones) { std::snprintf(b, sizeof b, "off %.5f %.5f %.0f|", z.lat, z.lon, z.r_m); k += b; }
@@ -491,7 +494,8 @@ void job_read(Job& j) {
         std::string base = scen::base_mesh_path(w.lat, w.lon, g_packs), err;
         masks.no_base_mesh = base.empty();
         if (!base.empty()) w.deps.push_back(base);
-        if (!base.empty()) scen::read_dsf_terrain_file(base, w.lat, w.lon, kElevN, w.elev, lamps::kMaskN, lamps::kDeepWaterM, masks.water, err);
+        scen::GroundMesh mesh;
+        if (!base.empty()) scen::read_dsf_terrain_file(base, w.lat, w.lon, kElevN, w.elev, lamps::kMaskN, lamps::kDeepWaterM, masks.water, err, &mesh);
         if (g_airports_ready) g_airports.mask(w.lat, w.lon, lamps::kMaskN, masks.airport);
         auto fs = lamps::filter_lamps(w.lamps, 0, w.lat, w.lon, masks);
         if (fs.water || fs.airport || masks.no_base_mesh)
@@ -499,6 +503,21 @@ void job_read(Job& j) {
                                (masks.no_base_mesh ? " (no base mesh: ocean tile)" : "") + (err.empty() ? "" : " [mesh: " + err + "]"));
         if (size_t zn = lamps::filter_zones(w.lamps, 0, w.zones))
             w.report.push_back("removed " + std::to_string(zn) + " lights near airports on the user's \"off near\" list");
+        // The ground under each lamp from the triangles X-Plane draws. (Terrain probes every 250 m, as before, left one lamp in
+        // eight over 2 m too high in the hills of Los Angeles, some over 12 m.)
+        if (!mesh.tri.empty() && !w.lamps.empty()) {
+            std::vector<scen::LL> at;
+            at.reserve(w.lamps.size());
+            for (const auto& l : w.lamps) at.push_back({l.lon, l.lat});
+            mesh.heights(w.lat, w.lon, at, w.cground);
+            size_t none = 0;
+            for (size_t i = 0; i < at.size(); ++i) if (std::isnan(w.cground[i])) { ++none; w.cground[i] = w.elev.at(at[i].lat, at[i].lon); }
+            if (none > at.size() / 100) w.cground.clear();  // not a mesh this can read: probes, or the coarse grid
+            else {
+                w.probe = false;
+                w.cache_key = tile_cache_key(w, true);  // as good as it gets, near or far
+            }
+        }
         if (w.probe) {  // lattice corners for terrain probes on the main thread
             const double kx = 111320.0 * std::cos((w.lat + 0.5) * geo::kDeg), ky = 110574.0;
             w.lat0 = w.lat;
@@ -590,15 +609,18 @@ void job_build(Job& j) {
     TileWork& w = *j.work;
     double t0 = qpc_us();
     std::vector<float> ground;
-    if (w.from_cache && w.cground.size() == w.lamps.size()) ground = std::move(w.cground);
-    else {
+    const bool exact = w.cground.size() == w.lamps.size();
+    if (exact) ground = std::move(w.cground);
+    if (!exact || !w.from_cache) {
         ground.resize(w.lamps.size());
-        for (size_t i = 0; i < w.lamps.size(); ++i) ground[i] = lamp_ground(w, w.lamps[i]);
+        if (!exact) for (size_t i = 0; i < w.lamps.size(); ++i) ground[i] = lamp_ground(w, w.lamps[i]);
+        w.exact = exact;
         if (!w.cache_key.empty() &&
             spike::cache_save(g_cache_dir + spike::cache_file_name(w.lat, w.lon, w.cache_key), w.cache_key, w.lat, w.lon, w.lamps, ground, w.st.road_km, w.deps) &&
             ++g_cache_saves % 40 == 0)
             spike::cache_trim(g_cache_dir, spike::kCacheMaxBytes);
     }
+    for (size_t i = 0, step = std::max<size_t>(1, w.lamps.size() / 2000); i < w.lamps.size(); i += step) w.checks.push_back({w.lamps[i].lat, w.lamps[i].lon, ground[i]});
     // Quadtree over the tile: node (depth d, ix, iy) covers 1/2^d degree. Leaves first, then parents by key.
     const int N = 1 << kTreeDepth;
     struct Acc { double la = 0, lo = 0, h = 0; std::vector<uint32_t> idx; };
@@ -804,6 +826,7 @@ void worker_main(int id) {
 
 // ---- main-thread state --------------------------------------------------------------------------
 XPLMProbeRef g_probe = nullptr;
+std::vector<TileWork::Check> g_checks;  // see check_ground
 XPLMFlightLoopID g_loop = nullptr;
 XPLMDataRef dr_px, dr_py, dr_pz;  // aircraft local position (the view is not placed yet while X-Plane loads)
 XPLMDataRef dr_avx = nullptr, dr_avy = nullptr, dr_avz = nullptr;  // aircraft velocity, m/s
@@ -1942,9 +1965,10 @@ bool finish_tile_build(Tile& t, double budget_us) {
     if (!w.cells.empty()) B::build(t.root, 0, cell_of, kids);
     t.cells = w.cells.size();
     t.state = T_READY;
+    g_checks.insert(g_checks.end(), w.checks.begin(), w.checks.end());
     ++g_tiles_built;
     log("stream: tile %+03d%+04d ready: %zu lamps, %zu road km, %s %.0f ms + build %.0f ms, %zu cells (%s), ground %s (%zu DSF terrain points), lamp mix: %s%s", t.lat, t.lon,
-        t.lamps, (size_t)w.st.road_km, w.from_cache ? "from cache" : "read", w.read_ms, w.build_ms, t.cells, t.depth < kTreeDepth ? "far: coarse levels" : "all levels", w.from_cache ? "from cache" : w.keys.empty() ? "from DSF mesh" : "probed", w.elev.samples,
+        t.lamps, (size_t)w.st.road_km, w.from_cache ? "from cache" : "read", w.read_ms, w.build_ms, t.cells, t.depth < kTreeDepth ? "far: coarse levels" : "all levels", w.from_cache ? "from cache" : w.exact ? "exact, from the mesh" : w.keys.empty() ? "from DSF mesh" : "probed", w.elev.samples,
         lamps::region_mix(t.lat + 0.5, t.lon + 0.5).name, w.from_cache || w.elev.ok() || !w.keys.empty() ? "" : " - NO ground height source: lamps at sea level");
     g_trash.push_back(std::move(t.work));
     return true;
@@ -2175,7 +2199,32 @@ void process_done() {
     }
 }
 
-// Terrain probes for near tiles, 2 ms per frame in total.
+// Are the lamps at the right height? Compares up to 200 of them within 8 km with X-Plane's own ground, one a frame, and
+// writes one line to Log.txt. Costs about 3 us a frame until it is done.
+void check_ground() {
+    static size_t next = 0, n = 0, over2 = 0;
+    static double sum = 0, most = 0;
+    if (g_sync_load || g_checks.empty() || !g_probe) return;
+    for (int look = 0; look < 40; ++look) {
+        if (next >= g_checks.size() || n >= 200) break;
+        const TileWork::Check c = g_checks[next++];
+        if (ground_dist(g_cam_lat, g_cam_lon, c.lat, c.lon) > 8000) continue;
+        double x, y, z, la, lo, alt;
+        XPLMWorldToLocal(c.lat, c.lon, c.ground, &x, &y, &z);
+        XPLMProbeInfo_t info;
+        info.structSize = sizeof info;
+        if (XPLMProbeTerrainXYZ(g_probe, (float)x, (float)y, (float)z, &info) != xplm_ProbeHitTerrain) return;
+        XPLMLocalToWorld(info.locationX, info.locationY, info.locationZ, &la, &lo, &alt);
+        const double off = std::fabs(alt - c.ground);
+        ++n; sum += off; most = std::max(most, off); over2 += off > 2;
+        return;
+    }
+    if (n >= 20) log("stream: lamp heights against X-Plane's ground: %zu lamps near the camera, off by %.2f m on average, %.1f m at most, %zu by more than 2 m", n, sum / n, most, over2);
+    g_checks.clear();
+    next = n = over2 = 0; sum = most = 0;
+}
+
+// Terrain probes for near tiles, 2 ms per frame in total. Only those whose mesh could not be read (job_read).
 double g_probe_pause_until = 0;
 void probe_tiles() {
     double t0 = qpc_us();
@@ -2910,6 +2959,7 @@ float loop_cb(float, float, int, void*) {
         b = qpc_us(); step_time(S_FX, b - a);
         a = b;
         probe_tiles();
+        check_ground();
         b = qpc_us(); step_time(S_PROBE, b - a);
         select_lamps();
         a = qpc_us();

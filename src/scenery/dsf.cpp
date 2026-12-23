@@ -430,7 +430,7 @@ bool read_dsf_elevation_mem(const uint8_t* data, size_t size, int lat_s, int lon
 }
 
 bool read_dsf_terrain_mem(const uint8_t* data, size_t size, int lat_s, int lon_w, int n, ElevGrid& out, int water_n, double deep_m, WaterMask& water,
-                          std::string& err) {
+                          std::string& err, GroundMesh* mesh) {
     ElevAccum acc(lat_s, lon_w, n);
     out = acc.finish();
     water = WaterMask{};
@@ -466,9 +466,28 @@ bool read_dsf_terrain_mem(const uint8_t* data, size_t size, int lat_s, int lon_w
         for (uint32_t i = 0; i < p.count; ++i) acc.add(plane16(p, 0, i), plane16(p, 1, i), plane16(p, 2, i));
     }
     out = acc.finish();
+    if (water_n <= 0) mesh = nullptr;
     if (water_n <= 0 || !cmds.body) return true;
+    std::vector<uint32_t> first(pools.size(), 0);  // corner number of each pool's first point
+    if (mesh) {
+        *mesh = GroundMesh{};
+        size_t total = 0;
+        for (const Pool16& p : pools) if (p.planes.size() >= 5) total += p.count;
+        mesh->v.reserve(total * 3);
+        for (size_t k = 0; k < pools.size(); ++k) {
+            const Pool16& p = pools[k];
+            first[k] = (uint32_t)(mesh->v.size() / 3);
+            if (p.planes.size() < 5) continue;
+            for (uint32_t i = 0; i < p.count; ++i) {
+                const double h = plane16(p, 2, i);
+                mesh->v.push_back((float)(plane16(p, 0, i) - lon_w));
+                mesh->v.push_back((float)(plane16(p, 1, i) - lat_s));
+                mesh->v.push_back(h > -1000.0 && h < 9000.0 ? (float)h : NAN);
+            }
+        }
+    }
 
-    // Water: walk the terrain patches and rasterize the triangles of water terrain.
+    // Walk the terrain patches: rasterize the triangles of water terrain, and keep all those of the ground.
     std::vector<uint8_t> is_water(terrains.size(), 0);
     bool any = false;
     for (size_t i = 0; i < terrains.size(); ++i) {
@@ -481,41 +500,44 @@ bool read_dsf_terrain_mem(const uint8_t* data, size_t size, int lat_s, int lon_w
     m.lat_s = lat_s;
     m.lon_w = lon_w;
     m.cell.assign(size_t(water_n) * water_n, 0);
-    if (!any) { water = std::move(m); return true; }  // no water terrain in this mesh: all land
+    if (!any && !mesh) { water = std::move(m); return true; }  // no water terrain in this mesh: all land
     Reader r{cmds.body, cmds.end};
     uint32_t pool = 0, def = 0;
-    bool in_water = false;
-    auto pt = [&](uint32_t pl, uint32_t i, LL& o) {
-        if (pl >= pools.size() || pools[pl].planes.size() < 2 || i >= pools[pl].count) return false;
-        o = {plane16(pools[pl], 0, i), plane16(pools[pl], 1, i)};
+    bool in_water = false, ground = false;  // ground: the patch is what X-Plane stands on, not something drawn over it
+    struct Corner { LL at; uint32_t id; };
+    auto pt = [&](uint32_t pl, uint32_t i, Corner& o) {
+        if (pl >= pools.size() || pools[pl].planes.size() < (ground ? 5u : 2u) || i >= pools[pl].count) return false;
+        o = {{plane16(pools[pl], 0, i), plane16(pools[pl], 1, i)}, first[pl] + i};
         return true;
     };
-    std::vector<LL> v;  // vertices of the current command
+    std::vector<Corner> v;  // vertices of the current command
     auto flush = [&](int mode) {  // 0 triangles, 1 strip, 2 fan
-        if (!in_water) return;
         for (size_t k = 0; k + 2 < v.size(); k += (mode == 0 ? 3 : 1)) {
-            const LL& a = mode == 2 ? v[0] : v[k];
-            ++m.water_tris;
-            raster_tri(m, a, v[k + 1], v[k + 2]);
+            const Corner& a = mode == 2 ? v[0] : v[k];
+            if (in_water) {
+                ++m.water_tris;
+                raster_tri(m, a.at, v[k + 1].at, v[k + 2].at);
+            }
+            if (ground) mesh->tri.insert(mesh->tri.end(), {a.id, v[k + 1].id, v[k + 2].id});
         }
     };
     auto read16 = [&](uint32_t cnt, int mode) {
         v.clear();
-        LL o;
-        for (uint32_t k = 0; k < cnt && r.ok; ++k) { uint16_t i = r.u16(); if (in_water && pt(pool, i, o)) v.push_back(o); }
+        Corner o;
+        for (uint32_t k = 0; k < cnt && r.ok; ++k) { uint16_t i = r.u16(); if ((in_water || ground) && pt(pool, i, o)) v.push_back(o); }
         if (v.size() == cnt) flush(mode);
     };
     auto read_cross = [&](uint32_t cnt, int mode) {
         v.clear();
-        LL o;
-        for (uint32_t k = 0; k < cnt && r.ok; ++k) { uint16_t pl = r.u16(), i = r.u16(); if (in_water && pt(pl, i, o)) v.push_back(o); }
+        Corner o;
+        for (uint32_t k = 0; k < cnt && r.ok; ++k) { uint16_t pl = r.u16(), i = r.u16(); if ((in_water || ground) && pt(pl, i, o)) v.push_back(o); }
         if (v.size() == cnt) flush(mode);
     };
     auto read_range = [&](int mode) {
         uint16_t first = r.u16(), last = r.u16();
-        if (!in_water || last <= first) return;
+        if (!(in_water || ground) || last <= first) return;
         v.clear();
-        LL o;
+        Corner o;
         for (uint32_t i = first; i < last; ++i) if (pt(pool, i, o)) v.push_back(o);
         if (v.size() == size_t(last - first)) flush(mode);
     };
@@ -538,8 +560,8 @@ bool read_dsf_terrain_mem(const uint8_t* data, size_t size, int lat_s, int lon_w
             case 14: { r.skip(2); uint8_t w = r.u8(); for (int k = 0; k < w && r.ok; ++k) { uint8_t c = r.u8(); r.skip(size_t(c) * 2); } break; }
             case 15: { r.skip(2); uint8_t k = r.u8(); r.skip(size_t(k + 1) * 2); break; }
             case 16: in_water = def < is_water.size() && is_water[def]; break;
-            case 17: r.skip(1); in_water = def < is_water.size() && is_water[def]; break;
-            case 18: r.skip(9); in_water = def < is_water.size() && is_water[def]; break;
+            case 17: { const uint8_t f = r.u8(); ground = mesh && (f & 1); in_water = def < is_water.size() && is_water[def]; break; }
+            case 18: { const uint8_t f = r.u8(); r.skip(8); ground = mesh && (f & 1); in_water = def < is_water.size() && is_water[def]; break; }
             case 23: read16(r.u8(), 0); break;
             case 24: read_cross(r.u8(), 0); break;
             case 25: read_range(0); break;
@@ -561,6 +583,32 @@ bool read_dsf_terrain_mem(const uint8_t* data, size_t size, int lat_s, int lon_w
     return true;
 }
 
+void GroundMesh::heights(int lat_s, int lon_w, const std::vector<LL>& at, std::vector<float>& out) const {
+    out.assign(at.size(), NAN);
+    static constexpr int N = 1024;  // the points sorted into cells of about 100 m; each triangle looks at those it touches
+    auto cell = [](double d) { return std::clamp((int)std::floor(d * N), 0, N - 1); };
+    std::vector<uint32_t> start((size_t)N * N + 1, 0), order(at.size());
+    auto cell_of = [&](const LL& p) { return (size_t)cell(p.lat - lat_s) * N + cell(p.lon - lon_w); };
+    for (const LL& p : at) ++start[cell_of(p) + 1];
+    for (size_t i = 1; i < start.size(); ++i) start[i] += start[i - 1];
+    std::vector<uint32_t> next(start.begin(), start.end() - 1);
+    for (size_t i = 0; i < at.size(); ++i) order[next[cell_of(at[i])]++] = (uint32_t)i;
+    for (size_t t = 0; t + 2 < tri.size(); t += 3) {
+        const float *a = &v[(size_t)tri[t] * 3], *b = &v[(size_t)tri[t + 1] * 3], *c = &v[(size_t)tri[t + 2] * 3];
+        const double bx = (double)b[0] - a[0], by = (double)b[1] - a[1], cx = (double)c[0] - a[0], cy = (double)c[1] - a[1], area = bx * cy - by * cx;
+        if (std::fabs(area) < 1e-14 || std::isnan(a[2] + b[2] + c[2])) continue;
+        const int x0 = cell(std::min({a[0], b[0], c[0]})), x1 = cell(std::max({a[0], b[0], c[0]})), y1 = cell(std::max({a[1], b[1], c[1]}));
+        for (int y = cell(std::min({a[1], b[1], c[1]})); y <= y1; ++y)
+            for (size_t k = start[(size_t)y * N + x0]; k < start[(size_t)y * N + x1 + 1]; ++k) {
+                const uint32_t i = order[k];
+                if (!std::isnan(out[i])) continue;
+                const double px = at[i].lon - lon_w - a[0], py = at[i].lat - lat_s - a[1], u = (px * cy - py * cx) / area, w = (bx * py - by * px) / area;
+                constexpr double eps = -1e-4;  // corners are rounded to about a centimetre: no gaps between triangles
+                if (u >= eps && w >= eps && u + w <= 1 - eps) out[i] = (float)(a[2] + u * ((double)b[2] - a[2]) + w * ((double)c[2] - a[2]));
+            }
+    }
+}
+
 bool read_dsf_elevation_file(const std::string& path, int lat_s, int lon_w, int n, ElevGrid& out, std::string& err) {
     std::vector<uint8_t> buf;
     if (!load_dsf(path, buf, err)) return false;
@@ -568,10 +616,10 @@ bool read_dsf_elevation_file(const std::string& path, int lat_s, int lon_w, int 
 }
 
 bool read_dsf_terrain_file(const std::string& path, int lat_s, int lon_w, int n, ElevGrid& elev, int water_n, double deep_m, WaterMask& water,
-                           std::string& err) {
+                           std::string& err, GroundMesh* mesh) {
     std::vector<uint8_t> buf;
     if (!load_dsf(path, buf, err)) return false;
-    return read_dsf_terrain_mem(buf.data(), buf.size(), lat_s, lon_w, n, elev, water_n, deep_m, water, err);
+    return read_dsf_terrain_mem(buf.data(), buf.size(), lat_s, lon_w, n, elev, water_n, deep_m, water, err, mesh);
 }
 
 bool read_dsf_header_file(const std::string& path, DsfNet& out, std::string& err) {
