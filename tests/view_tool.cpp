@@ -9,7 +9,7 @@
 //             [--q 0..3] [--boost A] [--bright B] [--xp-edge KM] [--no-xp] [--no-lg]
 //             [--radius KM] [--expo K] [--haze KM] [--csv FILE]
 //             [--no-ground] without the light X-Plane's lamps throw on the ground; [--wires FILE] power lines in front of the
-//             lights, one per line: any word, then lat lon lat lon...; [--no-pull] lights not drawn in front of them
+//             lights, one per line: any word, then lat lon lat lon...
 //             [--ground KM] where half of X-Plane's ground light is gone (else from the field of view); [--no-glow] nothing for it past there
 //             [--all] every lamp, whatever the distance; [--alpha MRAD] [--rows N] [--unhaze S] to try other settings
 #include "common/png_write.h"
@@ -60,7 +60,7 @@ struct Tile { int la = 0, lo = 0; std::vector<lamps::RoadLamp> l; std::vector<fl
 
 int main(int argc, char** argv) {
     std::string cache, root = "D:/SteamLibrary/steamapps/common/X-Plane 12", out, csv;
-    bool from_root = false, draw_xp = true, draw_lg = true, ground_light = true, pull = true;
+    bool from_root = false, draw_xp = true, draw_lg = true, ground_light = true;
     double ground_mid = 0;
     uint8_t states = spike::kGlowNear | spike::kGlowFar;
     std::string wires;
@@ -82,7 +82,6 @@ int main(int argc, char** argv) {
         else if (a == "--no-xp") draw_xp = false;
         else if (a == "--no-lg") draw_lg = false;
         else if (a == "--no-ground") ground_light = false;
-        else if (a == "--no-pull") pull = false;
         else if (a == "--no-glow") states = spike::kGlowNear;
         else if (a == "--ground") ground_mid = std::atof(val()) * 1000;
         else if (a == "--wires") wires = val();
@@ -274,18 +273,16 @@ int main(int argc, char** argv) {
                     if (d > vis || d < 1600 || (l.far_only && d < 2500)) continue;
                     in.push_back(spike::lamp_light(l, x, y, z, g_xpl));
                 }
-                fv.pull = pull ? spike::pull_for(fv) : 0.0f;
                 fv.ground_mid = (float)ground_mid;
                 fv.states = states;
-                if (alpha > 0) spike::far_lights(in, fv, res); else { res = in; fv.pull = 0; }
-                const spike::Pos3 o2 = spike::pulled_origin({O.x, O.y, O.z}, {O.x + cv.x, O.y + cv.y, O.z + cv.z}, fv.pull);
+                if (alpha > 0) spike::far_lights(in, fv, res); else res = in;
                 held += res.size();
                 for (const auto& l : res) {
-                    const geo::Vec3 q0{o2.x + e.x * l.x + u.x * l.y - no.x * l.z, o2.y + e.y * l.x + u.y * l.y - no.y * l.z, o2.z + e.z * l.x + u.z * l.y - no.z * l.z};
+                    const geo::Vec3 q0{O.x + e.x * l.x + u.x * l.y - no.x * l.z, O.y + e.y * l.x + u.y * l.y - no.y * l.z, O.z + e.z * l.x + u.z * l.y - no.z * l.z};
                     const geo::Vec3 d = q0 - fr.o;
                     const float c[3] = {l.r, l.g, l.b};
                     const size_t v0 = n_view[1];
-                    const double dl = std::hypot(l.x / (1.0 - fv.pull) - fv.x, l.y / (1.0 - fv.pull) - fv.y, l.z / (1.0 - fv.pull) - fv.z);
+                    const double dl = std::hypot(l.x - fv.x, l.y - fv.y, l.z - fv.z);
                     const double cd = l.cd_far > 0 && spike::glow_share(dl, ground_mid) > spike::glow_on(l) ? l.cd_far : l.cd;  // the plugin's switch
                     draw(1, {d.dot(fr.e), d.dot(fr.n), d.dot(fr.u)}, cd * bright, c, l.road);
                     const double dd = dl / 1000;

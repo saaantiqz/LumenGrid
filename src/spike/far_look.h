@@ -33,7 +33,6 @@ struct FarView {
     float rows = 2.5f;
     float power = 0.5f;          // drawn lamps stand for the ones left out: intensity x (lamps stood for)^power
     float unhaze = 0.6f;         // share of the haze's reddening taken back, so white lamps stay white far out
-    float pull = 0;              // see pull_for
     float ground_mid = 13600;    // see ground_light_mid
     uint8_t states = 0;          // which of the two strengths of a lamp to give: kGlowNear | kGlowFar, see below; 0: as at this distance
     // Where else the camera may be, same frame: the lamps wanted from there are given too, so an outside view that swings to
@@ -45,18 +44,9 @@ struct FarView {
     int n_also = 0;
 };
 
-// X-Plane draws the wires of its power lines at least a pixel thick out to 20 km: seen from above they cover the street
-// lamps behind them, long dark lines through a city. A light moved straight towards the camera looks the same from
-// there, but is in front of the wires. `pull`: by which share of the way. far_lights writes a piece's lights that much
-// smaller around its origin, and the piece is put that much nearer the camera (pulled_origin): together every lamp stays
-// exactly where it is on screen. 0 where no wires are drawn or nothing is gained.
-constexpr float kWireLiftM = 35.0f;  // wires hang up to 36 m above the ground, lamps at about 9 m
-float pull_for(const FarView& v);
-bool pull_outdated(const FarView& now, float pull);  // it came closer or lower: more is needed now
-struct Pos3 { double x, y, z; };
-inline Pos3 pulled_origin(const Pos3& origin, const Pos3& camera, float pull) {
-    return {origin.x + (camera.x - origin.x) * pull, origin.y + (camera.y - origin.y) * pull, origin.z + (camera.z - origin.z) * pull};
-}
+// Every light stays at its real place, whatever the camera does. (Tried and dropped: far ones drawn a little nearer the camera,
+// in front of X-Plane's power lines. X-Plane moves the camera after the plugin has read it, so they slid about with every move,
+// and lights stood in front of the buildings that should hide them; docs/07 section 12.)
 
 // X-Plane's lamps light the ground under them, and that light ends at a distance (docs/07 section 9). Past it a lamp of
 // ours has to be stronger, or a dim line follows the camera across the city. The distance hangs on the camera, which an

@@ -107,7 +107,6 @@ inline bool keeps_lamps(int depth, int max_depth) { return depth == max_depth ||
 // same stretch to both: its lamps up close, ours from where they fade.
 constexpr float kXpLampLodM = 750.0f;
 constexpr double kHyst = 0.06;
-constexpr double kPullOffRad = 0.00012;            // lights drawn in front of the power lines: at most this far off on screen (a fifth of a pixel)
 constexpr double kProbeM = 60000.0;                // tiles this close are measured with terrain probes
 constexpr int kElevN = 256;                        // DSF terrain grid per tile (~400 m)
 constexpr int kMaxInFlight = 6, kMaxInFlightSeen = 24;  // files X-Plane loads at once; the second for lights on screen or waited for
@@ -171,13 +170,12 @@ struct TileWork {
 
 // What a far light file was written for (spike/far_look.h), and how its lights are shown now.
 struct FarFile {
-    float pull = 0;                        // spike::pull_for
     uint8_t states = 0;                    // spike::glow_states
     float near_t[4] = {}, far_t[4] = {};   // spike::glow_near and glow_far at the piece's corners, as written into it
 };
 struct FarShown : FarFile {
     float share[4] = {};                   // share of its lamps in their far strength at the corners, in quarters
-    Vec3 put, lit;                         // where the camera was (earth frame) when it was last placed, and when the shares were worked out
+    Vec3 lit;                              // where the camera was (earth frame) when the shares were worked out
     double lit_mid = 0;                    // spike::ground_light_mid then
     float off = 1;                         // how many times too bright or dim the piece still was, at its worst corner
 };
@@ -702,7 +700,7 @@ void job_write(Job& j) {
     // most of the city is seen at a shallow angle and the far lamps faded. Off: lamps shine evenly again.
     fx.aim = false;
     if (j.view.states == (spike::kGlowNear | spike::kGlowFar)) {
-        for (int i = 0; i < 4; ++i) { fx.glow_dataref[i] = kGlowDataref[i]; fx.box[i] = j.box[i] * (1 - j.view.pull); }
+        for (int i = 0; i < 4; ++i) { fx.glow_dataref[i] = kGlowDataref[i]; fx.box[i] = j.box[i]; }
         for (const auto& l : one[0].lights) j.both += l.cd_far > 0;
     }
     spike::FxCounts fc;
@@ -847,7 +845,7 @@ int g_quality = 2;
 XPLMDataRef dr_paused = nullptr, dr_fov = nullptr, dr_win_w = nullptr, dr_win_h = nullptr, dr_vis = nullptr, dr_zulu_w = nullptr, dr_vr = nullptr;
 int g_far_budget = 0;  // far light files that may still be written again this frame (the view moved on)
 int g_less_budget = 0;  // the same, for those that hold more lamps than it takes by now
-size_t g_why[6] = {};  // files written again: lamps missing, wrong strength, wires, more lamps than needed, glow; and pieces that took over from others
+size_t g_why[5] = {};  // files written again: lamps missing, wrong strength, more lamps than needed, glow; and pieces that took over from others
 size_t g_holes = 0;     // pieces that had nothing to show although they should, added up over the frames since the last status line
 int g_views_left = 0;   // pieces tick_views may still look at this frame
 size_t g_seen_waiting = 0;  // loads for lights on screen that did not start last frame
@@ -919,15 +917,10 @@ bool glow_shares(const Cell& c, FarShown& s) {
     return changed;
 }
 constexpr uint8_t kBothStates = spike::kGlowNear | spike::kGlowFar;
-// One instance, for the camera as it is now. Where its lights go when they are drawn nearer the camera, in front of the
-// power lines: spike::pull_for.
-void put_instance(XPLMInstanceRef inst, const XPLMDrawInfoDouble_t& pose, FarShown& s, float dusk) {
-    XPLMDrawInfoDouble_t p = pose;
-    const spike::Pos3 q = spike::pulled_origin({p.x, p.y, p.z}, {g_cx, g_cy, g_cz}, s.pull);
-    p.x = q.x; p.y = q.y; p.z = q.z;
+// One instance, always at its real place; only how many of its lamps show their far strength hangs on the camera.
+void put_instance(XPLMInstanceRef inst, const XPLMDrawInfoDouble_t& pose, const FarShown& s, float dusk) {
     const float fx[kFxN] = {dusk, g_fx[1], g_fx[2], s.share[0], s.share[1], s.share[2], s.share[3]};
-    xp_pos(inst, &p, fx);
-    s.put = g_cam_ecef;
+    xp_pos(inst, &pose, fx);
 }
 void place(Cell& c, float dusk) {
     if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
@@ -1379,7 +1372,6 @@ void ensure(int ci, int b) {
         if (b == kFarBand) {
             j.view = full_view(c);
             FarFile& f = c.far_file;
-            j.view.pull = f.pull = spike::pull_for(j.view);  // (for the lowest of its places)
             j.view.states = f.states = spike::glow_states(c.near_m, c.near_m + 2 * c.radius, g_ground_mid);
             cell_box(c, j.box);
             for (int i = 0; i < 4; ++i) spike::glow_range(j.view, j.box[i & 1], j.box[2 + (i >> 1)], &f.near_t[i], &f.far_t[i]);
@@ -1444,12 +1436,12 @@ void far_check(int ci, bool now_due = false) {
     if (!now_due) {
         const spike::FarView now = full_view(c);
         const spike::ViewChange ch = spike::view_change(written_view(c, now), now);
-        if (ch.more < spike::kViewMore && ch.light < spike::kViewLight && !spike::pull_outdated(now, c.far_now.pull)) {
+        if (ch.more < spike::kViewMore && ch.light < spike::kViewLight) {
             if (ch.less < spike::kViewLess || g_less_budget <= 0) return;
             --g_less_budget;
-            ++g_why[3];
-        } else ++g_why[ch.more >= spike::kViewMore ? 0 : ch.light >= spike::kViewLight ? 1 : 2];
-    } else ++g_why[4];
+            ++g_why[2];
+        } else ++g_why[ch.more >= spike::kViewMore ? 0 : 1];
+    } else ++g_why[3];
     --(now_due ? g_glow_budget : g_far_budget);
     c.fstate[kFarBand] = 0;
     c.stale[kFarBand] = true;
@@ -1563,7 +1555,7 @@ void walk(Node& n, double cx, double cy, double cz, bool force = false) {
         if (ready && (g_sync_load || g_switch_budget > 0)) {
             n.sub = want_sub;
             switched = true;
-            ++g_why[5];
+            ++g_why[4];
             g_switch_budget -= want_sub ? (int)n.kids.size() : 1;
         }
     }
@@ -2725,16 +2717,8 @@ void pace_fx() {
     }
 }
 
-// What hangs on where the camera is: pieces drawn nearer to it (spike::pull_for) are placed again once they would look a
-// fifth of a pixel off, and lamps near the end of X-Plane's ground light change their strength (glow_shares). Every piece
-// that needs it, in the same frame, those fading in or out too: an outside view moves hundreds of metres a frame, and
-// pieces that came later than others made the lights jump (first 2.0 build). About 1 us each.
-bool off_place(const FarShown& s, double near_m) {
-    if (s.pull <= 0) return false;
-    const Vec3 m = g_cam_ecef - s.put;
-    const double off = kPullOffRad / s.pull * std::max(1000.0, near_m);
-    return m.dot(m) > off * off;
-}
+// What hangs on where the camera is: lamps near the end of X-Plane's ground light change their strength (glow_shares). Every
+// piece that needs it, in the same frame, those fading in or out too. About 1 us each. Nothing is ever moved.
 bool glow_due(const FarShown& s, double near_m) {  // the camera moved by 1/500 of the distance: nothing to see before that
     if (s.states != kBothStates) return false;
     const Vec3 m = g_cam_ecef - s.lit;
@@ -2752,13 +2736,13 @@ void tick_follow() {
     for (int ci : g_live) {
         Cell& c = g_cells[ci];
         if (c.cur != kFarBand || !c.inst || c.hidden) continue;
-        if (off_place(c.far_now, c.near_m) || (glow_due(c.far_now, c.near_m) && glow_shares(c, c.far_now))) place(c, c.dusk_sent);
+        if (glow_due(c.far_now, c.near_m) && glow_shares(c, c.far_now)) place(c, c.dusk_sent);
     }
     for (Dissolve& d : g_dissolves)
         for (Ghost& g : d.out) {
             const Cell& c = g_cells[g.cell];
             if (c.gen != g.gen) continue;
-            if (off_place(g.far_now, c.near_m) || (glow_due(g.far_now, c.near_m) && glow_shares(c, g.far_now))) g.place();
+            if (glow_due(g.far_now, c.near_m) && glow_shares(c, g.far_now)) g.place();
         }
 }
 
@@ -2980,9 +2964,9 @@ float loop_cb(float, float, int, void*) {
             g_writes_done, g_loads_done, g_unloads, g_swaps, g_ground_mid / 1000, dr_fov ? XPLMGetDataf(dr_fov) : 0.0f, g_both);
         const Been& been = g_been.back();
         const Vec3 to_mid = been.n ? been.at[0] - been.at[been.n - 1] : Vec3{0, 0, 0};
-        log("stream: far files: %s %.1f km; written again so far: %zu lamps missing, %zu strength, %zu wires, %zu too many lamps, %zu glow; %zu hand-overs; pieces with nothing to show %.1f a frame",
+        log("stream: far files: %s %.1f km; written again so far: %zu lamps missing, %zu strength, %zu too many lamps, %zu glow; %zu hand-overs; pieces with nothing to show %.1f a frame",
             been.round ? been.outside ? "outside view, round about" : "in flight, round about" : been.n ? "free camera, places over" : "camera only", std::sqrt(to_mid.dot(to_mid)) / 1000, g_why[0], g_why[1],
-            g_why[2], g_why[3], g_why[4], g_why[5], (double)g_holes / std::max<size_t>(1, g_win.size()));
+            g_why[2], g_why[3], g_why[4], (double)g_holes / std::max<size_t>(1, g_win.size()));
         g_holes = 0;
         double n = (double)g_win.size();
         std::string steps;

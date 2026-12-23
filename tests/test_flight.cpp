@@ -26,7 +26,9 @@ std::string https_get(const char*, const char*, const char*) { return ""; }
 namespace {
 constexpr double kFps = 12, kFrame = 1 / kFps, kFrameLoading = 1 / 120.0;  // 12 FPS: a user's flight over Los Angeles (12-16)
 constexpr double kSettle = 1.5;  // seconds after a jump of the camera until the pieces must be right again
-struct Look { double off_px = 0; size_t lights = 0, late = 0, wrong[3] = {}; };  // late: over half a pixel off; wrong: too bright or dim, by over...
+// off_m: how far the lights are from their real place; off_px: the same on screen, seen from where the camera is one frame
+// after the plugin was told (X-Plane moves it later in the frame); late: over half a pixel; wrong: too bright or dim, by over...
+struct Look { double off_m = 0, off_px = 0; size_t lights = 0, late = 0, wrong[3] = {}; };
 constexpr double kWrong[3] = {1.2, 1.35, 1.7};
 
 // The light of the piece's side-street lamps, as a multiple of the lamp alone (far_look.h): as shown, and as it should be.
@@ -44,13 +46,15 @@ double shown_glow(const Cell& c, const FarShown& s, const float* value, double* 
     }
     return has;
 }
-Look look(double fov) {
+Look look(double fov, const Vec3& next) {
     Look o;
     const double focal = 960 / std::tan(fov * geo::kDeg / 2);
     auto one = [&](const Cell& c, XPLMInstanceRef inst, const XPLMDrawInfoDouble_t& pose, const FarShown& s, size_t lights) {
         const fake::Placed& p = fake::placed(inst);
-        const spike::Pos3 q = spike::pulled_origin({pose.x, pose.y, pose.z}, {g_cx, g_cy, g_cz}, s.pull);
-        const double px = std::sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y) + (p.z - q.z) * (p.z - q.z)) / std::max(1000.0, c.near_m) * focal;
+        const Vec3 real{pose.x, pose.y, pose.z}, a = Vec3{p.x, p.y, p.z} - next, b = real - next, d = a - b;
+        const double la = std::sqrt(a.dot(a)), lb = std::sqrt(b.dot(b)), m = std::sqrt(d.dot(d));
+        const double px = m > 0 ? std::sqrt(std::max(0.0, 2 - 2 * a.dot(b) / (la * lb))) * focal : 0;
+        o.off_m = std::max(o.off_m, m);
         double want;
         const double has = shown_glow(c, s, p.value, &want);
         o.off_px = std::max(o.off_px, px);
@@ -173,15 +177,15 @@ int main(int argc, char** argv) {
     std::vector<Part> parts;  // LG_PARTS=0,3,7: only these, in this order, so two halves can fly at the same time
     if (const char* only = std::getenv("LG_PARTS")) { for (const char* k = only; *k; ++k) if (*k >= '0' && *k < '0' + (int)std::size(all)) parts.push_back(all[*k - '0']); }
     else parts.assign(std::begin(all), std::end(all));
-    std::printf("lights off their place: most, share over 0.5 px (average / worst frame); glow wrong by 1.2 x, 1.35 x, 1.7 x: share of lights (average / worst frame);\njump: worst frame at 1.35 x in the first %.1f s, not in the others\n", kSettle);
-    std::printf("%-28s | %6s %11s | %11s %11s %11s %5s | %6s %6s %8s %7s | %s\n", "part", "px", "late", "1.2 x", "1.35 x", "1.7 x", "jump", "ms avg", "ms max", "places/f", "files/s", "lights");
+    std::printf("lights off their real place: most, in metres and in pixels one frame later, share over 0.5 px (average / worst frame); glow wrong by 1.2 x, 1.35 x, 1.7 x: share of lights (average / worst frame);\njump: worst frame at 1.35 x in the first %.1f s, not in the others\n", kSettle);
+    std::printf("%-28s | %7s %6s %11s | %11s %11s %11s %5s | %6s %6s %8s %7s | %s\n", "part", "metres", "px", "late", "1.2 x", "1.35 x", "1.7 x", "jump", "ms avg", "ms max", "places/f", "files/s", "lights");
     std::vector<size_t> film_from;
     for (const Part& p : parts) {
         const int n = (int)(p.s / kFrame), n0 = (int)(kSettle / kFrame);
-        double off = 0, late = 0, late_max = 0, wrong[3] = {}, wrong_max[3] = {}, ms = 0, ms_max = 0, lights = 0, jump = 0;
-        size_t rest0 = 0, why0[6], asks[5] = {};
+        double off = 0, off_m = 0, late = 0, late_max = 0, wrong[3] = {}, wrong_max[3] = {}, ms = 0, ms_max = 0, lights = 0, jump = 0;
+        size_t rest0 = 0, why0[5], asks[5] = {};
         const size_t l0 = g_loads_done;
-        std::copy(g_why, g_why + 6, why0);
+        std::copy(g_why, g_why + 5, why0);
         film_from.push_back(film::frames.size());
         const size_t w0 = g_writes_done, p0 = fake::placements;
         for (int i = 0; i < n; ++i) {
@@ -197,24 +201,26 @@ int main(int argc, char** argv) {
             film::shoot();
             for (const LoadReq& q : g_load_reqs) { const Cell& k = g_cells[q.cell]; ++asks[k.hole && g_frame - k.hole <= 8 ? 0 : (k.wait_last && g_frame - k.wait_last <= 8) || (k.soon && g_frame - k.soon <= 8) ? 1 : q.seen ? 2 : k.cur >= 0 ? 3 : 4]; }
             ms += m; ms_max = std::max(ms_max, m);
-            const Look l = look(v.fov);
+            const Pose then = p.at((i + 1) * kFrame);
+            const Look l = look(v.fov, {then.x + (p.name == all[0].name ? 250.0 * (i + 1) * kFrame : 0), then.y, then.z});
             off = std::max(off, l.off_px);
+            off_m = std::max(off_m, l.off_m);
             if (i < n0) { jump = std::max(jump, 100.0 * l.wrong[1] / std::max<size_t>(1, l.lights)); continue; }
             const double pct = 100.0 / std::max<size_t>(1, l.lights), la = pct * l.late;
             late += la / (n - n0); late_max = std::max(late_max, la);
             for (int k = 0; k < 3; ++k) { wrong[k] += pct * l.wrong[k] / (n - n0); wrong_max[k] = std::max(wrong_max[k], pct * l.wrong[k]); }
             lights += (double)l.lights / (n - n0);
         }
-        std::printf("%-28s | %6.2f %5.1f/%5.1f | %5.1f/%5.1f %5.1f/%5.1f %5.1f/%5.1f %5.1f | %6.2f %6.2f %8.0f %7.0f | %.0f\n", p.name, off, late, late_max, wrong[0], wrong_max[0], wrong[1], wrong_max[1], wrong[2], wrong_max[2], jump, ms / n, ms_max, (double)(fake::placements - p0) / n, (g_writes_done - w0) / p.s, lights);
+        std::printf("%-28s | %7.1f %6.2f %5.1f/%5.1f | %5.1f/%5.1f %5.1f/%5.1f %5.1f/%5.1f %5.1f | %6.2f %6.2f %8.0f %7.0f | %.0f\n", p.name, off_m, off, late, late_max, wrong[0], wrong_max[0], wrong[1], wrong_max[1], wrong[2], wrong_max[2], jump, ms / n, ms_max, (double)(fake::placements - p0) / n, (g_writes_done - w0) / p.s, lights);
 
-        std::printf("    written again: lamps missing %zu, strength %zu, wires %zu, too many %zu, glow %zu; pieces taking over %zu\n", g_why[0] - why0[0], g_why[1] - why0[1], g_why[2] - why0[2], g_why[3] - why0[3], g_why[4] - why0[4], g_why[5] - why0[5]);
+        std::printf("    written again: lamps missing %zu, strength %zu, too many %zu, glow %zu; pieces taking over %zu\n", g_why[0] - why0[0], g_why[1] - why0[1], g_why[2] - why0[2], g_why[3] - why0[3], g_why[4] - why0[4]);
         std::printf("    loads a frame %.1f; waiting to load, average: nothing shown %zu, takes over %zu, seen %zu, other band %zu, ahead %zu\n", (double)(g_loads_done - l0) / n, asks[0] / n, asks[1] / n, asks[2] / n, asks[3] / n, asks[4] / n);
         const size_t rest_writes = g_writes_done - rest0;  // in the last second
         if (&p == &parts.back()) std::printf("files written in the last second at rest: %zu\n", rest_writes);
         std::fflush(stdout);
         if (!real) {
             if (&p == &parts.back()) check(rest_writes < 5, "a camera at rest: no file is written again");
-            check(off < 0.5, "no light is half a pixel away from its place");
+            check(off_m < 0.01 && off < 0.01, "every light stays at its real place, whatever the camera does");
             const bool easy = !p.fast;  // the camera of a flight, or at rest: nothing to see at all
             check(easy ? wrong[1] < 2 && wrong_max[1] < 8 : wrong[1] < 15 && wrong_max[2] < 8, "the glow follows the camera");
         }

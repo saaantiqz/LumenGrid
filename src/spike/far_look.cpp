@@ -136,20 +136,6 @@ bool glow_outdated(uint8_t states, double nearest, double farthest, double groun
     return states && ((!(states & kGlowNear) && nearest < 1.4 * ground_mid) || (!(states & kGlowFar) && farthest > 0.65 * ground_mid));
 }
 
-static float pull_from(double x, double y, double z) {
-    const double r2 = x * x + z * z, d = std::sqrt(r2 + y * y), h = y + r2 / (2.0 * kEarthR);
-    // All or nothing: it cannot be seen, so there is no need to let it come in slowly (each step would be a new file).
-    return d > 5000.0 && d < 24000.0 && h > 1.0 ? std::min(0.05f, kWireLiftM / (float)h) : 0.0f;
-}
-float pull_for(const FarView& v) {
-    float p = pull_from(v.x, v.y, v.z);
-    for (int i = 0; i < v.n_also; ++i) p = std::max(p, pull_from(v.also[i].x, 0.2 * v.also[i].y, v.also[i].z));  // it may well come lower there
-    return p;
-}
-bool pull_outdated(const FarView& now, float pull) {
-    return pull < 0.5f * pull_from(now.x, now.y, now.z);  // wires would show again; too much does no harm and ends with the next file
-}
-
 void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<LodLight>& out) {
     out.clear();
     out.reserve(in.size());
@@ -213,11 +199,6 @@ void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<L
         c[2] = std::min(top, c[2] * std::exp(h / 1.05f));
         const float m = std::max({c[0], c[1], c[2], 1e-3f});
         q.r = c[0] / m; q.g = c[1] / m; q.b = c[2] / m;
-        if (v.pull > 0) {  // nearer the camera, so a little less intensity for the same look
-            const float k = 1.0f - v.pull;
-            q.x *= k; q.y *= k; q.z *= k;
-            q.cd *= k * k;
-        }
         q.cd_far = q.cd * stronger;
         out.push_back(q);
     }

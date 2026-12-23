@@ -18,6 +18,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 
 static int g_fail = 0;
 #define CHECK(c)                                                                           \
@@ -461,42 +462,20 @@ int main(int argc, char** argv) {
             far_lights(in, moved, again);
             CHECK(all.size() == again.size() && !all.empty() && all.size() < in.size());
         }
-        // Lights drawn in front of the power lines: every lamp stays where it is on screen, but higher than the wires.
+        // Every lamp is written at its real place, from wherever it is looked at.
         {
-            for (double h : {900.0, 1514.0, 4000.0, 8250.0, 11400.0})
-                for (double km : {8.0, 12.0, 20.0}) {
-                    if (h > km * 900) continue;
+            std::set<std::tuple<float, float, float>> real;
+            for (const auto& l : town) real.insert({l.x, l.y, l.z});
+            for (double h : {60.0, 900.0, 1514.0, 8250.0})
+                for (double km : {2.0, 6.0, 12.0, 20.0}) {
                     FarView v;
-                    const double ground = std::sqrt(km * km * 1e6 - h * h);
-                    v.x = 0.6 * ground; v.z = -0.8 * ground; v.y = h - ground * ground / (2 * 6371000.0);
-                    std::vector<LodLight> a, p;
+                    v.x = 600 * km; v.z = -800 * km; v.y = h;
+                    v.states = kGlowNear | kGlowFar;
+                    std::vector<LodLight> a;
                     far_lights(town, v, a);
-                    v.pull = pull_for(v);
-                    CHECK(v.pull > 0.002f && v.pull <= 0.05f && !pull_outdated(v, v.pull) && pull_outdated(v, 0));
-                    far_lights(town, v, p);
-                    CHECK(a.size() == p.size());
-                    // The camera flies on until the piece is placed again (spike_stream.cpp: 0.00012 rad): a fifth of a pixel.
-                    for (double moved : {0.0, 0.00012 / v.pull * std::max(6000.0, km * 1000 - 9200)}) {  // from the nearest lamp
-                        const Pos3 cam{v.x + moved, v.y, v.z}, o = pulled_origin({0, 0, 0}, {v.x, v.y, v.z}, v.pull);
-                        double off = 0, lift = 1e9;
-                        for (size_t i = 0; i < std::min(a.size(), p.size()); ++i) {
-                            const double ax = a[i].x - cam.x, ay = a[i].y - cam.y, az = a[i].z - cam.z;
-                            const double qx = o.x + p[i].x - cam.x, qy = o.y + p[i].y - cam.y, qz = o.z + p[i].z - cam.z;
-                            const double cx = ay * qz - az * qy, cy = az * qx - ax * qz, cz = ax * qy - ay * qx;
-                            const double la = std::sqrt(ax * ax + ay * ay + az * az), lp = std::sqrt(qx * qx + qy * qy + qz * qz);
-                            if (la < 6000) continue;  // the edge of this 9 km town that is closer than wires matter
-                            off = std::max(off, std::sqrt(cx * cx + cy * cy + cz * cz) / (la * lp));
-                            lift = std::min(lift, o.y + p[i].y - a[i].y);
-                        }
-                        CHECK(off < (moved > 0 ? 0.00015 : 0.00001));
-                        CHECK(lift > 27);  // wires up to 36 m, lamps at 9 m
-                    }
+                    CHECK(!a.empty());
+                    for (const auto& l : a) CHECK(real.count({l.x, l.y, l.z}));
                 }
-            FarView v;
-            v.y = 1500;
-            v.x = 4000; CHECK(pull_for(v) == 0);   // close by, wires look like wires
-            v.x = 27000; CHECK(pull_for(v) == 0);  // X-Plane draws none there
-            CHECK(!pull_outdated(v, 0));
         }
         // The glow (far_look.h). Where X-Plane's ground light ends depends on the view: measured on three pictures.
         {

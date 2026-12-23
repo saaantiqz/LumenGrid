@@ -35,7 +35,6 @@ void loaded(const void* obj, void* ref) {
     f.src = c.src; f.band = r.band; f.cell = r.cell;
     f.near_m = r.band <= 1 ? kXpLampLodM + c.radius : 0;
     f.view = written_view(c, far_view(c));
-    f.view.pull = 0;  // it moves a lamp and changes nothing one sees
     no_glow(f.view);
     file_of[obj] = (int)files.size();
     files.push_back(std::move(f));
