@@ -134,12 +134,25 @@ inline uint64_t key2(int i, int j) { return ((uint64_t)(uint32_t)(i + (1 << 20))
 // ---- tiles and cells ----------------------------------------------------------------------------
 using Lights = std::vector<spike::LodLight>;
 
-struct CellBuild {
-    int level, parent;  // level = tree depth (0 = tile); parent: index into TileWork::cells, -1 for the tile
-    double lat, lon, h, radius, size_m;
-    float top;  // height of the highest lamp in its square, metres above sea level
-    std::string name;
-    std::shared_ptr<const spike::PieceSrc> src;
+// One piece of a tile: what a worker knows of it. A big area has 100,000 of them and more, and most are never close enough to
+// be of use, so each is small, and the rest (Cell) is only made for a piece when it is first looked at (piece()).
+struct Node {
+    std::shared_ptr<const spike::PieceSrc> src;  // its lamps and where its own frame stands; never null
+    const std::string* dir = nullptr;            // the tile's folder, of its Tree
+    float radius = 0, size_m = 0;
+    float top = 0;              // height of the highest lamp in its square, metres above sea level
+    int cell = -1;              // in g_cells, once it was looked at
+    int32_t first_kid = 0;      // its quarters lie next to each other, this many places after it
+    uint16_t ix = 0, iy = 0;    // its square: 1 / 2^level degree
+    uint8_t level = 0, n_kids = 0;
+    bool sub = false, kids_live = false;  // shown as its quarters; one of them may still show something
+    struct Kids { Node* b; int n; Node* begin() const { return b; } Node* end() const { return b + n; } int size() const { return n; } bool empty() const { return !n; } };
+    Kids kids() const { return {const_cast<Node*>(this) + first_kid, n_kids}; }
+};
+struct Tree {
+    std::string dir;
+    std::vector<Node> nodes;    // [0]: the whole tile. Never grows once built: pieces find their quarters by place
+    size_t lamp_bytes = 0;
 };
 
 // Everything a tile needs while it is being built; handed between worker and main thread, one at a time.
@@ -168,11 +181,7 @@ struct TileWork {
     std::unordered_map<uint64_t, uint32_t> index;
     std::vector<float> lat_h;
     size_t probed = 0, probe_miss = 0;
-    std::vector<CellBuild> cells;
-    // Main-thread setup of the built tile, a slice per frame: cells made so far and the tree links.
-    size_t setup_i = 0;
-    std::vector<int> cell_of;
-    std::vector<std::vector<int>> kids;
+    std::shared_ptr<Tree> tree;
 };
 
 // What a far light file was written for (spike/far_look.h), and how its lights are shown now.
@@ -247,7 +256,7 @@ struct Cell {
     float dusk_sent = 0;     // the dusk value its instance was last given
     uint32_t both = 0, both_n = 0;  // lamps held in two strengths: in its far file, in its instance
     std::unique_ptr<Lean> lean;     // once it had a lean file
-    float top = 0;           // CellBuild::top
+    float top = 0;           // Node::top
     uint8_t hill = kInSight; // what is between it and the camera (behind_hill)
     bool sky = false;        // in g_sky_cells
     double sky_t = 0, hill_t = 0;  // when the walk last asked about it; since when it is kMaybe
@@ -279,6 +288,7 @@ constexpr double kXpBlockUs = 2000.0;  // a single call this slow: X-Plane is bu
 constexpr double kXpFrameUs = 2500.0;  // all object calls of one frame
 int g_switch_budget = 0;
 int g_switch_denied = 0;    // switches put off this frame (budget): the picture is not settled yet
+int g_seen_denied = 0, g_seen_first = 0;  // of those, pieces the camera sees or that show nothing: this frame and the last
 double g_xp_frame_us = 0;   // this frame's object calls
 double g_xp_cost_us = 10;   // recent cost of one call: rises at once, falls slowly
 bool g_xp_busy = false;     // this frame: no more switches
@@ -386,8 +396,7 @@ void inst_drop(int ci) {
     if (XPLMInstanceRef i = inst_take(ci)) xp_destroy(i);
 }
 
-enum TileState { T_QUEUED, T_READING, T_PROBE, T_BUILDING, T_SETUP, T_READY, T_EMPTY };
-struct Node { int cell = -1; bool sub = false, kids_live = false; std::vector<Node> kids; };  // kids_live: a child may still show something
+enum TileState { T_QUEUED, T_READING, T_PROBE, T_BUILDING, T_READY, T_EMPTY };
 struct Tile {
     int lat = 0, lon = 0;
     uint32_t gen = 0;
@@ -400,8 +409,8 @@ struct Tile {
     bool revealing = false;      // just took over: the sweep is still showing it (not walked meanwhile)
     double near_m = 0;
     std::shared_ptr<TileWork> work;
-    Node root;
-    size_t lamps = 0, cells = 0;
+    std::shared_ptr<Tree> tree;  // when T_READY
+    size_t lamps = 0;
     std::string dir;
 };
 std::map<std::pair<int, int>, Tile> g_tiles;
@@ -743,44 +752,52 @@ void job_build(Job& j) {
         return r;
     };
     const double kx = 111320.0 * std::cos((w.lat + 0.5) * geo::kDeg);
-    std::vector<std::map<uint32_t, int>> pos(kTreeDepth + 1);
-    char name[48];
-    for (int d = 0; d <= w.max_depth; ++d) {
-        const double deg = 1.0 / (1 << d);
-        for (auto& [key, a] : lvl[d]) {
-            int ix = int(key & 0xFFFF), iy = int(key >> 16);
-            double s = w.lat + iy * deg, wst = w.lon + ix * deg;
-            CellBuild cb;
-            cb.level = d;
-            cb.parent = d ? pos[d - 1].at(((uint32_t)(iy >> 1) << 16) | (uint32_t)(ix >> 1)) : -1;
-            size_t n = a.idx.size();
-            cb.lat = a.la / n;
-            cb.lon = a.lo / n;
-            cb.h = a.h / n;
-            cb.top = (float)a.top;
-            cb.radius = radius(cb.lat, cb.lon, s, wst, s + deg, wst + deg);
-            cb.size_m = std::max(deg * 110574.0, deg * kx);
-            std::snprintf(name, sizeof name, "q%d_%d_%d", d, ix, iy);
-            cb.name = name;
-            if (keeps_lamps(d, w.max_depth)) cb.src = cell_lights(w, a.idx, ground, cb.lat, cb.lon, cb.h, shown_from(d, w.max_depth, cb.size_m));
-            pos[d][key] = (int)w.cells.size();
-            w.cells.push_back(std::move(cb));
+    auto tree = std::make_shared<Tree>();
+    tree->dir = j.path;
+    std::vector<Node>& nodes = tree->nodes;
+    size_t total = 0;
+    for (const auto& l : lvl) total += l.size();
+    nodes.reserve(total);
+    auto add = [&](int d, uint32_t ix, uint32_t iy, Acc& a) {
+        const double deg = 1.0 / (1 << d), s = w.lat + iy * deg, wst = w.lon + ix * deg;
+        const double lat = a.la / a.idx.size(), lon = a.lo / a.idx.size(), h = a.h / a.idx.size();
+        Node n;
+        n.level = (uint8_t)d; n.ix = (uint16_t)ix; n.iy = (uint16_t)iy;
+        n.dir = &tree->dir;
+        n.top = (float)a.top;
+        n.radius = (float)radius(lat, lon, s, wst, s + deg, wst + deg);
+        n.size_m = (float)std::max(deg * 110574.0, deg * kx);
+        if (keeps_lamps(d, w.max_depth)) n.src = cell_lights(w, a.idx, ground, lat, lon, h, shown_from(d, w.max_depth, n.size_m));
+        else {  // a piece in between: made of the lamps of the next finer level that keeps some, below
+            auto p = std::make_shared<spike::PieceSrc>();
+            p->lat = lat; p->lon = lon; p->h = h;
+            n.src = std::move(p);
         }
-        lvl[d].clear();  // free index lists as we go
+        nodes.push_back(std::move(n));
+    };
+    for (auto& [key, a] : lvl[0]) add(0, key & 0xFFFF, key >> 16, a);
+    std::vector<int> parent(nodes.size(), -1);
+    for (size_t i = 0; i < nodes.size(); ++i) {  // each one's quarters go to the end: level after level, brothers together
+        const int d = nodes[i].level + 1;
+        if (d > w.max_depth) break;
+        nodes[i].first_kid = (int32_t)(nodes.size() - i);
+        for (uint32_t q = 0; q < 4; ++q) {
+            const uint32_t ix = nodes[i].ix * 2u + (q & 1), iy = nodes[i].iy * 2u + (q >> 1);
+            const auto it = lvl[d].find(iy << 16 | ix);
+            if (it == lvl[d].end()) continue;
+            add(d, ix, iy, it->second);
+            std::vector<uint32_t>().swap(it->second.idx);  // free index lists as we go
+            parent.push_back((int)i);
+            ++nodes[i].n_kids;
+        }
     }
-    // The pieces in between: from the lamps of the next finer level that keeps some.
-    std::vector<std::shared_ptr<spike::PieceSrc>> made(w.cells.size());
-    for (size_t i = 0; i < w.cells.size(); ++i) {
-        CellBuild& cb = w.cells[i];
-        if (cb.src) continue;
-        made[i] = std::make_shared<spike::PieceSrc>();
-        made[i]->lat = cb.lat; made[i]->lon = cb.lon; made[i]->h = cb.h;
-        cb.src = made[i];
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (!keeps_lamps(nodes[i].level, w.max_depth) || !nodes[i].src->own.size()) continue;
+        for (int p = parent[i]; p >= 0 && !keeps_lamps(nodes[p].level, w.max_depth); p = parent[p])
+            std::const_pointer_cast<spike::PieceSrc>(nodes[p].src)->parts.push_back(nodes[i].src);  // nobody else has it yet
     }
-    for (size_t i = 0; i < w.cells.size(); ++i) {
-        if (made[i] || !w.cells[i].src->own.size()) continue;
-        for (int p = w.cells[i].parent; p >= 0 && made[p]; p = w.cells[p].parent) made[p]->parts.push_back(w.cells[i].src);
-    }
+    for (const Node& n : nodes) tree->lamp_bytes += n.src->bytes();
+    w.tree = std::move(tree);
     w.lamps.clear();
     w.lamps.shrink_to_fit();
     std::string dir = g_gen_dir + j.path;  // tile folder; its objects name lamp_alb.png next to them
@@ -1207,7 +1224,7 @@ void free_cell(int ci) {
     Cell& c = g_cells[ci];
     for (auto& o : c.obj)
         if (o) { xp_unload(o); o = nullptr; ++g_unloads; }
-    if (c.src) { g_src_bytes -= c.src->bytes(); g_trash.push_back(std::move(c.src)); }
+    if (c.src) g_trash.push_back(std::move(c.src));
     spike::renew_piece(c);
     g_free_cells.push_back(ci);
 }
@@ -1223,6 +1240,25 @@ int alloc_cell() {
     g_cells.emplace_back();
     g_cells.back().alive = true;
     return (int)g_cells.size() - 1;
+}
+// What a frame needs to know of a piece; made when it is first asked for.
+Cell& piece(Node& n) {
+    if (n.cell >= 0) return g_cells[n.cell];
+    n.cell = alloc_cell();
+    Cell& c = g_cells[n.cell];
+    c.level = n.level;
+    c.size_m = n.size_m;
+    c.lat = n.src->lat;
+    c.lon = n.src->lon;
+    c.h = n.src->h;
+    c.radius = n.radius;
+    c.top = n.top;
+    c.src = n.src;
+    char name[48];
+    std::snprintf(name, sizeof name, "q%d_%d_%d", n.level, n.ix, n.iy);
+    c.path = *n.dir + plat::kSep + name;
+    c.stamp = g_walk_t;
+    return c;
 }
 
 void take_loaded(XPLMObjectRef obj, LoadRef* r);
@@ -1687,9 +1723,12 @@ bool in_view(const Cell& c, double spare) {
     return l < 2 * c.radius || std::acos(std::clamp(d.dot(g_cam_fwd) / l, -1.0, 1.0)) < g_view_half + std::asin(std::min(1.0, c.radius / l)) + spare;
 }
 // Worth a lean file: on screen or nearly, and the camera stays around long enough for it to be loaded and used.
-bool lean_wanted(const Cell& c) {
+// Pieces outside the view get one when those in it have theirs: X-Plane goes through their lights too.
+double g_lean_seen_t = 0;  // when one in view was last asked for
+constexpr double kLeanRestS = 1.0;
+bool lean_wanted(const Cell& c, bool unseen_too = false) {
     return !g_sync_load && !g_day_off && c.want == kFarBand && c.obj[kFarBand] && g_stir * kLeanSpareS < kLeanBeside * (c.near_m + c.radius) &&
-           g_walk_t - g_zoom_t > 0.4e6 && in_view(c, 0.3);
+           g_walk_t - g_zoom_t > 0.4e6 && ((unseen_too && g_walk_t - g_lean_seen_t > kLeanRestS * 1e6) || in_view(c, 0.3));
 }
 void ensure(int ci, int b);
 void lean_ask(int ci) {
@@ -1761,7 +1800,10 @@ void tick_leans() {
         Cell& c = g_cells[ci];
         if (!is_far(c.cur) || c.want != kFarBand) continue;
         lean_check(c);
-        if ((!c.lean || !c.lean->ok || c.lean->late || c.fstate[kLeanBand] == 0) && g_lean_budget >= 1 && lean_wanted(c)) lean_ask(ci);
+        if ((!c.lean || !c.lean->ok || c.lean->late || c.fstate[kLeanBand] == 0) && g_lean_budget >= 1 && lean_wanted(c, true)) {
+            if (in_view(c, 0.3)) g_lean_seen_t = g_walk_t;
+            lean_ask(ci);
+        }
     }
 }
 
@@ -1918,12 +1960,13 @@ bool up_to_date(int ci) {
     return g_frame - c.wait_from > kWaitFrames;
 }
 
-void visit(const Node& n, double cx, double cy, double cz) {
+// A big piece much closer than it is ever shown from: its small pieces are, so it needs no file of its own.
+bool too_close(const Node& n, const Cell& c) { return !n.kids().empty() && c.near_m < 0.7 * kSplitK * c.size_m; }
+void visit(Node& n, double cx, double cy, double cz) {
+    Cell& c = piece(n);
     const int ci = n.cell;
-    Cell& c = g_cells[ci];
     cell_near(c, cx, cy, cz);
-    // A big piece much closer than it is ever shown from: its small pieces are, so it needs no file of its own.
-    if (!n.kids.empty() && c.near_m < 0.7 * kSplitK * c.size_m) {
+    if (too_close(n, c)) {
         c.want = c.near_m > g_vis_radius ? -1 : want_band(c);
         return;
     }
@@ -1950,10 +1993,11 @@ void visit(const Node& n, double cx, double cy, double cz) {
 // Only subtrees that were split can hold anything shown: everything else is skipped, so a frame touches
 // the pieces in use, not the whole tree (a full walk of ~250,000 pieces cost 13-15 ms per frame).
 void deactivate(Node& n) {
+    if (n.cell < 0) return;  // never looked at
     g_cells[n.cell].tgt = -1;
     if (!n.sub) return;
     n.sub = false;
-    for (Node& k : n.kids) deactivate(k);
+    for (Node& k : n.kids()) deactivate(k);
 }
 
 // Creating and taking down instances is X-Plane's slow part (a big detail switch made thousands in one frame,
@@ -1962,11 +2006,20 @@ void deactivate(Node& n) {
 constexpr double kStaggerM = 25000.0;  // tiles further than this are walked every 4th frame
 constexpr double kWalkBudgetUs = 4000.0;
 constexpr double kJoinS = 8.0;
+// May this piece change now? What the camera sees goes first, and what shows nothing yet: while some of it had to wait in the
+// last frame, the rest waits. (After a jump of the camera, hundreds of pieces behind it used up what X-Plane can take.)
+bool take_switch(const Cell& c, int n = 1) {
+    if (g_sync_load) return true;
+    const bool first = (g_switch_budget <= 0 || g_seen_first) && (c.cur < 0 || in_view(c, 0.3));
+    if (g_switch_budget > 0 && (!g_seen_first || first)) { g_switch_budget -= n; return true; }
+    ++g_switch_denied;
+    g_seen_denied += first;
+    return false;
+}
 int gate_band(Cell& c, int sb, bool force) {
     if (!spike::costs_change(sb, c.cur, g_day_off) || force || g_sync_load || c.must_show) return sb;
-    if (g_switch_budget > 0) { --g_switch_budget; return sb; }
-    if (g_hold.left > 0 && holding_back() && (c.cur < 0 || (c.cur == kLeanBand && sb == kFarBand))) { --g_hold.left; return sb; }  // somebody would miss it
-    ++g_switch_denied;
+    if (g_switch_budget <= 0 && g_hold.left > 0 && holding_back() && (c.cur < 0 || (c.cur == kLeanBand && sb == kFarBand))) { --g_hold.left; return sb; }  // somebody would miss it
+    if (take_switch(c)) return sb;
     return c.cur >= 0 && c.obj[c.cur] ? c.cur : -1;
 }
 // Whether a node wants its children shown instead of itself (with hysteresis on the side it is on).
@@ -1978,19 +2031,40 @@ bool wants_sub(const Node& n, const Cell& c) {
     return edge || (n.sub ? c.near_m < split * (1 + kHyst) : c.near_m < split * (1 - kHyst));
 }
 
+// Can this piece take over from the one it is a quarter of? One that is too close for a file of its own passes that on to its
+// own quarters: without that a camera that came down fast left the big piece with its few lights on screen for good.
+bool loaded(Node& n, double cx, double cy, double cz) {
+    Cell& c = g_cells[n.cell];
+    if (c.near_m > g_vis_radius || behind_hill(n.cell)) return true;  // shows nothing anyway
+    if (too_close(n, c)) {
+        bool all = true;
+        for (Node& k : n.kids()) { visit(k, cx, cy, cz); all = loaded(k, cx, cy, cz) && all; }
+        return all;
+    }
+    if (first_band(c) >= 0) return true;
+    c.soon = g_frame;
+    return false;
+}
+bool in_date(const Node& n) {
+    if (!too_close(n, g_cells[n.cell])) return up_to_date(n.cell);
+    bool all = true;
+    for (const Node& k : n.kids()) all = k.cell >= 0 && in_date(k) && all;
+    return all;
+}
+
 // force: the parent just handed over to this node this frame, so it must show what it can now.
 void walk(Node& n, double cx, double cy, double cz, bool force = false) {
     Cell& c = g_cells[n.cell];
     auto show = [&](bool now) {
         if (behind_hill(n.cell)) {  // its files stay ready; a few a frame go
-            c.tgt = c.cur >= 0 && g_switch_budget <= 0 ? c.cur : -1;
+            c.tgt = c.cur >= 0 && (g_switch_budget <= 0 || g_seen_first) ? c.cur : -1;
             if (c.cur >= 0 && c.tgt < 0) --g_switch_budget;
             return;
         }
         c.tgt = now ? first_band(c) : gate_band(c, first_band(c), false);
         if (c.want >= 0 && first_band(c) < 0) { c.hole = g_frame; ++g_holes; }
     };
-    if (n.kids.empty()) { show(force); return; }
+    if (n.kids().empty()) { show(force); return; }
     const double split = kSplitK * c.size_m;
     bool want_sub = wants_sub(n, c);
     // Joined again only after a while: an outside view that swings would have pieces split and joined all the time, and
@@ -1998,7 +2072,7 @@ void walk(Node& n, double cx, double cy, double cz, bool force = false) {
     if (want_sub) c.split_t = g_walk_t;
     else if (n.sub && !g_sync_load && g_walk_t - c.split_t < kJoinS * 1e6) want_sub = true;
     if (c.near_m < split * 1.3 || n.sub || want_sub)
-        for (Node& k : n.kids) visit(k, cx, cy, cz);  // prefetch the next level
+        for (Node& k : n.kids()) visit(k, cx, cy, cz);  // prefetch the next level
     bool switched = false;
     if (want_sub && !n.sub && c.cur < 0 && !n.kids_live) {
         // Too coarse for its distance and showing nothing: hand straight over to the pieces (nothing to hand over,
@@ -2007,28 +2081,23 @@ void walk(Node& n, double cx, double cy, double cz, bool force = false) {
     } else if (want_sub != n.sub) {
         bool ready = true;
         if (want_sub) {
-            for (Node& k : n.kids) {
-                Cell& kc = g_cells[k.cell];
-                if (first_band(kc) < 0 && kc.near_m <= g_vis_radius && !behind_hill(k.cell)) { ready = false; kc.soon = g_frame; }  // past the edge: shows nothing anyway
-            }
-            if (ready) for (Node& k : n.kids) ready = up_to_date(k.cell) && ready;  // (all are asked, not only the first)
+            for (Node& k : n.kids()) ready = loaded(k, cx, cy, cz) && ready;  // (all are asked, not only the first)
+            if (ready) for (Node& k : n.kids()) ready = in_date(k) && ready;
         } else if (first_band(c) >= 0) ready = up_to_date(n.cell);
         else { ready = false; c.soon = g_frame; }
-        if (ready && !g_sync_load && g_switch_budget <= 0) ++g_switch_denied;
-        if (ready && (g_sync_load || g_switch_budget > 0)) {
+        if (ready && take_switch(c, want_sub ? n.kids().size() : 1)) {
             n.sub = want_sub;
             switched = true;
             ++g_why[4];
-            g_switch_budget -= want_sub ? (int)n.kids.size() : 1;
         }
     }
     if (n.sub) n.kids_live = true;
     if (n.sub) {
         c.tgt = -1;
-        for (Node& k : n.kids) walk(k, cx, cy, cz, force || switched);
+        for (Node& k : n.kids()) walk(k, cx, cy, cz, force || switched);
     } else {
         show(switched || force);
-        for (Node& k : n.kids) deactivate(k);
+        for (Node& k : n.kids()) deactivate(k);
     }
 }
 
@@ -2036,13 +2105,13 @@ void walk(Node& n, double cx, double cy, double cz, bool force = false) {
 bool cut_ready(const Node& n) {
     const Cell& c = g_cells[n.cell];
     if (n.sub) {
-        for (const Node& k : n.kids)
+        for (const Node& k : n.kids())
             if (!cut_ready(k)) return false;
         return true;
     }
     if (c.near_m > g_vis_radius) return true;
     if (first_band(c) < 0) return false;
-    return n.kids.empty() || !wants_sub(n, c);
+    return n.kids().empty() || !wants_sub(n, c);
 }
 
 // Fade-in: lights that appear where nothing was shown (a new tile or block, not a switch between levels of
@@ -2087,7 +2156,7 @@ void apply(Node& n, bool covered = false, bool hidden = false, Dissolve* dis = n
         ++g_swaps;
     }
     if (n.sub || n.kids_live) {  // one more pass after a merge, to take the children's instances away
-        for (Node& k : n.kids) apply(k, covered || was, hidden, dis);
+        for (Node& k : n.kids()) apply(k, covered || was, hidden, dis);
         n.kids_live = n.sub;
     }
     if (mine) start_dissolve(std::move(own));
@@ -2117,6 +2186,8 @@ void select_lamps() {
     g_pose_budget = 150;
     g_switch_budget = g_sync_load ? (1 << 30) : xp_switch_allowance();
     g_switch_denied = 0;
+    g_seen_first = g_seen_denied;
+    g_seen_denied = 0;
     take_late_loads();
     run_reveal();
     g_far_budget = g_sync_load ? 0 : g_been.back().outside ? 24 : 6;  // in the cockpit slowly, so nobody sees it
@@ -2134,13 +2205,13 @@ void select_lamps() {
     for (auto& [k, t] : g_tiles) {
         if (!g_sync_load && qpc_us() - t_sel0 > kWalkBudgetUs) g_switch_budget = 0;  // over time: all keep what they show
         if (t.repl && swaps_left > 0 && try_swap(t)) --swaps_left;
-        if (t.state != T_READY || t.root.cell < 0 || t.revealing) continue;
+        if (t.state != T_READY || !t.tree || t.revealing) continue;
         // Far tiles change slowly: each is walked every 4th frame (in turn), near ones every frame.
         ++ti;
         if (g_tune.stagger && !g_sync_load && !t.fresh && t.near_m > kStaggerM && ((g_frame + ti) & 3) != 0) continue;
-        visit(t.root, cx, cy, cz);
-        walk(t.root, cx, cy, cz, t.fresh);  // just swapped in: shows everything it has now, whatever the budget
-        apply(t.root, t.fresh);
+        visit(t.tree->nodes[0], cx, cy, cz);
+        walk(t.tree->nodes[0], cx, cy, cz, t.fresh);  // just swapped in: shows everything it has now, whatever the budget
+        apply(t.tree->nodes[0], t.fresh);
         t.fresh = false;
     }
     double t_walk = qpc_us();
@@ -2210,27 +2281,20 @@ void destroy_all_instances() {
 // slice per frame (reap_cells) and its tree on a worker.
 // keep_shown: cells still showing are listed there instead, and keep their instance until the sweep takes
 // it down (a tile handing over); every other cell is freed a slice per frame.
-void retire_node(Node& root, std::vector<int>* keep_shown = nullptr) {
-    if (root.cell < 0 && root.kids.empty()) return;
-    std::vector<Node*> st{&root};
-    while (!st.empty()) {
-        Node* n = st.back();
-        st.pop_back();
-        if (n->cell >= 0) {
-            Cell& c = g_cells[n->cell];
-            c.tgt = -1;
-            c.dying = true;
-            if (keep_shown && c.inst) keep_shown->push_back(n->cell);
-            else {
-                inst_drop(n->cell);
-                c.cur = -1;
-                g_dying.push_back(n->cell);
-            }
-        }
-        for (Node& k : n->kids) st.push_back(&k);
+void retire_tree(Tile& t, std::vector<int>* keep_shown = nullptr) {
+    if (!t.tree) return;
+    for (const Node& n : t.tree->nodes) {
+        if (n.cell < 0) continue;
+        Cell& c = g_cells[n.cell];
+        c.tgt = -1;
+        c.dying = true;
+        if (keep_shown && c.inst) { keep_shown->push_back(n.cell); continue; }
+        inst_drop(n.cell);
+        c.cur = -1;
+        g_dying.push_back(n.cell);
     }
-    g_trash.push_back(std::make_shared<Node>(std::move(root)));
-    root = Node{};
+    g_src_bytes -= t.tree->lamp_bytes;
+    g_trash.push_back(std::move(t.tree));
     g_purge_writes = true;
 }
 void reap_cells() {
@@ -2380,74 +2444,26 @@ void update_tiles() {
     }
 }
 
-// Turns a built tile into live cells. Big tiles have 60,000+ cells, which took up to ~18 ms in one frame:
-// done in slices of about 1 ms per frame instead (no limit while preloading). Returns true when finished.
-bool finish_tile_build(Tile& t, double budget_us) {
+// A worker has built the tile: it is of use from now on.
+void tile_built(Tile& t) {
     TileWork& w = *t.work;
-    double t0 = qpc_us();
-    if (w.cell_of.size() != w.cells.size()) {
-        w.cell_of.assign(w.cells.size(), -1);
-        w.kids.assign(w.cells.size(), {});
-    }
-    std::vector<int>& cell_of = w.cell_of;
-    std::vector<std::vector<int>>& kids = w.kids;
-    for (size_t& i = w.setup_i; i < w.cells.size(); ++i) {
-        if ((i & 255) == 0 && i > 0 && qpc_us() - t0 > budget_us) return false;
-        const CellBuild& cb = w.cells[i];
-        int ci = alloc_cell();
-        Cell& c = g_cells[ci];
-        c.level = cb.level;
-        c.size_m = cb.size_m;
-        c.lat = cb.lat;
-        c.lon = cb.lon;
-        c.h = cb.h;
-        c.radius = cb.radius;
-        c.top = cb.top;
-        c.src = cb.src;
-        if (c.src) g_src_bytes += c.src->bytes();
-        c.path = t.dir + plat::kSep + cb.name;
-        c.stamp = g_walk_t;
-        cell_of[i] = ci;
-        if (cb.parent >= 0) kids[cb.parent].push_back((int)i);
-    }
-    struct B {
-        static void build(Node& n, int i, const std::vector<int>& cell_of, const std::vector<std::vector<int>>& kids) {
-            n.cell = cell_of[i];
-            n.kids.resize(kids[i].size());
-            for (size_t k = 0; k < kids[i].size(); ++k) build(n.kids[k], kids[i][k], cell_of, kids);
-        }
-    };
-    if (!w.cells.empty()) B::build(t.root, 0, cell_of, kids);
-    t.cells = w.cells.size();
+    t.tree = std::move(w.tree);
+    if (t.tree->nodes.empty()) { t.tree.reset(); t.state = T_EMPTY; g_trash.push_back(std::move(t.work)); return; }
+    g_src_bytes += t.tree->lamp_bytes;
     t.state = T_READY;
     if (w.hills) { g_hills[{t.lat, t.lon}] = w.hills; g_hills_new = true; }
     g_checks.insert(g_checks.end(), w.checks.begin(), w.checks.end());
     ++g_tiles_built;
     log("stream: tile %+03d%+04d ready: %zu lamps, %zu road km, %s %.0f ms + build %.0f ms, %zu cells (%s), ground %s (%zu DSF terrain points), lamp mix: %s%s", t.lat, t.lon,
-        t.lamps, (size_t)w.st.road_km, w.from_cache ? "from cache" : "read", w.read_ms, w.build_ms, t.cells, t.depth < kTreeDepth ? "far: coarse levels" : "all levels", w.from_cache ? "from cache" : w.exact ? "exact, from the mesh" : w.keys.empty() ? "from DSF mesh" : "probed", w.elev.samples,
+        t.lamps, (size_t)w.st.road_km, w.from_cache ? "from cache" : "read", w.read_ms, w.build_ms, t.tree->nodes.size(), t.depth < kTreeDepth ? "far: coarse levels" : "all levels", w.from_cache ? "from cache" : w.exact ? "exact, from the mesh" : w.keys.empty() ? "from DSF mesh" : "probed", w.elev.samples,
         lamps::region_mix(t.lat + 0.5, t.lon + 0.5).name, w.from_cache || w.elev.ok() || !w.keys.empty() ? "" : " - NO ground height source: lamps at sea level");
     g_trash.push_back(std::move(t.work));
-    return true;
 }
 
-// The cells a tile in setup has made so far (the tree is not built yet, so retire_node cannot reach them).
-void abort_setup(Tile& t) {
-    if (t.state != T_SETUP || !t.work) return;
-    for (size_t i = 0; i < t.work->setup_i && i < t.work->cell_of.size(); ++i) {
-        int ci = t.work->cell_of[i];
-        if (ci < 0 || g_cells[ci].dying) continue;
-        g_cells[ci].dying = true;
-        g_dying.push_back(ci);
-    }
-    t.work->cell_of.clear();
-    t.work->setup_i = 0;
-    g_purge_writes = true;
-}
 void retire_tile(Tile& t, std::vector<int>* keep_shown) {
     if (t.repl) { retire_tile(*t.repl); t.repl.reset(); }
-    abort_setup(t);
-    retire_node(t.root, keep_shown);
-    if (t.state == T_READY || t.state == T_SETUP) {
+    retire_tree(t, keep_shown);
+    if (t.state == T_READY) {
         Job j;
         j.type = J_DELETE_DIR;
         j.prio = 1e12;
@@ -2487,18 +2503,18 @@ bool all_made(const Node& n) {
     if (g_day_off || !g_on) return true;  // daylight or lamps OFF: nothing is set up, so there is nothing to wait for
     const Cell& c = g_cells[n.cell];
     if (n.sub) {
-        for (const Node& k : n.kids)
+        for (const Node& k : n.kids())
             if (!all_made(k)) return false;
         return true;
     }
     if (c.near_m > g_vis_radius) return true;
-    return c.inst && (n.kids.empty() || !wants_sub(n, c));
+    return c.inst && (n.kids().empty() || !wants_sub(n, c));
 }
 void collect_shown(const Node& n, std::vector<Reveal::Item>& out) {
     const Cell& c = g_cells[n.cell];
     if (c.inst) out.push_back({c.lon, n.cell, c.gen});
     if (n.sub || n.kids_live)
-        for (const Node& k : n.kids) collect_shown(k, out);
+        for (const Node& k : n.kids()) collect_shown(k, out);
 }
 
 // The handover sweep: west to east across the tile, the new tile's instances are shown and the old one's
@@ -2534,21 +2550,21 @@ bool try_swap(Tile& t) {
     if (holding_back()) return false;
     Tile& r = *t.repl;
     bool go = r.state == T_EMPTY;
-    if (r.state == T_READY && r.root.cell >= 0) {
-        visit(r.root, g_cx, g_cy, g_cz);
+    if (r.state == T_READY && r.tree) {
+        visit(r.tree->nodes[0], g_cx, g_cy, g_cz);
         const int budget = g_switch_budget, denied = g_switch_denied;
         if (!r.handing) g_switch_budget = 1 << 30;  // deciding only: no X-Plane calls, so no budget used
-        walk(r.root, g_cx, g_cy, g_cz);
+        walk(r.tree->nodes[0], g_cx, g_cy, g_cz);
         if (!r.handing) { g_switch_budget = budget; g_switch_denied = denied; }
         const double age = qpc_us() - t.repl_t0;
-        if (!r.handing && (cut_ready(r.root) || age > 60e6)) r.handing = true;
-        else if (r.handing) apply(r.root, true, true);
-        go = r.handing && (all_made(r.root) || age > 120e6);
+        if (!r.handing && (cut_ready(r.tree->nodes[0]) || age > 60e6)) r.handing = true;
+        else if (r.handing) apply(r.tree->nodes[0], true, true);
+        go = r.handing && (all_made(r.tree->nodes[0]) || age > 120e6);
     }
     if (!go || !g_reveal.items.empty() || (g_xp_busy && !g_sync_load)) return false;
     Reveal v;
     v.tile = {t.lat, t.lon};
-    if (r.state == T_READY && r.root.cell >= 0) collect_shown(r.root, v.items);
+    if (r.state == T_READY && r.tree) collect_shown(r.tree->nodes[0], v.items);
     std::vector<int> old;
     std::shared_ptr<Tile> keep = std::move(t.repl);
     retire_tile(t, &old);
@@ -2585,15 +2601,6 @@ std::vector<Tile*> all_tiles() {
         if (t.repl) v.push_back(t.repl.get());
     }
     return v;
-}
-void setup_tiles() {
-    double t0 = qpc_us(), budget = g_sync_load ? 1e9 : 1000.0;
-    for (Tile* tp : all_tiles()) {
-        Tile& t = *tp;
-        if (t.state != T_SETUP) continue;
-        double left = budget - (qpc_us() - t0);
-        if (left <= 0 || !finish_tile_build(t, left)) break;
-    }
 }
 
 void process_done() {
@@ -2646,7 +2653,7 @@ void process_done() {
                 push_job(std::move(b));
             }
         } else if (j.type == J_BUILD) {
-            t.state = T_SETUP;
+            tile_built(t);
         }
     }
     if (!done.empty()) {  // finished jobs can hold the last reference to big data: let a worker drop them
@@ -3421,7 +3428,6 @@ float loop_cb(float, float, int, void*) {
         }
         double b = qpc_us(); step_time(S_TILES, b - a);
         process_done();
-        setup_tiles();
         a = qpc_us(); step_time(S_DONE, a - b);
         update_dusk();
         update_night_and_flicker();
@@ -4867,7 +4873,6 @@ void preload() {
         check_origin();
         update_tiles();
         process_done();
-        setup_tiles();
         update_dusk();
         update_night_and_flicker();
         probe_tiles();

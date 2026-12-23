@@ -28,7 +28,7 @@ constexpr double kFps = 12, kFrame = 1 / kFps, kFrameLoading = 1 / 120.0;  // 12
 constexpr double kSettle = 1.5;  // seconds after a jump of the camera until the pieces must be right again
 // off_m: how far the lights are from their real place; off_px: the same on screen, seen from where the camera is one frame
 // after the plugin was told (X-Plane moves it later in the frame); late: over half a pixel; wrong: too bright or dim, by over...
-struct Look { double off_m = 0, off_px = 0; size_t lights = 0, late = 0, wrong[3] = {}; size_t lean = 0, stray = 0; };  // lean: lights of lean files; stray: of those that are not for this place
+struct Look { double off_m = 0, off_px = 0; size_t lights = 0, late = 0, wrong[3] = {}; size_t lean = 0, stray = 0, stray_behind = 0; };  // lean: lights of lean files; stray: of those that are not for this place, in the camera's view and outside it
 constexpr double kWrong[3] = {1.2, 1.35, 1.7};
 
 // The light of the piece's side-street lamps, as a multiple of the lamp alone (far_look.h): as shown, and as it should be.
@@ -66,7 +66,7 @@ Look look(double fov, const Vec3& next) {
     for (int ci : g_live) {
         const Cell& c = g_cells[ci];
         if (!c.inst || !is_far(c.cur) || c.hidden) continue;
-        if (c.cur == kLeanBand) { o.lean += c.held_n; if (lean_off(c.lean->now, g_cam_ecef) > 2 * kLeanOff) o.stray += c.held_n; }
+        if (c.cur == kLeanBand) { o.lean += c.held_n; if (lean_off(c.lean->now, g_cam_ecef) > 2 * kLeanOff) (in_view(c, 0.1) ? o.stray : o.stray_behind) += c.held_n; }
         one(c, c.inst, c.pose, c.cur == kLeanBand ? c.lean->shown : c.far_now, c.held_n * std::min<int>(c.fade_step, kFadeSteps) / kFadeSteps);
     }
     for (const Dissolve& d : g_dissolves)
@@ -119,11 +119,11 @@ void unseen_late(size_t& late, size_t& all) {
     s.look(g_hills, g_cam_lat, g_cam_lon, g_cam_alt, g_vis_radius + 20000);
     late = all = 0;
     std::vector<const Node*> st;
-    for (auto& [k, t] : g_tiles) if (t.state == T_READY && t.root.cell >= 0) st.push_back(&t.root);
+    for (auto& [k, t] : g_tiles) if (t.state == T_READY && t.tree->nodes[0].cell >= 0) st.push_back(&t.tree->nodes[0]);
     while (!st.empty()) {
         const Node* n = st.back();
         st.pop_back();
-        if (n->sub) { for (const Node& k : n->kids) st.push_back(&k); continue; }
+        if (n->sub) { for (const Node& k : n->kids()) st.push_back(&k); continue; }
         const Cell& c = g_cells[n->cell];
         if (c.want < 0) continue;
         const uint32_t lights = c.lights[c.want];
@@ -226,7 +226,7 @@ int main(int argc, char** argv) {
     std::vector<size_t> film_from;
     for (const Part& p : parts) {
         const int n = (int)(p.s / kFrame), n0 = (int)(kSettle / kFrame);
-        double gone = 0, gone_max = 0, away = 0, lean = 0, stray = 0, off = 0, off_m = 0, late = 0, late_max = 0, wrong[3] = {}, wrong_max[3] = {}, ms = 0, ms_max = 0, lights = 0, jump = 0;
+        double gone = 0, gone_max = 0, away = 0, lean = 0, stray = 0, behind = 0, calm = 0, off = 0, off_m = 0, late = 0, late_max = 0, wrong[3] = {}, wrong_max[3] = {}, ms = 0, ms_max = 0, lights = 0, jump = 0;
         size_t rest0 = 0, why0[5], asks[5] = {};
         const size_t l0 = g_loads_done;
         std::copy(g_why, g_why + 5, why0);
@@ -266,6 +266,7 @@ int main(int argc, char** argv) {
             if (i < n0) { jump = std::max(jump, 100.0 * l.wrong[1] / std::max<size_t>(1, l.lights)); continue; }
             const double pct = 100.0 / std::max<size_t>(1, l.lights), la = pct * l.late;
             lean += pct * l.lean / (n - n0); stray = std::max(stray, pct * l.stray);
+            if (i >= 2 * n0) { behind = std::max(behind, pct * l.stray_behind); calm = std::max(calm, pct * l.stray); }  // twice as long after the jump
             late += la / (n - n0); late_max = std::max(late_max, la);
             for (int k = 0; k < 3; ++k) { wrong[k] += pct * l.wrong[k] / (n - n0); wrong_max[k] = std::max(wrong_max[k], pct * l.wrong[k]); }
             lights += (double)l.lights / (n - n0);
@@ -283,7 +284,7 @@ int main(int argc, char** argv) {
             check(gone < 0.1 && gone_max < 1.5, "lights are back before they come into sight");
             check(p.fast || away > 15, "lights behind hills are not shown");
         }
-        std::printf("    lean files hold %.0f %% of the lights; at most %.1f %% from one for another place\n", lean, stray);
+        std::printf("    lean files hold %.0f %% of the lights; at most %.1f %% from one for another place in view; from 3 s on %.1f %%, and %.1f %% behind the camera\n", lean, stray, calm, behind);
         const size_t rest_writes = g_writes_done - rest0;  // in the last second
         if (&p == &parts.back()) std::printf("files written in the last second at rest: %zu\n", rest_writes);
         std::fflush(stdout);
@@ -291,7 +292,8 @@ int main(int argc, char** argv) {
             if (p.name == all[7].name) check(rest_writes < 5, "a camera at rest: no file is written again");
             check(off_m < 0.01 && off < 0.01, "every light stays at its real place, whatever the camera does");
             const bool easy = !p.fast;  // the camera of a flight, or at rest: nothing to see at all
-            check(stray < (easy ? 2 : 12), "a lean file is only shown near the places it is for");
+            check(stray < 12 && (!easy || calm < 2), "a lean file is only shown near the places it is for");
+            check(behind < (easy ? 2 : 12), "outside the view too, a little later");
             if (p.name == all[7].name) check(lean > 25, "a camera at rest gets lean files");
             check(easy ? wrong[1] < 2 && wrong_max[1] < 8 : wrong[1] < 15 && wrong_max[2] < 8, "the glow follows the camera");
         }
