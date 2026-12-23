@@ -176,6 +176,32 @@ int main() {
         }
         CHECK(guarded_range_km(0, 0) == 0 && guarded_range_km(0, 120) == 120 && guarded_range_km(80, 120) == 80 && guarded_range_km(200, 120) == 120);
     }
+    // --- the list of pieces: what is in it stays where it is while it grows, and a piece's number only goes up
+    {
+        struct P { uint32_t gen = 0; bool alive = false; int v = 0; std::string s; };
+        BlockList<P> l;
+        CHECK(l.empty() && !(l.begin() != l.end()));
+        std::vector<P*> at;
+        for (int i = 0; i < 100000; ++i) {
+            P& p = l.emplace_back();
+            CHECK(&p == &l.back());
+            p.v = i;
+            at.push_back(&p);
+        }
+        bool ok = l.size() == 100000;
+        for (int i = 0; i < 100000; ++i) ok = ok && &l[i] == at[i] && l[i].v == i;
+        long long sum = 0;
+        for (auto& p : l) sum += p.v;
+        CHECK(ok && sum == 100000LL * 99999 / 2);
+        P& p = l[777];
+        uint32_t last = p.gen;
+        for (int life = 0; life < 50; ++life) {
+            p.alive = true; p.v = 5; p.s = "x";
+            renew_piece(p);
+            CHECK(p.gen > last && !p.alive && p.v == 0 && p.s.empty());
+            last = p.gen;
+        }
+    }
     // --- bug report: only our own lines leave Log.txt, never another program's (seen in a real log: a line of
     // another add-on left unfinished, with an email field, and ours following on it)
     {

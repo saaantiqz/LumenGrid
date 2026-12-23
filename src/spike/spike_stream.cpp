@@ -206,7 +206,7 @@ struct Cell {
     uint8_t wk[kNumBands] = {};  // merge strip length (cells along the view) each band's file was written with
     uint8_t ws[kNumBands] = {};  // and the strip direction step
 };
-std::vector<Cell> g_cells;
+spike::BlockList<Cell> g_cells;
 std::vector<int> g_free_cells;
 // Cells with an instance, so per-frame work and counts never scan every cell (1.2: up to 3 million cells,
 // and the 10 s status line scanned them all twice).
@@ -870,8 +870,7 @@ void free_cell(int ci) {
     for (auto& o : c.obj)
         if (o) { xp_unload(o); o = nullptr; ++g_unloads; }
     if (c.src) { g_src_bytes -= c.src->size() * sizeof(spike::PackedLight); g_trash.push_back(std::move(c.src)); }
-    c = Cell{};
-    c.gen = g_cells[ci].gen + 1;
+    spike::renew_piece(c);
     g_free_cells.push_back(ci);
 }
 
@@ -879,9 +878,7 @@ int alloc_cell() {
     if (!g_free_cells.empty()) {
         int i = g_free_cells.back();
         g_free_cells.pop_back();
-        uint32_t gen = g_cells[i].gen + 1;
-        g_cells[i] = Cell{};
-        g_cells[i].gen = gen;
+        spike::renew_piece(g_cells[i]);
         g_cells[i].alive = true;
         return i;
     }
@@ -3754,7 +3751,6 @@ PLUGIN_API int XPluginStart(char* name, char* sig, char* desc) {
     plat::main_cpu_init();
 
     g_probe = XPLMCreateProbe(xplm_ProbeY);
-    g_cells.reserve(1 << 16);
 
     int top = XPLMAppendMenuItem(XPLMFindPluginsMenu(), "LumenGrid", nullptr, 0);
     g_menu = XPLMCreateMenu("LumenGrid", XPLMFindPluginsMenu(), top, menu_cb, nullptr);

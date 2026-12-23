@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -175,6 +178,45 @@ int radial_k(double ratio, int cur_k, int kmax);
 // 1.25 half-steps of its centre. sector_angle: the step's centre.
 int radial_sector(double ang, int cur);
 inline double sector_angle(int s) { return (s + 0.5) * 6.283185307179586 / kRadialSectors; }
+
+// ---- the list of pieces ---------------------------------------------------------------------------
+// Grows in blocks and never moves what it holds. A plain vector copies everything when it is full: 10 ms at
+// 65,000 pieces, 50 ms at 330,000, in one frame of X-Plane (1.2 flight log: a 26 ms frame).
+template <class T>
+class BlockList {
+public:
+    static constexpr size_t kShift = 8, kBlock = size_t(1) << kShift;
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    T& operator[](size_t i) { return blocks_[i >> kShift][i & (kBlock - 1)]; }
+    const T& operator[](size_t i) const { return blocks_[i >> kShift][i & (kBlock - 1)]; }
+    T& back() { return (*this)[n_ - 1]; }
+    T& emplace_back() {
+        if (n_ == blocks_.size() * kBlock) blocks_.push_back(std::make_unique<T[]>(kBlock));
+        return (*this)[n_++];
+    }
+    struct Iter {
+        BlockList* l;
+        size_t i;
+        T& operator*() const { return (*l)[i]; }
+        Iter& operator++() { ++i; return *this; }
+        bool operator!=(const Iter& o) const { return i != o.i; }
+    };
+    Iter begin() { return {this, 0}; }
+    Iter end() { return {this, n_}; }
+private:
+    std::vector<std::unique_ptr<T[]>> blocks_;
+    size_t n_ = 0;
+};
+// Empties a piece for its next use. Its number (`gen`) goes up, always: a light file or object that was asked for
+// in an earlier use and comes in late is told apart by it. (1.2 set it back to 1 each time, so a late one could
+// be taken for the new place's.)
+template <class C>
+void renew_piece(C& c) {
+    const auto gen = c.gen + 1;
+    c = C{};
+    c.gen = gen;
+}
 
 // ---- bug report ---------------------------------------------------------------------------------
 // What a bug report takes from Log.txt. Reports are posted in public, so other programs' text stays out, also
