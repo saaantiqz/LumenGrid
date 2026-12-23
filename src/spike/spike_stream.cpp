@@ -251,8 +251,9 @@ struct Cell {
     bool hidden = false;     // instance made hidden: its tile is waiting to take over from the one it replaces
     int32_t live_pos = -1;   // index in g_live while it has an instance
     uint32_t held_n = 0;     // lights its instance holds
-    float seen[3] = {};      // where the camera was (piece frame, metres) when its far band was last written
+    float seen[3] = {};      // the camera (piece frame, metres) when its far band was last written
     uint32_t been = 0;       // which of g_been its far band was written with
+    spike::FarView::At flown{};  // and how much further on along the flight: `seen` is there already (flown_on)
     uint32_t hole = 0, soon = 0;  // frame in which it last had nothing to show although it should; or its parent waited for it
     double split_t = 0;      // when it was last near enough to be shown as its four quarters (walk)
     uint32_t checked = 0;    // g_view_ver when it was last looked at (tick_views)
@@ -414,6 +415,8 @@ struct Tile {
     bool handing = false;        // replacement: everything it shows is loaded; its instances are being made, hidden
     bool revealing = false;      // just took over: the sweep is still showing it (not walked meanwhile)
     double near_m = 0;
+    bool idle = false;           // at its last walk nothing was asked for, waited for or changed; and where the camera was then
+    Vec3 walked_from;
     std::shared_ptr<TileWork> work;
     std::shared_ptr<Tree> tree;  // when T_READY
     size_t lamps = 0;
@@ -1044,6 +1047,9 @@ int g_less_budget = 0;  // the same, for those that hold more lamps than it take
 size_t g_why[5] = {};  // files written again: lamps missing, wrong strength, more lamps than needed, glow; and pieces that took over from others
 size_t g_holes = 0;     // pieces that had nothing to show although they should, added up over the frames since the last status line
 int g_views_left = 0;   // pieces tick_views may still look at this frame
+int g_asks_left = 0;    // new light files the walk may still ask for this frame
+size_t g_open = 0;      // files pieces want that are not there yet, added up over the walks
+int g_walk_all = 0;     // frames in which every tile is walked, whatever the turns
 size_t g_seen_waiting = 0;  // loads for lights on screen that did not start last frame
 int g_glow_budget = 0;  // the same, for those about to miss a lamp strength (spike::glow_outdated)
 void set_quality(int q) {
@@ -1361,7 +1367,7 @@ void take_loaded(XPLMObjectRef obj, LoadRef* r) {
                         place(c, dusk);
                         if (dis) { dissolve_in(d, r->cell); start_dissolve(std::move(d)); }
                         else if (c.fade_step > kFadeSteps) { c.ver_all = g_ver_all; c.ver_flick = g_ver_flick; }
-                    } else { inst_drop(r->cell); c.cur = -1; c.must_show = true; }
+                    } else { inst_drop(r->cell); c.cur = -1; c.must_show = true; g_walk_all = 2; }
                 }
                 if (old) xp_unload(old);
             }
@@ -1412,6 +1418,7 @@ void check_origin() {
     if (std::isnan(g_ref_x) || la != g_ref_y || lo != g_ref_z) {
         g_ref_x = 0; g_ref_y = la; g_ref_z = lo;
         for (auto& c : g_cells) c.pos_ok = c.pose_ok = false;
+        g_walk_all = 1;
         end_dissolves();
         ++g_origin_resets;
     }
@@ -1459,10 +1466,7 @@ struct Been {
     float coarse = 1;    // times FarView::alpha
     bool outside = false;  // someone looks from outside: files for it are wanted soon
     Vec3 mid;
-    bool ahead = false;    // `front`: the place furthest ahead of these kFrontS from now. Far files hold its lamps too, or they
-    Vec3 front;            // would be written again every few seconds as the aircraft gets nearer
 };
-constexpr double kFrontS = 60.0, kFrontMps = 30.0;  // (from this speed on)
 Vec3 g_fly;                // velocity of the aircraft, m/s, over the last second (tick_camera)
 std::deque<Been> g_been(1);       // every set there was: files are written with one of them (Cell::been)
 uint32_t g_been_first = 0;        // the number of g_been.front()
@@ -1520,11 +1524,6 @@ void tick_been(double now, const Vec3& craft, double craft_alt) {
             for (int i = 0; i < b.n; ++i) fresh &= far_from(p, b.at[i], same);
             if (fresh) b.at[b.n++] = p;
         }
-    if (const double v = g_fly.len(); v > kFrontMps) {
-        b.ahead = true;
-        const Vec3 to = g_fly * kFrontS;
-        b.front = b.round ? craft + to + g_fly * (0.94 * r / v) + craft * (std::max(0.34 * r - agl, -0.34 * r) / craft.len()) : g_cam_ecef + to;
-    }
     // A new set only if a place in it is new, or one is gone.
     const Been& old = g_been.back();
     if (b.round && old.round) {
@@ -1540,20 +1539,18 @@ void tick_been(double now, const Vec3& craft, double craft_alt) {
         }
         return true;
     };
-    const bool front = b.ahead == old.ahead && (!b.ahead || !far_from(b.front, old.front, 0.5 * kFrontS * g_fly.len()));
-    if (!b.round && !old.round && front && covered(b, old) && covered(old, b)) return;
+    if (!b.round && !old.round && covered(b, old) && covered(old, b)) return;
     g_been.push_back(b);
     ++g_view_ver;
     if (g_been.size() > 20000) { g_been.pop_front(); ++g_been_first; }
 }
-void add_been(const Cell& c, spike::FarView& v, const Been& b, bool front) {
-    if (b.n == 0 && !(front && b.ahead)) return;
+void add_been(const Cell& c, spike::FarView& v, const Been& b) {
+    if (b.n == 0) return;
     Vec3 e, n, u;
     geo::enu_axes(c.lat, c.lon, e, n, u);
     const Vec3 O = geo::to_ecef(c.lat, c.lon, c.h);
     for (int i = 0; i < b.n; ++i) { const Vec3 d = b.at[i] - O; v.also[i] = {(float)d.dot(e), (float)d.dot(u), (float)-d.dot(n)}; }
     v.n_also = b.n;
-    if (front && b.ahead && b.n < spike::FarView::kMaxAlso) { const Vec3 d = b.front - O; v.also[v.n_also++] = {(float)d.dot(e), (float)d.dot(u), (float)-d.dot(n)}; }
     v.alpha *= b.coarse;
     v.round = b.round;
     if (b.round) { const Vec3 d = b.mid - O; v.mid = {(float)d.dot(e), (float)d.dot(u), (float)-d.dot(n)}; }
@@ -1572,10 +1569,35 @@ spike::FarView far_view(const Cell& c) {
     v.ground_mid = (float)g_ground_mid;
     return v;
 }
-spike::FarView full_view(const Cell& c, bool front = false) {  // with the places the camera has been, and will be
+spike::FarView full_view(const Cell& c) {  // with the places the camera has been, or may be in a moment
     spike::FarView v = far_view(c);
-    add_been(c, v, g_been.back(), front);
+    add_been(c, v, g_been.back());
     return v;
+}
+// The same when everything has flown on by `by` (in the piece's frame). Places it has been to stay where they are.
+spike::FarView flown_on(spike::FarView v, const spike::FarView::At& by) {
+    v.x += by.x; v.y += by.y; v.z += by.z;
+    if (v.round) {
+        v.mid.x += by.x; v.mid.y += by.y; v.mid.z += by.z;
+        for (int i = 0; i < v.n_also; ++i) { v.also[i].x += by.x; v.also[i].y += by.y; v.also[i].z += by.z; }
+    }
+    return v;
+}
+// How far a file may be for places ahead: the light of a city hangs on how many of its lamps are drawn, so the lamps wanted at
+// both ends of the way must be nearly the same. Shortens `way` until they are.
+void same_look(const spike::FarView& from, spike::FarView::At& way, float more, float less) {
+    for (int i = 0; i < 6; ++i) {
+        const spike::ViewChange ch = spike::view_change(from, flown_on(from, way));
+        const float over = std::max(ch.more / more, ch.less / less);
+        if (over <= 1.02f) return;
+        const float k = std::max(0.1f, 0.97f / over);
+        way = {way.x * k, way.y * k, way.z * k};
+    }
+}
+spike::FarView::At in_frame(const Cell& c, const Vec3& v) {  // a direction, in the piece's own frame
+    Vec3 e, n, u;
+    geo::enu_axes(c.lat, c.lon, e, n, u);
+    return {(float)v.dot(e), (float)v.dot(u), (float)-v.dot(n)};
 }
 // ---- lean files ----
 // How the camera moves decides whether a lean file is worth writing: by itself or with the aircraft, and where to.
@@ -1852,6 +1874,14 @@ void lean_job(Cell& c, Job& j) {
     f.above = (float)std::clamp(0.15 * (g_cam_ecef - O).dot(u), 15.0, std::max(15.0, 0.35 * f.beside));
     Vec3 way = g_way * kLeanAheadS;
     if (const double l = way.len(); l > kLeanAheadMost * d) way = way * (kLeanAheadMost * d / l);
+    // The lamps for the middle of the way: at both ends the light is half of what far files may be off anyway.
+    spike::FarView::At on = in_frame(c, way);
+    const double want = std::hypot(on.x, on.y, on.z);
+    if (want > 1) {
+        same_look(j.view, on, spike::kViewMore, 2 * spike::kViewMore);
+        way = way * ((double)std::hypot(on.x, on.y, on.z) / want);
+        j.view = flown_on(j.view, {on.x / 2, on.y / 2, on.z / 2});
+    }
     f.from = g_cam_ecef;
     f.to = f.from + way;
     f.spot = j.spots.spot = g_spot;
@@ -1908,14 +1938,17 @@ void tick_leans() {
 }
 
 // The view its far file was last written for.
+constexpr double kFarAheadS = 60.0;
+constexpr float kFarAheadMore = 0.25f, kFarAheadLess = 0.12f;  // of kViewMore: written with a little more than it takes, never much less, it lasts longer in flight
 spike::FarView written_view(const Cell& c, const spike::FarView& now) {
     spike::FarView v = now;
     v.n_also = 0;
     v.round = false;
     v.alpha = g_qspec.alpha;
-    v.x = c.seen[0]; v.y = c.seen[1]; v.z = c.seen[2];
     v.states = c.far_file.states;
-    add_been(c, v, c.been < g_been_first ? Been{} : g_been[c.been - g_been_first], true);
+    add_been(c, v, c.been < g_been_first ? Been{} : g_been[c.been - g_been_first]);
+    v = flown_on(v, c.flown);
+    v.x = c.seen[0]; v.y = c.seen[1]; v.z = c.seen[2];  // (flown on already)
     return v;
 }
 
@@ -1934,6 +1967,9 @@ double urgency(const Cell& c, int b) {  // times the distance; on screen, far an
 void ensure(int ci, int b) {
     Cell& c = g_cells[ci];
     c.stamp = g_walk_t;
+    g_open += c.fstate[b] != 2 || !c.obj[b] || c.stale[b] || c.loading[b];
+    // A city that was just read wants 2,500 files: 8 ms in one frame, 50 on a busy PC. The walk asks again in the next one.
+    if (c.fstate[b] == 0 && b != kLeanBand && !g_sync_load && --g_asks_left < 0) return;
     if (c.fstate[b] == 0) {
         c.fstate[b] = 1;
         Job j;
@@ -1944,7 +1980,13 @@ void ensure(int ci, int b) {
         j.band = b;
         j.src = c.src;
         if (b == kFarBand) {
-            j.view = full_view(c, true);
+            j.view = full_view(c);
+            c.flown = {};
+            if (g_fly.len() > 30) {
+                c.flown = in_frame(c, g_fly * kFarAheadS);
+                same_look(j.view, c.flown, kFarAheadMore, kFarAheadLess);
+                j.view = flown_on(j.view, c.flown);
+            }
             FarFile& f = c.far_file;
             j.view.states = f.states = spike::glow_states(c.near_m, c.near_m + 2 * c.radius, g_ground_mid);
             cell_box(c, j.box);
@@ -2104,6 +2146,7 @@ void deactivate(Node& n) {
 // and frames of 0.1-3 s when X-Plane was busy loading scenery). Each frame may make kSwitchesPerFrame changes;
 // the rest wait a frame and keep showing what they show, so nothing goes dark or doubles meanwhile.
 constexpr double kStaggerM = 25000.0;  // tiles further than this are walked every 4th frame
+constexpr double kWalkM = 15.0;          // so are nearer ones with nothing to do, until the camera has moved this far
 constexpr double kWalkBudgetUs = 4000.0;
 constexpr double kJoinS = 8.0;
 // May this piece change now? What the camera sees goes first, and what shows nothing yet: while some of it had to wait in the
@@ -2296,6 +2339,7 @@ void select_lamps() {
     // All shown pieces within a second; while the camera moves by itself, at once.
     g_views_left = g_sync_load ? 0 : g_stir < 20 ? std::min(100, 1 + (int)((double)g_live.size() * g_cam_dt)) : 100;
     g_sky_new = 100;
+    g_asks_left = 200;
     g_glow_budget = g_sync_load ? 0 : 10;
     if (g_sync_load) g_cam_ecef = geo::to_ecef(g_cam_lat, g_cam_lon, g_cam_alt);  // (loop_cb did it)
     tick_views();
@@ -2306,14 +2350,21 @@ void select_lamps() {
         if (!g_sync_load && qpc_us() - t_sel0 > kWalkBudgetUs) g_switch_budget = 0;  // over time: all keep what they show
         if (t.repl && swaps_left > 0 && try_swap(t)) --swaps_left;
         if (t.state != T_READY || !t.tree || t.revealing) continue;
-        // Far tiles change slowly: each is walked every 4th frame (in turn), near ones every frame.
+        // Far tiles change slowly: each is walked every 4th frame (in turn). So are near ones with nothing left to do, until
+        // the camera has moved: the walk is nearly all of the plugin's time in a frame.
         ++ti;
-        if (g_tune.stagger && !g_sync_load && !t.fresh && t.near_m > kStaggerM && ((g_frame + ti) & 3) != 0) continue;
+        const Vec3 moved = g_cam_ecef - t.walked_from;
+        if (g_tune.stagger && !g_sync_load && !t.fresh && g_walk_all <= 0 && ((g_frame + ti) & 3) != 0 &&
+            (t.near_m > kStaggerM || (t.idle && moved.dot(moved) < kWalkM * kWalkM))) continue;
+        const size_t open = g_open + g_switch_denied + g_swaps;
         visit(t.tree->nodes[0], cx, cy, cz);
         walk(t.tree->nodes[0], cx, cy, cz, t.fresh);  // just swapped in: shows everything it has now, whatever the budget
         apply(t.tree->nodes[0], t.fresh);
+        t.idle = open == g_open + g_switch_denied + g_swaps;
+        t.walked_from = g_cam_ecef;
         t.fresh = false;
     }
+    if (g_walk_all > 0) --g_walk_all;
     double t_walk = qpc_us();
     step_time(S_WALK, t_walk - t_sel0);
     if (t_walk - t_sel0 > 50e3) {
@@ -2692,17 +2743,6 @@ void refresh_light_files() {
     log("stream: light files written again (generation %u): brightness, colour, quality or late-night state changed", (unsigned)g_wgen);
 }
 
-// Every tile, replacements being read included.
-std::vector<Tile*> all_tiles() {
-    std::vector<Tile*> v;
-    v.reserve(g_tiles.size() + 8);
-    for (auto& [k, t] : g_tiles) {
-        v.push_back(&t);
-        if (t.repl) v.push_back(t.repl.get());
-    }
-    return v;
-}
-
 void process_done() {
     std::vector<Job> done;
     {
@@ -2799,10 +2839,10 @@ void probe_tiles() {
     XPLMProbeInfo_t info;
     info.structSize = sizeof info;
     bool slow = false;
-    for (Tile* tp : all_tiles()) {
-        Tile& t = *tp;
+    for (auto& [k, tile] : g_tiles) for (Tile* tp : {&tile, tile.repl.get()}) {
         if (slow) break;
-        if (t.state != T_PROBE) continue;
+        if (!tp || tp->state != T_PROBE) continue;
+        Tile& t = *tp;
         TileWork& w = *t.work;
         while (w.probed < w.keys.size()) {
             auto [i, jj] = w.keys[w.probed];
@@ -3420,7 +3460,7 @@ void update_night_and_flicker() {
 std::vector<float> g_guard_ms;  // frame times since the last check
 double g_comfort_t = 0, g_guard_fps = 0;
 void update_comfort(float frame_ms, double now) {
-    if (frame_ms > 0 && g_guard_ms.size() < 4096) g_guard_ms.push_back(frame_ms);
+    if (g_set.fps_target > 0 && frame_ms > 0 && g_guard_ms.size() < 4096) g_guard_ms.push_back(frame_ms);
     if (now - g_comfort_t < 1e6) return;
     const double dt = g_comfort_t > 0 ? (now - g_comfort_t) / 1e6 : 0;
     g_comfort_t = now;
@@ -3438,7 +3478,8 @@ void update_comfort(float frame_ms, double now) {
         }
     }
     // FPS guard: the typical frame rate over the last second (median: one hitch does not count).
-    std::vector<float> ms;
+    static std::vector<float> ms;
+    ms.clear();
     ms.swap(g_guard_ms);
     if (g_set.fps_target <= 0) {
         if (g_guard.update(0, 0, 0, 0)) { log("stream: FPS guard off: full distance again"); g_last_tile_update = 0; }

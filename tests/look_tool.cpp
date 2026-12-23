@@ -13,7 +13,7 @@
 //   settle SECONDS                       run until nothing changes any more
 //   count NAME                           one line of numbers, and NAME.lights for look_cmp
 //   fly HDG SPEED SECONDS                aircraft and camera together, 20 frames a second
-//   orbit RADIUS SPEED SECONDS LOW HIGH  the camera around the aircraft, between two heights
+//   orbit RADIUS SPEED SECONDS LOW HIGH [FROM]  the camera around the aircraft, between two heights, from second FROM on
 #include <XPLMPlugin.h>
 
 #include <chrono>
@@ -212,12 +212,12 @@ int main(int argc, char** argv) {
             }
             part("fly", s);
         } else if (cmd == "orbit") {
-            double r = 0, v = 0, s = 0, lo = 0, hi = 0;
-            is >> r >> v >> s >> lo >> hi;
+            double r = 0, v = 0, s = 0, lo = 0, hi = 0, from = 0;
+            is >> r >> v >> s >> lo >> hi >> from;
             begin_part();
             const int n = (int)(s * 20);
             for (int i = 0; i < n; ++i) {
-                const double w = v * 0.05 * i / r;
+                const double w = v * (from + 0.05 * i) / r;
                 g_cam.lat = g_craft.lat + r * std::cos(w) / 111000; g_cam.lon = g_craft.lon + r * std::sin(w) / (111320 * std::cos(g_craft.lat * geo::kDeg));
                 g_cam.alt = lo + (hi - lo) * (0.5 - 0.5 * std::cos(w * 3));
                 g_cam.hdg = w / geo::kDeg + 180;
