@@ -74,7 +74,7 @@ Look look(double fov, const Vec3& next) {
     for (int ci : g_live) {
         const Cell& c = g_cells[ci];
         if (!c.inst || !is_far(c.cur) || c.hidden) continue;
-        if (c.cur == kLeanBand) { o.lean += c.held_n; const LeanFile& f = c.lean->now; o.cut += f.cut; if (lean_off(f, g_cam_ecef) > 2 * kLeanOff || (f.cut && cut_off(f.cut_at, f.cut_above, g_cam_ecef) > 1.3)) (in_view(c, 0.1) ? o.stray : o.stray_behind) += c.held_n; }
+        if (c.cur == kLeanBand) { o.lean += c.held_n; const LeanFile& f = c.lean->now; o.cut += f.cut; if (lean_stretch(c, f) > 1.25 || (f.cut && cut_off(f.cut_at, f.cut_above, g_cam_ecef) > 1.3)) (in_view(c, 0.1) ? o.stray : o.stray_behind) += c.held_n; }
         one(c, c.inst, c.pose, c.cur == kLeanBand ? c.lean->shown : c.far_now, c.held_n * std::min<int>(c.fade_step, kFadeSteps) / kFadeSteps);
     }
     for (const Dissolve& d : g_dissolves)
@@ -214,7 +214,7 @@ int main(int argc, char** argv) {
     fake::cfg.lat0 = real ? 33.94 : 50.5; fake::cfg.lon0 = real ? -118.40 : 8.5;
     fake::cfg.load_frames = 1;  // as in the sim: a user's log shows up to 21 files a frame at 12 FPS (254 a second)
     fake::cfg.loads_a_frame = 21;
-    fake::cfg.read_objects = only && std::strchr(only, 'd');
+    fake::cfg.read_objects = only && std::strpbrk(only, "def");
     fake::begin();
     fake::load_asked = film::loaded;
     auto cam = [](double x, double y, double z) {
@@ -262,8 +262,8 @@ int main(int argc, char** argv) {
 
     // The guard: the limits are a quarter above what it takes now (in brackets), so a change that brings lights, copies, files
     // or work back fails here.
-    if (only && std::strchr(only, 'd')) {
-        double x = 0, high = 2500;
+    if (only && std::strpbrk(only, "def")) {
+        double x = 0, high = 2500, side = 0;
         size_t w0 = 0, p0 = 0, c0 = 0, n0 = 0, news = 0, news_max = 0;
         double ms = 0;
         int frames = 0;
@@ -273,7 +273,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < (int)(seconds / kFrame); ++i, ++frames) {
                 x += speed * kFrame;
                 fake::set("sim/flightmodel/position/local_x", x);
-                cam(x, high, 0);
+                cam(x, high, side);
                 n0 = t_news;
                 const double t = now(), r0 = fake::read_ms;
                 frame(0);
@@ -301,9 +301,31 @@ int main(int argc, char** argv) {
         check(d.seen < 82000 && d.shown < 460000, "lights on screen, and in all (66,000, 368,000)");
         check(d.copies < 500, "hidden copies of lamps (0)");
         check(d.pieces < 1015 && d.blocks < 4100, "instances and animation blocks (812, 3,260)");
+        const bool swings = std::strchr(only, 'e'), town_ahead = std::strchr(only, 'f');
+        if (town_ahead) {
+        } else if (!swings) {
         start(); fly(5, 0); say("camera still", 5);
         check(g_writes_done == w0 && calls() == c0 && fake::placements == p0, "camera still: no file, no object, nothing moved");
         check(news < 4 * (size_t)frames, "camera still: no memory taken (0; a log line or a look at the ground now and then)");
+        // An outside view that swings: it went back to every lamp, 288,000 lights became 480,000 and the city looked different
+        // (user's flight, 2026-12-23). Once at 1,200 m/s to the side and back, once slowly.
+        } else for (const double most : {1200.0, 300.0}) {
+            size_t peak = 0, held = 0;
+            const double w = 0.5, reach = most / w;
+            const size_t f0 = g_writes_done;
+            for (double t = 0; t < 3.1416 / w; t += kFrame) {
+                side = reach * std::sin(t * w);
+                fly(kFrame, 0);
+                if (((int)(t / kFrame) & 15) == 0) { peak = std::max(peak, drawn_now(x, high, side, -8, fov).seen); held = std::max(held, held_lights()); }
+            }
+            side = 0;
+            const double files = (double)(g_writes_done - f0) * w / 3.1416;
+            rest();
+            const size_t after = drawn_now(x, high, 0, -8, fov).seen;
+            std::printf("camera swings at %.0f m/s: at most %zu lights on screen, %zu held, %.0f files/s; %zu when it is still again\n", most, peak, held, files, after);
+            check(peak < (most > 1000 ? 115000 : 91000) && held < 640000, "a swinging camera: hardly more lights on screen than one at rest, and in all (92,000 and 73,000; 510,000)");
+        }
+        if (!swings && !town_ahead) {
         fly(8, 130);
         size_t why0[5];
         std::copy(g_why, g_why + 5, why0);
@@ -312,6 +334,8 @@ int main(int argc, char** argv) {
         check(g_writes_done - w0 < 85 * 12, "steady flight over a dense town: files a second (68)");
         check(calls() - c0 < 310 * 12 && fake::placements - p0 < 52 * (size_t)frames, "steady flight: object calls a second, instances moved a frame (245, 41)");
         std::printf("    lamps missing %zu, strength %zu, too many %zu, glow %zu; pieces taking over %zu; created %zu\n", g_why[0] - why0[0], g_why[1] - why0[1], g_why[2] - why0[2], g_why[3] - why0[3], g_why[4] - why0[4], fake::calls.create - up0);
+        }
+        if (town_ahead) {
         // Low and towards the town: far pieces need more and more of their lamps.
         x = -27000; high = 600;
         fake::set("sim/flightmodel/position/local_y", high); fake::set("sim/flightmodel/position/y_agl", high);
@@ -322,6 +346,7 @@ int main(int argc, char** argv) {
             std::printf("towards the town, %2d s: light of %d far pieces in view %.2f times what it should be, from %.2f to %.2f; %d off by over a quarter\n", i * 7, s.pieces, s.all, s.low, s.high, s.off);
             check(s.pieces > 60 && std::fabs(s.all - 1) < 0.06 && s.off <= 3, "in flight, every far piece shows the light it should");
             if (i < 3) fly(7, 130);
+        }
         }
     }
 
@@ -345,7 +370,7 @@ int main(int argc, char** argv) {
         {"hills, parked, then away", 14, 1, [](double t) { const double s = std::max(0.0, t - 9); return Pose{2000 * s, 45 + 150 * s, 0, 74}; }, 45},
     };
     std::vector<Part> parts;
-    if (only) { for (const char* k = only; *k; ++k) if (const int i = *k >= 'a' ? *k - 'a' + 10 : *k - '0'; *k != 'd' && i >= 0 && i < (int)std::size(all)) parts.push_back(all[i]); }  // (a: the 11th)
+    if (only) { for (const char* k = only; *k; ++k) if (const int i = *k >= 'a' ? *k - 'a' + 10 : *k - '0'; !std::strchr("def", *k) && i >= 0 && i < (int)std::size(all)) parts.push_back(all[i]); }  // (a: the 11th)
     else parts.assign(std::begin(all), std::end(all));
     std::printf("lights off their real place: most, in metres and in pixels one frame later, share over 0.5 px (average / worst frame); glow wrong by 1.2 x, 1.35 x, 1.7 x: share of lights (average / worst frame);\njump: worst frame at 1.35 x in the first %.1f s, not in the others\n", kSettle);
     std::printf("%-28s | %7s %6s %11s | %11s %11s %11s %5s | %6s %6s %8s %7s | %s\n", "part", "metres", "px", "late", "1.2 x", "1.35 x", "1.7 x", "jump", "ms avg", "ms max", "places/f", "files/s", "lights");

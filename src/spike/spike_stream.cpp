@@ -216,6 +216,7 @@ struct Lean {
     FarShown shown;
     bool ok = false;       // the loaded one does for the camera as it is
     bool late = false;     // but not for much longer: time for the next
+    float off = 0;         // how far the camera is from the places it is for (1: at their edge)
     uint32_t ver = 0;      // g_lean_ver when this was found
     uint32_t cut_new = 0;  // the look at the ground that found hidden lamps in it (CutWork::ver)
 };
@@ -584,12 +585,12 @@ bool flush_jobs() {
     if (g_purge_writes) purge_writes();
     lk.unlock();
     g_cv.notify_all();
-}
     return true;
 }
 void push_job(Job j) {  // main thread
     g_out.push_back(std::move(j));
     if (g_sync_load) flush_jobs();
+}
 
 void job_read(Job& j) {
     TileWork& w = *j.work;
@@ -921,6 +922,7 @@ void job_write(Job& j) {
         }
         spike::share_spots(out, j.spots);
     }
+    if (j.band == kFarBand && j.spots.spot > 0) spike::share_spots(out, j.spots);
     for (const auto& l : out) j.both += l.cd_far > 0;
     if (j.both) for (int i = 0; i < 4; ++i) fx.glow_dataref[i] = kGlowDataref[i];
     j.count = (uint32_t)out.size();
@@ -1630,7 +1632,17 @@ spike::FarView::At in_frame(const Cell& c, const Vec3& v) {  // a direction, in 
 // How the camera moves decides whether a lean file is worth writing: by itself or with the aircraft, and where to.
 constexpr double kLeanBeside = 0.03, kLeanAheadS = 45.0, kLeanAheadMost = 0.3;  // the places a file is for: shares of the distance, seconds of flight
 constexpr double kLeanSpareS = 4.0;    // the next file is asked for this long before the camera leaves them...
-constexpr float kLeanOff = 1.6f;       // ...and it still does this many times as far beside them (spots are then about a pixel)
+constexpr double kLeanStirS = 4.0;     // seconds ahead while the camera moves by itself: it soon goes another way
+// A file stays on screen until the next one is there, this far from its places: by then lamps on one spot are at most about one
+// more spot apart. Going back to every lamp instead showed another city, with four times the lights (user's flight, 2026-12-23).
+constexpr double kHoldBeside = 0.15, kHoldHeight = 1.5;  // share of the distance; times higher or lower
+constexpr float kHoldGlow = 1.6f, kTakeNew = 0.6f;  // kTakeNew: share of all this for one to change over to
+// Only while the camera moves by itself, and until the files for where it stopped are there. In flight the next file comes in
+// time, and a piece that keeps an old one gets too bright (up to 1.7 times, flight_d).
+constexpr double kLeanUseS = 2.0;      // not worth it for a camera that is away sooner: the far files do for all of a swing
+constexpr double kHoldAfterS = 6.0;
+constexpr float kLeanOff = 1.6f;       // in flight: this many times as far beside its places as a new one may be
+double g_stir_t = -1e18;               // when the camera last moved by itself
 constexpr float kLeanLight = 1.15f;    // a change of the glow within them that needs both strengths
 constexpr double kLeanPerS = 250;      // files asked for in a second: as many as X-Plane loaded in a user's flight (254)
 Vec3 g_way, g_cam_up, g_cam_fwd;       // velocity of the camera, m/s; up and the way it looks (earth frame)
@@ -1653,6 +1665,7 @@ void tick_camera(double now, const Vec3& craft) {
     if (v.len() < 2000) g_way = g_way + (v - g_way) * k;
     if (f.len() < 2000) g_fly = g_fly + (f - g_fly) * k;
     g_stir = std::max(std::min({v.len(), (v - f).len(), (v - g_fly).len(), 2000.0}), g_stir * std::exp(-dt / 0.6));
+    if (g_stir > 20) g_stir_t = now;
     g_cam_up = g_cam_ecef * (1 / std::max(1.0, g_cam_ecef.len()));
     // A headset has finer pixels than its window says; a Mac may report half of its real ones.
     const double fov = std::clamp(dr_fov ? (double)XPLMGetDataf(dr_fov) : 72.5, 2.0, 150.0) * geo::kDeg;
@@ -1852,6 +1865,18 @@ double lean_off(const LeanFile& f, const Vec3& cam) {
     const double up = d.dot(g_cam_up), side2 = std::max(0.0, d.dot(d) - up * up);
     return std::sqrt(side2 / ((double)f.beside * f.beside) + up * up / ((double)f.above * f.above));
 }
+// How far the camera is on the way to where the file is of no use any more (1).
+double lean_stretch(const Cell& c, const LeanFile& f) {
+    const Vec3 way = f.to - f.from;
+    Vec3 d = g_cam_ecef - f.from;
+    const double l2 = way.dot(way);
+    const double k = l2 > 1 ? std::clamp(d.dot(way) / l2, 0.0, 1.0) : 0.0;
+    d = d - way * k;
+    const double up = d.dot(g_cam_up), side = std::sqrt(std::max(0.0, d.dot(d) - up * up));
+    const double h = (g_cam_ecef - geo::to_ecef(c.lat, c.lon, c.h)).dot(g_cam_up);  // above the piece; the file's place: h - up
+    const double most = std::max({(kHoldHeight - 1) * std::max(0.0, std::min(h, h - up)), 60.0, 2.0 * f.above});
+    return std::max(side / (kHoldBeside * (c.near_m + c.radius)), std::fabs(up) / most);
+}
 // Does the loaded lean file do for the camera as it is, and for the next seconds? (About 0.2 us.)
 void lean_check(Cell& c) {
     if (!c.lean) return;
@@ -1861,20 +1886,24 @@ void lean_check(Cell& c) {
     l.ok = l.late = false;
     if (!c.obj[kLeanBand] || l.now.night != g_fx[1]) return;
     const LeanFile& f = l.now;
-    // A file still in use is good for a little longer than one to change over to.
-    const double off = lean_off(f, g_cam_ecef);
-    if (off > (c.cur == kLeanBand ? kLeanOff : 1.0f) || g_spot < f.spot / 1.3f || (f.cut && cut_off(f.cut_at, f.cut_above, g_cam_ecef) > 1)) return;
+    // A file in use is good for longer than one to change over to.
+    const bool swings = g_walk_t - g_stir_t < kHoldAfterS * 1e6;
+    const float share = c.cur == kLeanBand ? 1.0f : kTakeNew;
+    const double off = lean_off(f, g_cam_ecef), cut = f.cut ? cut_off(f.cut_at, f.cut_above, g_cam_ecef) : 0;
+    l.off = (float)std::max(off, cut);
+    if (swings ? lean_stretch(c, f) > share : off > (c.cur == kLeanBand ? kLeanOff : 1.0f)) return;
+    if (g_spot < f.spot / 1.3f || cut > 1) return;
     float worst = 1;
     if (f.glow.states != kBothStates) {
         const spike::FarView v = far_view(c);
         float b[4];
         cell_box(c, b);
         for (int i = 0; i < 4; ++i) { const float now = light_at(v, b, i); worst = std::max({worst, now / f.lit[i], f.lit[i] / now}); }
-        if (worst > 1.25f) return;
+        if (worst > (swings ? 1 + (kHoldGlow - 1) * share : 1.25f)) return;
     }
     l.ok = true;
     const Vec3 way = f.to - f.from;
-    l.late = lean_off(f, g_cam_ecef + g_way * kLeanSpareS) > 1 || (f.cut && cut_off(f.cut_at, f.cut_above, g_cam_ecef + g_way * kLeanSpareS) > 1) || g_spot < f.spot / 1.1f || worst > 1.18f ||
+    l.late = off > 1 || lean_off(f, g_cam_ecef + g_way * kLeanSpareS) > 1 || (f.cut && cut_off(f.cut_at, f.cut_above, g_cam_ecef + g_way * kLeanSpareS) > 1) || g_spot < f.spot / 1.1f || worst > 1.18f ||
              g_spot > 1.6f * f.spot || (g_way.len() < 5 && way.dot(way) > 4.0 * f.beside * f.beside);  // more lamps than it takes by now
 }
 bool in_view(const Cell& c, double spare) {
@@ -1887,7 +1916,8 @@ bool in_view(const Cell& c, double spare) {
 double g_lean_seen_t = 0;  // when one in view was last asked for
 constexpr double kLeanRestS = 1.0;
 bool lean_wanted(const Cell& c, bool unseen_too = false) {
-    return !g_sync_load && !g_day_off && c.want == kFarBand && c.obj[kFarBand] && g_stir * kLeanSpareS < kLeanBeside * (c.near_m + c.radius) &&
+    return !g_sync_load && !g_day_off && c.want == kFarBand && c.obj[kFarBand] &&
+           g_stir * kLeanUseS < kTakeNew * kHoldBeside * (c.near_m + c.radius) &&
            g_walk_t - g_zoom_t > 0.4e6 && ((unseen_too && g_walk_t - g_lean_seen_t > kLeanRestS * 1e6) || in_view(c, 0.3));
 }
 void ensure(int ci, int b);
@@ -1911,7 +1941,7 @@ void lean_job(Cell& c, Job& j) {
     geo::enu_axes(c.lat, c.lon, e, n, u);
     const Vec3 O = geo::to_ecef(c.lat, c.lon, c.h);
     f.above = (float)std::clamp(0.15 * (g_cam_ecef - O).dot(u), 15.0, std::max(15.0, 0.35 * f.beside));
-    Vec3 way = g_way * kLeanAheadS;
+    Vec3 way = g_way * (g_stir > 20 ? kLeanStirS : kLeanAheadS);
     if (const double l = way.len(); l > kLeanAheadMost * d) way = way * (kLeanAheadMost * d / l);
     // The lamps for the middle of the way: at both ends the light is half of what far files may be off anyway.
     spike::FarView::At on = in_frame(c, way);
@@ -1961,19 +1991,25 @@ void tick_leans() {
     static size_t cursor = 0;
     g_lean_budget = g_sync_load ? 0 : std::min(g_lean_budget + g_cam_dt * kLeanPerS, 24.0);
     if (g_sync_load) return;
-    // All of them twice a second; while the camera moves by itself, hundreds a frame.
+    // All of them twice a second; while the camera moves by itself, all in every frame, and those furthest off go first.
     size_t most = g_live.size();
-    if (g_stir < 20) most = 1 + (size_t)((double)most * std::min(1.0, 2 * g_cam_dt));
-    for (size_t n = std::min<size_t>(most, 300); n > 0 && !g_live.empty(); --n) {
+    if (g_stir < 20) most = std::min<size_t>(300, 1 + (size_t)((double)most * std::min(1.0, 2 * g_cam_dt)));
+    static std::vector<std::pair<float, int>> due;
+    due.clear();
+    for (size_t n = std::min<size_t>(most, 2000); n > 0 && !g_live.empty(); --n) {
         const int ci = g_live[cursor++ % g_live.size()];
         Cell& c = g_cells[ci];
         if (!is_far(c.cur) || c.want != kFarBand) continue;
         lean_check(c);
-        if ((!c.lean || !c.lean->ok || c.lean->late || c.fstate[kLeanBand] == 0 || cut_helps(c)) && g_lean_budget >= 1 && lean_wanted(c, true)) {
-            if (in_view(c, 0.3)) g_lean_seen_t = g_walk_t;
-            lean_ask(ci);
+        if ((!c.lean || !c.lean->ok || c.lean->late || c.fstate[kLeanBand] == 0 || cut_helps(c)) && c.fstate[kLeanBand] != 1 && !c.loading[kLeanBand] && lean_wanted(c, true)) {
+            const bool seen = in_view(c, 0.3);
+            if (seen) g_lean_seen_t = g_walk_t;
+            due.push_back({(seen ? 100.0f : 0.0f) + (c.cur == kLeanBand && c.lean->ok ? std::min(c.lean->off, 50.0f) : 50.0f), ci});
         }
     }
+    const size_t ask = std::min(due.size(), (size_t)std::max(0.0, g_lean_budget));
+    std::partial_sort(due.begin(), due.begin() + ask, due.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < ask; ++i) lean_ask(due[i].second);
 }
 
 // The view its far file was last written for.
@@ -2026,6 +2062,10 @@ void ensure(int ci, int b) {
                 same_look(j.view, c.flown, kFarAheadMore, kFarAheadLess);
                 j.view = flown_on(j.view, c.flown);
             }
+            // Lamps that share a spot from everywhere the camera may be are one light here too.
+            j.spots.spot = g_spot * g_qspec.swing / g_qspec.spot;
+            if (!j.view.round) j.spots.eye[j.spots.n++] = {(float)j.view.x, (float)j.view.y, (float)j.view.z};
+            for (int i = 0; i < j.view.n_also; ++i) j.spots.eye[j.spots.n++] = j.view.also[i];
             FarFile& f = c.far_file;
             j.view.states = f.states = spike::glow_states(c.near_m, c.near_m + 2 * c.radius, g_ground_mid);
             cell_box(c, j.box);
@@ -2142,6 +2182,11 @@ bool up_to_date(int ci) {
 
 // A big piece much closer than it is ever shown from: its small pieces are, so it needs no file of its own.
 bool too_close(const Node& n, const Cell& c) { return !n.kids().empty() && c.near_m < 0.7 * kSplitK * c.size_m; }
+// Past the drawn distance? With a distance set by hand its edge runs through the city, and it moves with the camera: what is on
+// screen stays until it is well past it, or a swing of an outside view switches streets off and on.
+constexpr double kEdgeHold = 1.2;
+double drawn_to(bool shown) { return shown && g_range_km > 0 && g_guard.limit_km <= 0 ? g_vis_radius * kEdgeHold : g_vis_radius; }
+bool too_far(const Node& n, const Cell& c) { return c.near_m > drawn_to(c.cur >= 0 || n.sub); }
 void visit(Node& n, double cx, double cy, double cz) {
     Cell& c = piece(n);
     const int ci = n.cell;
@@ -2182,11 +2227,6 @@ void deactivate(Node& n) {
 
 // Creating and taking down instances is X-Plane's slow part (a big detail switch made thousands in one frame,
 // and frames of 0.1-3 s when X-Plane was busy loading scenery). Each frame may make kSwitchesPerFrame changes;
-// Past the drawn distance? With a distance set by hand its edge runs through the city, and it moves with the camera: what is on
-// screen stays until it is well past it, or a swing of an outside view switches streets off and on.
-constexpr double kEdgeHold = 1.2;
-double drawn_to(bool shown) { return shown && g_range_km > 0 && g_guard.limit_km <= 0 ? g_vis_radius * kEdgeHold : g_vis_radius; }
-bool too_far(const Node& n, const Cell& c) { return c.near_m > drawn_to(c.cur >= 0 || n.sub); }
 // the rest wait a frame and keep showing what they show, so nothing goes dark or doubles meanwhile.
 constexpr double kStaggerM = 25000.0;  // tiles further than this are walked every 4th frame
 constexpr double kWalkM = 15.0;          // so are nearer ones with nothing to do, until the camera has moved this far
@@ -2365,6 +2405,18 @@ void tick_views() {
 
 bool try_swap(Tile& t);
 void run_reveal();
+// Processor time of this thread: much less than the clock says means it was waiting (for memory, a disk or another thread).
+double thread_cpu_us() {
+#ifdef _WIN32
+    FILETIME a, b, k, u;
+    if (!GetThreadTimes(GetCurrentThread(), &a, &b, &k, &u)) return 0;
+    return ((double)k.dwLowDateTime + (double)u.dwLowDateTime + 4294967296.0 * ((double)k.dwHighDateTime + (double)u.dwHighDateTime)) / 10;
+#else
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return t.tv_sec * 1e6 + t.tv_nsec / 1e3;
+#endif
+}
 void select_lamps() {
     double t_sel0 = g_walk_t = qpc_us();
     double cx = g_cx, cy = g_cy, cz = g_cz;
@@ -2385,12 +2437,20 @@ void select_lamps() {
     g_asks_left = 200;
     g_glow_budget = g_sync_load ? 0 : 10;
     if (g_sync_load) g_cam_ecef = geo::to_ecef(g_cam_lat, g_cam_lon, g_cam_alt);  // (loop_cb did it)
+    const double t_late = qpc_us(), cpu0 = thread_cpu_us();
     tick_views();
     tick_leans();
+    const double t_far = qpc_us();
+    double tile_most = 0;
+    int tile_lat = 0, tile_lon = 0;
     int swaps_left = g_sync_load ? (1 << 30) : 1;  // tile replacements taking over: one per frame
     int ti = 0;
     for (auto& [k, t] : g_tiles) {
         if (!g_sync_load && qpc_us() - t_sel0 > kWalkBudgetUs + g_xp_limit_us) g_switch_budget = 0;  // over time: all keep what they show
+        struct Clock {  // the slowest tile of the frame, for the log
+            double t0, &most; int &lat, &lon; const Tile& t;
+            ~Clock() { const double us = qpc_us() - t0; if (us > most) { most = us; lat = t.lat; lon = t.lon; } }
+        } clock{qpc_us(), tile_most, tile_lat, tile_lon, t};
         if (t.repl && swaps_left > 0 && try_swap(t)) --swaps_left;
         if (t.state != T_READY || !t.tree || t.revealing) continue;
         // Far tiles change slowly: each is walked every 4th frame (in turn). So are near ones with nothing left to do, until
@@ -2410,18 +2470,6 @@ void select_lamps() {
     if (g_walk_all > 0) --g_walk_all;
     double t_walk = qpc_us();
     step_time(S_WALK, t_walk - t_sel0);
-// Processor time of this thread: much less than the clock says means it was waiting (for memory, a disk or another thread).
-double thread_cpu_us() {
-#ifdef _WIN32
-    FILETIME a, b, k, u;
-    if (!GetThreadTimes(GetCurrentThread(), &a, &b, &k, &u)) return 0;
-    return ((double)k.dwLowDateTime + (double)u.dwLowDateTime + 4294967296.0 * ((double)k.dwHighDateTime + (double)u.dwHighDateTime)) / 10;
-#else
-    timespec t{};
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
-    return t.tv_sec * 1e6 + t.tv_nsec / 1e3;
-#endif
-}
     if (t_walk - t_sel0 > 50e3) {
         std::string calls;
         for (int k = 0; k < 4; ++k) {
@@ -2444,20 +2492,12 @@ double thread_cpu_us() {
         c.loading[r.band] = true;
         ++g_loads_pending;
         char suffix[24];
-    const double t_late = qpc_us(), cpu0 = thread_cpu_us();
         band_suffix(suffix, sizeof suffix, r.band, c.wg[r.band]);
         std::string p = g_rel_gen + c.path + suffix;
-    const double t_far = qpc_us();
-    double tile_most = 0;
-    int tile_lat = 0, tile_lon = 0;
         for (auto& ch : p)
             if (ch == '\\') ch = '/';
         if (g_sync_load) loaded_cb(XPLMLoadObject(p.c_str()), new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us(), c.far_file, r.band == kLeanBand ? c.lean->file : LeanFile{}});
         else XPLMLoadObjectAsync(p.c_str(), loaded_cb, new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us(), c.far_file, r.band == kLeanBand ? c.lean->file : LeanFile{}});
-        struct Clock {  // the slowest tile of the frame, for the log
-            double t0, &most; int &lat, &lon; const Tile& t;
-            ~Clock() { const double us = qpc_us() - t0; if (us > most) { most = us; lat = t.lat; lon = t.lon; } }
-        } clock{qpc_us(), tile_most, tile_lat, tile_lon, t};
     }
     double t_load = qpc_us();
     step_time(S_LOAD, t_load - t_walk);
@@ -2513,6 +2553,15 @@ void retire_tree(Tile& t, std::vector<int>* keep_shown = nullptr) {
     g_trash.push_back(std::move(t.tree));
     g_purge_writes = true;
 }
+void purge_writes() {
+    g_purge_writes = false;
+    g_jobs.erase(std::remove_if(g_jobs.begin(), g_jobs.end(),
+                                [](const Job& j) {
+                                    return j.type == J_WRITE && j.cell >= 0 && j.cell < (int)g_cells.size() && g_cells[j.cell].dying &&
+                                           g_cells[j.cell].gen == j.gen;
+                                }),
+                 g_jobs.end());
+}
 void reap_cells() {
     const double t0 = qpc_us();
     if (g_purge_writes && !flush_jobs()) return;  // the next frame
@@ -2549,15 +2598,6 @@ double tile_need(int lat, int lon) {
 
 // "Off near these airports": ICAO codes from the settings, placed with apt.dat's airport reference points.
 bool g_zones_resolved = false;
-void purge_writes() {
-    g_purge_writes = false;
-    g_jobs.erase(std::remove_if(g_jobs.begin(), g_jobs.end(),
-                                [](const Job& j) {
-                                    return j.type == J_WRITE && j.cell >= 0 && j.cell < (int)g_cells.size() && g_cells[j.cell].dying &&
-                                           g_cells[j.cell].gen == j.gen;
-                                }),
-                 g_jobs.end());
-}
 void resolve_zones() {
     g_zones.clear();
     g_zones_resolved = g_airports_ready;
@@ -3094,6 +3134,7 @@ bool stream_idle() {
         return false;
     for (auto& [k, t] : g_tiles)
         if (t.repl || (t.state != T_READY && t.state != T_EMPTY)) return false;
+    if (!flush_jobs()) return false;
     std::lock_guard<std::mutex> lk(g_mx);
     for (auto& j : g_jobs)
         if (j.type != J_FREE && j.type != J_DELETE_DIR) return false;
@@ -3139,7 +3180,6 @@ int suite_cam(XPLMCameraPosition_t* p, int losing, void*) {
 
 void refresh_light_files();
 void apply_tune(const Tune& t) {
-    if (!flush_jobs()) return false;
     const bool rewrite = t.static_night != g_tune.static_night;
     g_tune = t;
     g_write_night = t.static_night ? (int)g_fx[1] : -1;
@@ -3654,6 +3694,7 @@ float loop_cb(float, float, int, void*) {
         select_lamps();
         a = qpc_us();
         reap_cells();
+        flush_jobs();
         b = qpc_us(); step_time(S_REAP, b - a);
         update_comfort(s.frame_ms, t_start);
         step_time(S_COMFORT, qpc_us() - b);
@@ -3696,7 +3737,6 @@ float loop_cb(float, float, int, void*) {
             if (il[d]) { char t[48]; std::snprintf(t, sizeof t, " %d:%zu/%zu", d, lv[d], il[d]); bydepth += t; }
         log("stream: %s | radius %.0f km at %.0f m | tiles %d ready, %d no lamps, %d building | lamp data in RAM %.0f MB | %zu lights held "
             "(depth:lights/instances%s) | jobs queued %zu, files written %zu, loads %zu, unloads %zu, swaps %zu | ground light ends at %.1f km (view %.0f deg), "
-        flush_jobs();
             "%zu lamps held in both strengths",
             summarize(g_on ? "ON" : "OFF", g_win).c_str(), g_radius / 1000, g_cam_alt, ready, empty, busy, src_bytes / 1048576.0, held, bydepth.c_str(), queued,
             g_writes_done, g_loads_done, g_unloads, g_swaps, g_ground_mid / 1000, dr_fov ? XPLMGetDataf(dr_fov) : 0.0f, g_both);
