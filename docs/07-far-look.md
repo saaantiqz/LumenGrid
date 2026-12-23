@@ -188,3 +188,57 @@ not on screen, and a piece that waited unseen is brought up to date before it ta
 **Cost.** The number of lights drawn stays the same. About 390,000 of 850,000 lamps held near Los Angeles are stored twice; whether hidden
 copies cost X-Plane anything is not known outside the sim. The plugin itself takes 0.4-1 ms a frame in cruise and up to
 1.5 ms (worst frame 4) with a camera at 2-9 km/s. A narrower zone (a fifth fewer copies) was tried and made the glow lag.
+
+## 11. An outside camera that reloads the city (2026-12-23)
+
+Seen in the sim with the build of section 10: "moving the camera like reloads the tiles". Place and glow were right, but the
+lamps themselves were exchanged all the time, and the flight test did not look at that. The log of that flight (12-16 FPS, a
+view 100 degrees wide, the camera going between 31 m and 6,400 m several times in 10 s) shows up to 3,400 pieces swapped and
+2,600 new instances in 10 s, and X-Plane loading files at our limit for 20-30 s after the camera had stopped.
+
+**Causes.**
+- Which lamps a file holds hung on where the camera was when it was written. Every swing made nearly all of them out of date.
+- Pieces 3.5-4 km away showed nothing for over 8 s: they waited behind hundreds of files that only refreshed something.
+- The distance lights are drawn to went from 129 to 300 km and back with the camera's height, so whole tiles were read again.
+
+**What is done now.**
+- Files are written for the whole round an outside view can fly around the aircraft: from above, from four sides and from
+  close by, 3.5, 7.5 or 15.5 km out, whichever holds the camera's last minute (`tick_been`, `FarView::round`). Where the camera
+  is in it makes no difference, so pieces of any size and age fit each other. Lamps stand 1.25-1.45 x further apart in it.
+- The smallest round is used in flight from 1,200 m above the ground on, before anyone looks from outside. In the cockpit
+  near the ground files are written for the camera alone, as before.
+- First to load is what shows nothing, then what others wait for, then what is on screen, then the rest.
+- Files stay loaded for 15 s after their last use, and pieces are joined only 8 s after they were last wanted apart.
+
+`tests/lamp_film.h` films one lamp in eight. Los Angeles, all parts flown in one go at 12 frames per second, the old build
+and the new one in the same order. Change: share of the light that comes or goes per second for no reason a viewer could see.
+Flips: share of blocks that change by over 15 % from one frame to the next, per second.
+
+| part | change, old | new | flips, old | new |
+|---|---|---|---|---|
+| cruise, 250 m/s | 0.0 % | 0.0 % | 0.00 % | 0.00 % |
+| outside view swings, 3 km/s | 4.3 % | 1.1 % | 0.02 % | 0.01 % |
+| the same, 9 km/s | 6.8 % | 2.1 % | 0.13 % | 0.05 % |
+| up and down, 4 to 13 km | 4.2 % | 1.6 % | 0.06 % | 0.04 % |
+| 1,500 m up, 2 km/s | 5.1 % | 0.6 % | 0.08 % | 0.01 % |
+| zoom, 45 to 100 degrees | 7.1 % | 0.4 % | 0.18 % | 0.01 % |
+| up and down, 0.8 to 5.8 km | 4.6 % | 1.2 % | 0.08 % | 0.02 % |
+| standing still after it | 4.0 % | 0.4 % | 0.06 % | 0.01 % |
+
+What is left is mostly the change to another round: about 8-16 s of lamps coming in, once, the first time the camera goes
+further out. Flown again, the same swings at 3 km/s change 0.0 %, and up and down from 0.8 to 5.8 km 0.4 %.
+
+**What it costs.**
+- More lights are held: 825,000-850,000 near the aircraft as before, but up to 1,090,000 once the camera has been over 7.5 km
+  out (old build: 770,000-870,000 throughout). In two of the user's views (picture tool) a round of 7.5 km has 16 % and 31 %
+  more lamps in view, one of 3.5 km 10 % (one view). At 30-40 ns each that is 0.9-1.6 ms and 0.4-0.5 ms a frame. This is an
+  estimate. Against it stand far fewer files and instances while the camera moves; neither was measured in X-Plane.
+- After a far round the city is a little too bright for a view from close by: up to 9 % of the blocks have over 1.6 x the
+  light this one view would get (old: up to 2 %). In the pictures the whole view is 1-11 % brighter.
+- The glow is over 1.35 x wrong for 5-9 % of the lights in the parts after a far round, also at rest. If the camera has not
+  been that far out it is 0-0.5 %.
+- The plugin itself takes 1.0-2.0 ms a frame on average, 5.3 ms in the worst one.
+
+Not known without the sim: how it looks, FPS, and how many files X-Plane really loads per frame (the stand-in finishes 8).
+The line "far files:" in Log.txt says which round is used, what was written again and why, and how many pieces had nothing
+to show.

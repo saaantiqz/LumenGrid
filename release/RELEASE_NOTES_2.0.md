@@ -9,6 +9,7 @@
 - X-Plane's power lines no longer draw long dark lines through the far lights.
 - Main roads and highways are brighter than small streets far away, as in real life.
 - Lights no longer change in whole squares while you fly: the new ones come in lamp by lamp.
+- Moving an outside camera no longer makes the city load again piece by piece: the lights around your aircraft are made for the whole round the camera can fly, so they stay as they are.
 - The Quality setting now sets how many far streets are drawn.
 
 The saved lights are rebuilt once, so the first flight over each area loads slower. Settings and presets stay.
