@@ -99,11 +99,47 @@ spike::CachedTile town(int lat, int lon) {
     t.road_km = 2 * 280 * 28;
     return t;
 }
+// Three ridges from west to east, 180 to 420 m high, with gaps in them; the town lies between.
+std::shared_ptr<const spike::HillTile> ridges() {
+    constexpr int N = spike::HillTile::kN;
+    auto t = std::make_shared<spike::HillTile>();
+    t->low.assign((size_t)N * N, 0);
+    for (const auto& [row, high] : {std::pair{150, 420}, {185, 180}, {236, 300}})
+        for (int j = 0; j < N; ++j) for (int d = -3; d <= 3; ++d) t->low[(size_t)(row + d) * N + j] = (int16_t)std::max(0.0, high * (1 - std::abs(d) / 4.0) * (0.75 + 0.25 * std::sin(j * 0.21) * std::sin(j * 0.047 + row)));
+    return t;
+}
+size_t hidden_by_hills() {
+    size_t n = 0;
+    for (size_t i = 0; i < g_cells.size(); ++i) { const Cell& c = g_cells[(int)i]; if (c.alive && !c.dying && c.hill == kBehind && c.cur < 0 && c.want >= 0 && c.stamp > g_walk_t - 1e6) n += c.lights[c.want]; }
+    return n;
+}
+// Lights of pieces that are not shown although no ground hides them from the camera as it is now, and all lights that should be shown.
+void unseen_late(size_t& late, size_t& all) {
+    static spike::Skyline s;
+    s.look(g_hills, g_cam_lat, g_cam_lon, g_cam_alt, g_vis_radius + 20000);
+    late = all = 0;
+    std::vector<const Node*> st;
+    for (auto& [k, t] : g_tiles) if (t.state == T_READY && t.root.cell >= 0) st.push_back(&t.root);
+    while (!st.empty()) {
+        const Node* n = st.back();
+        st.pop_back();
+        if (n->sub) { for (const Node& k : n->kids) st.push_back(&k); continue; }
+        const Cell& c = g_cells[n->cell];
+        if (c.want < 0) continue;
+        const uint32_t lights = c.lights[c.want];
+        if (c.cur >= 0) { all += lights; continue; }
+        const double q = 1 << c.level, w = std::floor(c.lon * q) / q, e = std::floor(c.lat * q) / q;
+        if (s.hides(e, w, e + 1 / q, w + 1 / q, c.top, 0)) continue;
+        late += lights; all += lights;
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     const bool real = argc > 2;
+    const char* only = std::getenv("LG_PARTS");  // 0,3,7: only these, in this order, so two halves can fly at the same time
+    const bool ridge = only && std::strpbrk(only, "89");  // these two fly over hills
     const fs::path root = fs::absolute(argv[1]), plug = root / "Resources/plugins/LumenGrid";
     std::error_code ec;
     if (fs::exists(root) && !fs::exists(root / "made_by_test_flight")) { std::printf("%s is not a folder of this test\n", argv[1]); return 2; }
@@ -143,7 +179,7 @@ int main(int argc, char** argv) {
         w.lat = la; w.lon = lo; w.opt = g_set.opt;
         const spike::CachedTile t = town(la, lo);
         const std::string key = tile_cache_key(w, true);
-        check(spike::cache_save(g_cache_dir + spike::cache_file_name(la, lo, key), key, la, lo, t.lamps, t.ground, t.road_km, {}), "the town is saved");
+        check(spike::cache_save(g_cache_dir + spike::cache_file_name(la, lo, key), key, la, lo, t.lamps, t.ground, t.road_km, {}, ridge ? ridges().get() : nullptr), "the town is saved");
     }
 
     using clk = std::chrono::steady_clock;
@@ -166,10 +202,10 @@ int main(int argc, char** argv) {
 
     // Where the camera is, seconds into each part. The aircraft stays at 7,650 m above the middle.
     struct Pose { double x, y, z, fov; };
-    struct Part { const char* name; double s; int fast; Pose (*at)(double); double craft = 7650; };  // craft: height of the aircraft
+    struct Part { const char* name; double s; int fast; Pose (*at)(double); double craft = 7650, speed = 0, climb = 0; };  // craft: height of the aircraft; it flies east
     static const auto orbit = [](double t, double r, double y, double speed, double f) { const double w = t * speed / r; return Pose{r * std::sin(w), y, r * std::cos(w), f}; };
     const Part all[] = {
-        {"cruise, 250 m/s", 3, 0, [](double) { return Pose{0, 7650, 0, 83}; }},
+        {"cruise, 250 m/s", 3, 0, [](double) { return Pose{0, 7650, 0, 83}; }, 7650, 250},
         {"outside view swings, 3 km/s", 6, 0, [](double t) { return orbit(t, 6000, 7650, 3000, 83); }},
         {"outside view swings, 9 km/s", 6, 1, [](double t) { return orbit(t, 9000, 8200, 9000, 83); }},
         {"up and down, 4 to 13 km", 6, 1, [](double t) { return Pose{3000, 8500 - 4500 * std::cos(t * 1.8), 3000, 83}; }},
@@ -177,16 +213,18 @@ int main(int argc, char** argv) {
         {"zoom, 45 to 100 degrees", 6, 1, [](double t) { return Pose{0, 7650, 9000, 72.5 + 27.5 * std::sin(t * 2.1)}; }},
         {"up and down, 0.8 to 5.8 km", 8, 1, [](double t) { Pose p = orbit(t, 3000, 3300 - 2500 * std::cos(t * 2.4), 1500, 100); return p; }, 40},
         {"standing still after it", 12, 0, [](double) { return Pose{0, 3300, 3000, 100}; }, 40},
+        {"hills, swings up and down", 14, 1, [](double t) { return orbit(t, 1500, 700 - 660 * std::cos(t * 1.3), 400, 80); }, 40},
+        {"hills, take-off", 14, 0, [](double) { return Pose{0, 0, 0, 74}; }, 45, 80, 12},
     };
-    std::vector<Part> parts;  // LG_PARTS=0,3,7: only these, in this order, so two halves can fly at the same time
-    if (const char* only = std::getenv("LG_PARTS")) { for (const char* k = only; *k; ++k) if (*k >= '0' && *k < '0' + (int)std::size(all)) parts.push_back(all[*k - '0']); }
+    std::vector<Part> parts;
+    if (only) { for (const char* k = only; *k; ++k) if (*k >= '0' && *k < '0' + (int)std::size(all)) parts.push_back(all[*k - '0']); }
     else parts.assign(std::begin(all), std::end(all));
     std::printf("lights off their real place: most, in metres and in pixels one frame later, share over 0.5 px (average / worst frame); glow wrong by 1.2 x, 1.35 x, 1.7 x: share of lights (average / worst frame);\njump: worst frame at 1.35 x in the first %.1f s, not in the others\n", kSettle);
     std::printf("%-28s | %7s %6s %11s | %11s %11s %11s %5s | %6s %6s %8s %7s | %s\n", "part", "metres", "px", "late", "1.2 x", "1.35 x", "1.7 x", "jump", "ms avg", "ms max", "places/f", "files/s", "lights");
     std::vector<size_t> film_from;
     for (const Part& p : parts) {
         const int n = (int)(p.s / kFrame), n0 = (int)(kSettle / kFrame);
-        double lean = 0, stray = 0, off = 0, off_m = 0, late = 0, late_max = 0, wrong[3] = {}, wrong_max[3] = {}, ms = 0, ms_max = 0, lights = 0, jump = 0;
+        double gone = 0, gone_max = 0, away = 0, lean = 0, stray = 0, off = 0, off_m = 0, late = 0, late_max = 0, wrong[3] = {}, wrong_max[3] = {}, ms = 0, ms_max = 0, lights = 0, jump = 0;
         size_t rest0 = 0, why0[5], asks[5] = {};
         const size_t l0 = g_loads_done;
         std::copy(g_why, g_why + 5, why0);
@@ -195,18 +233,27 @@ int main(int argc, char** argv) {
         for (int i = 0; i < n; ++i) {
             if (i == n - (int)kFps) rest0 = g_writes_done;
             const Pose v = p.at(i * kFrame);
-            const double x = p.name == all[0].name ? 250.0 * i * kFrame : 0;
+            const double x = p.speed * i * kFrame, up = p.climb * i * kFrame;
             fake::set("sim/flightmodel/position/local_x", x);
-            fake::set("sim/flightmodel/position/local_y", p.craft);
-            fake::set("sim/flightmodel/position/y_agl", p.craft);
-            cam(v.x + x, v.y, v.z);
+            fake::set("sim/flightmodel/position/local_y", p.craft + up);
+            fake::set("sim/flightmodel/position/y_agl", p.craft + up);
+            cam(v.x + x, v.y + up + (p.climb ? p.craft : 0), v.z);
             fake::set("sim/graphics/view/field_of_view_deg", v.fov);
             const double m = frame(kFrame);
             film::shoot();
+            if (ridge) {
+                size_t l1, a1;
+                unseen_late(l1, a1);
+                const double pc = 100.0 * l1 / std::max<size_t>(1, a1);
+                gone += pc / n; gone_max = std::max(gone_max, pc);
+                size_t b = 0;
+                for (int ci : g_live) b += g_cells[ci].held_n;
+                away += 100.0 * (1 - (double)b / std::max<size_t>(1, b + hidden_by_hills())) / n;
+            }
             for (const LoadReq& q : g_load_reqs) { const Cell& k = g_cells[q.cell]; ++asks[k.hole && g_frame - k.hole <= 8 ? 0 : (k.wait_last && g_frame - k.wait_last <= 8) || (k.soon && g_frame - k.soon <= 8) ? 1 : q.seen ? 2 : k.cur >= 0 ? 3 : 4]; }
             ms += m; ms_max = std::max(ms_max, m);
             const Pose then = p.at((i + 1) * kFrame);
-            const Look l = look(v.fov, {then.x + (p.name == all[0].name ? 250.0 * (i + 1) * kFrame : 0), then.y, then.z});
+            const Look l = look(v.fov, {then.x + p.speed * (i + 1) * kFrame, then.y + p.climb * (i + 1) * kFrame + (p.climb ? p.craft : 0), then.z});
             off = std::max(off, l.off_px);
             off_m = std::max(off_m, l.off_m);
             if (i < n0) { jump = std::max(jump, 100.0 * l.wrong[1] / std::max<size_t>(1, l.lights)); continue; }
@@ -220,6 +267,11 @@ int main(int argc, char** argv) {
 
         std::printf("    written again: lamps missing %zu, strength %zu, too many %zu, glow %zu; pieces taking over %zu\n", g_why[0] - why0[0], g_why[1] - why0[1], g_why[2] - why0[2], g_why[3] - why0[3], g_why[4] - why0[4]);
         std::printf("    loads a frame %.1f; waiting to load, average: nothing shown %zu, takes over %zu, seen %zu, other band %zu, ahead %zu\n", (double)(g_loads_done - l0) / n, asks[0] / n, asks[1] / n, asks[2] / n, asks[3] / n, asks[4] / n);
+        if (ridge) {
+            std::printf("    behind hills and not shown: %.0f %% of the lights; in sight but not shown: %.2f %%, at most %.1f %% in a frame\n", away, gone, gone_max);
+            check(gone < 0.1 && gone_max < 1.5, "lights are back before they come into sight");
+            check(p.fast || away > 15, "lights behind hills are not shown");
+        }
         std::printf("    lean files hold %.0f %% of the lights; at most %.1f %% from one for another place\n", lean, stray);
         const size_t rest_writes = g_writes_done - rest0;  // in the last second
         if (&p == &parts.back()) std::printf("files written in the last second at rest: %zu\n", rest_writes);
@@ -238,7 +290,7 @@ int main(int argc, char** argv) {
         const film::Result r = film::watch(film_from[i], i + 1 < parts.size() ? film_from[i + 1] : film::frames.size(), kFps);
         std::printf("%-28s | %7.1f %% %7.1f %% | %5.1f %5.1f %5.1f | %9.2f | %4.1f %% %4.1f %% | %zu\n", parts[i].name, r.change, r.needed, r.pops, r.again, r.over, r.flips, r.dark, r.bright, r.lamps);
         std::fflush(stdout);
-        if (real || &parts[i] == &parts[0] || parts[i].name == all[1].name || parts[i].name == all[2].name) continue;  // these take the city to the outside view, once
+        if (real || ridge || &parts[i] == &parts[0] || parts[i].name == all[1].name || parts[i].name == all[2].name) continue;  // these take the city to the outside view, once
         check(r.dark < 3, "no block goes without its light");
         check(r.flips < 0.05 && r.change < 4, "the city stays as it is while the camera swings");
     }

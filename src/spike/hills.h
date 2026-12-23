@@ -18,11 +18,13 @@ struct HillTile {
     std::vector<int16_t> low;       // empty: nothing known, hides nothing
 };
 constexpr int16_t kNoGround = -32000;
+// From the ground's triangles (scen::GroundMesh: degrees east and north of the tile's corner, metres; three corners each).
+std::shared_ptr<const HillTile> hill_tile(const std::vector<float>& v, const std::vector<uint32_t>& tri);
 
 class Skyline {
 public:
     using Tiles = std::map<std::pair<int, int>, std::shared_ptr<const HillTile>>;  // by south-west corner (lat, lon)
-    // What the ground hides from an eye here, out to far_m. About 5 ms: for a worker.
+    // What the ground hides from an eye here, out to far_m. About 13 ms: for a worker.
     void look(const Tiles& tiles, double lat, double lon, double h, double far_m);
     // Whether all of a box is behind the ground: its edges in degrees, the height of its highest lamp, with `spare` metres more.
     bool hides(double south, double west, double north, double east, double top, double spare) const;

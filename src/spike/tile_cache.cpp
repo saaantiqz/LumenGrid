@@ -16,7 +16,7 @@ namespace lg::spike {
 
 namespace {
 constexpr char kMagic[4] = {'L', 'G', 'T', 'C'};
-constexpr uint32_t kFormat = 2;
+constexpr uint32_t kFormat = 3;  // 3: with the ground heights of hills.h
 #pragma pack(push, 1)
 struct PackedLamp {
     int32_t dlat, dlon;  // 1e-7 degree from the tile's south-west corner
@@ -72,7 +72,7 @@ std::string cache_file_name(int lat, int lon, const std::string& key) {
 }
 
 bool cache_save(const std::string& path, const std::string& key, int lat, int lon, const std::vector<lamps::RoadLamp>& lamps,
-                const std::vector<float>& ground, double road_km, const std::vector<std::string>& deps) {
+                const std::vector<float>& ground, double road_km, const std::vector<std::string>& deps, const HillTile* hills) {
     if (ground.size() != lamps.size()) return false;
     const std::string tmp = path + ".tmp";
     FILE* f = open_file(tmp, "wb");
@@ -94,6 +94,8 @@ bool cache_save(const std::string& path, const std::string& key, int lat, int lo
             buf.clear();
         }
     }
+    const uint32_t nh = hills ? (uint32_t)hills->low.size() : 0;
+    ok = ok && put(f, &nh, 4) && (!nh || put(f, hills->low.data(), nh * 2));
     const uint32_t end = 0x454E4421;  // "!DNE": written last, so a cut-off file is never taken
     ok = ok && put(f, &end, 4);
     ok = (std::fclose(f) == 0) && ok;
@@ -153,7 +155,14 @@ bool cache_load(const std::string& path, const std::string& key, int lat, int lo
             t.ground[(size_t)i] = p.ground;
         }
     }
-    uint32_t end = 0;
+    uint32_t end = 0, nh = 0;
+    if (!get(f, &nh, 4) || (nh && nh != (uint32_t)HillTile::kN * HillTile::kN)) return fail("cut off");
+    if (nh) {
+        auto h = std::make_shared<HillTile>();
+        h->low.resize(nh);
+        if (!get(f, h->low.data(), nh * 2)) return fail("cut off");
+        t.hills = std::move(h);
+    }
     if (!get(f, &end, 4) || end != 0x454E4421) return fail("cut off");
     return true;
 }
@@ -163,10 +172,23 @@ void cache_touch(const std::string& path) {
     fs::last_write_time(fs::u8path(path), fs::file_time_type::clock::now(), ec);
 }
 
-uint64_t cache_trim(const std::string& dir, uint64_t max_bytes, size_t* removed) {
+// Whether the file was written under a key that starts like this.
+static bool key_starts(const fs::path& p, const std::string& start) {
+    FILE* f = open_file(p.u8string(), "rb");
+    if (!f) return true;  // in use: leave it
+    char magic[4];
+    uint32_t fmt = 0;
+    std::string k;
+    const bool ok = get(f, magic, 4) && std::memcmp(magic, kMagic, 4) == 0 && get(f, &fmt, 4) && fmt == kFormat && get_str(f, k) && k.compare(0, start.size(), start) == 0;
+    std::fclose(f);
+    return ok;
+}
+
+uint64_t cache_trim(const std::string& dir, uint64_t max_bytes, size_t* removed, const std::string& key_start) {
     struct E { fs::path p; uint64_t size; fs::file_time_type t; };
     std::vector<E> files;
     uint64_t total = 0;
+    size_t n = 0;
     std::error_code ec;
     for (fs::directory_iterator it(fs::u8path(dir), ec), end; !ec && it != end; it.increment(ec)) {
         const fs::path& p = it->path();
@@ -176,10 +198,10 @@ uint64_t cache_trim(const std::string& dir, uint64_t max_bytes, size_t* removed)
         const uint64_t sz = fs::file_size(p, e2);
         if (e2) continue;
         if (ext == ".tmp") { fs::remove(p, e2); continue; }  // left over from a crash
+        if (!key_start.empty() && !key_starts(p, key_start) && fs::remove(p, e2)) { ++n; continue; }
         files.push_back({p, sz, fs::last_write_time(p, e2)});
         total += sz;
     }
-    size_t n = 0;
     if (total > max_bytes) {
         std::sort(files.begin(), files.end(), [](const E& a, const E& b) { return a.t < b.t; });
         for (const E& e : files) {

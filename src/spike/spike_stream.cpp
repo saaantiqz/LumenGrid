@@ -137,6 +137,7 @@ using Lights = std::vector<spike::LodLight>;
 struct CellBuild {
     int level, parent;  // level = tree depth (0 = tile); parent: index into TileWork::cells, -1 for the tile
     double lat, lon, h, radius, size_m;
+    float top;  // height of the highest lamp in its square, metres above sea level
     std::string name;
     std::shared_ptr<const spike::PieceSrc> src;
 };
@@ -157,6 +158,7 @@ struct TileWork {
     std::string cache_key;
     std::vector<std::string> deps;
     bool from_cache = false;
+    std::shared_ptr<const spike::HillTile> hills;
     std::vector<float> cground;    // ground under each lamp, if known when it is read
     bool exact = false;            // from the mesh's triangles
     struct Check { double lat, lon; float ground; };
@@ -202,6 +204,7 @@ struct Lean {
     bool late = false;     // but not for much longer: time for the next
     uint32_t ver = 0;      // g_lean_ver when this was found
 };
+enum : uint8_t { kInSight, kMaybe, kBehind, kBack };  // Cell::hill: kMaybe: behind the ground, not for long yet; kBack: just came into sight
 struct Cell {
     bool alive = false;
     uint32_t gen = 0;
@@ -244,6 +247,10 @@ struct Cell {
     float dusk_sent = 0;     // the dusk value its instance was last given
     uint32_t both = 0, both_n = 0;  // lamps held in two strengths: in its far file, in its instance
     std::unique_ptr<Lean> lean;     // once it had a lean file
+    float top = 0;           // CellBuild::top
+    uint8_t hill = kInSight; // what is between it and the camera (behind_hill)
+    bool sky = false;        // in g_sky_cells
+    double sky_t = 0, hill_t = 0;  // when the walk last asked about it; since when it is kMaybe
 };
 spike::BlockList<Cell> g_cells;
 double g_walk_t = 0;  // the time of this frame's walk through them (select_lamps)
@@ -361,7 +368,26 @@ Reveal g_reveal;  // the one tile handover sweep in progress
 uint32_t g_tile_gen = 0;
 
 // ---- worker threads -----------------------------------------------------------------------------
-enum JobType { J_READ, J_BUILD, J_WRITE, J_DELETE_DIR, J_FREE };
+enum JobType { J_READ, J_BUILD, J_WRITE, J_DELETE_DIR, J_FREE, J_SKY, kJobTypes };
+// What the ground hides from the camera, now and where it is going (tick_sky).
+constexpr double kSkySpare = 20.0, kSkySpareStay = 10.0;  // metres a piece's highest lamp must be below the line of sight to go, and to stay away
+struct SkyWork {
+    spike::Skyline::Tiles tiles;
+    struct Eye { double lat, lon, h; } eye[2];
+    int n = 1;
+    double far_m = 0;
+    spike::Skyline sky[2];
+    struct Piece { int cell; uint32_t gen; double south, west, size; float top; uint8_t hid; };  // hid: 0 in sight, 1 just hidden, 2 with room to spare
+    std::vector<Piece> pieces;
+    uint8_t hidden(const Piece& p) const {
+        for (const double spare : {kSkySpare, kSkySpareStay}) {
+            bool hid = true;
+            for (int k = 0; k < n && hid; ++k) hid = sky[k].hides(p.south, p.west, p.south + p.size, p.west + p.size, p.top, spare);
+            if (hid) return spare == kSkySpare ? 2 : 1;
+        }
+        return 0;
+    }
+};
 struct Job {
     JobType type;
     double prio = 0;  // smaller first
@@ -381,14 +407,15 @@ struct Job {
     lamps::NightPolicy night{};
     std::string path;
     uint16_t wgen = 0;  // WRITE: light-file generation
+    std::shared_ptr<SkyWork> sky;       // SKY
     std::shared_ptr<const void> trash;  // FREE: big data to let go of on a worker, not on X-Plane's main thread
     // results
     bool ok = false;
     uint32_t count = 0, flick = 0, both = 0;  // both: lamps written in two strengths
 };
 // Loading profile (benchmark suite): worker time per job kind.
-std::atomic<int64_t> g_prof_us[5]{};
-std::atomic<int> g_prof_n[5]{};
+std::atomic<int64_t> g_prof_us[kJobTypes]{};
+std::atomic<int> g_prof_n[kJobTypes]{};
 std::mutex g_mx;
 std::condition_variable g_cv;
 std::vector<Job> g_jobs;       // pending
@@ -418,12 +445,13 @@ std::atomic<bool> g_cache_read_off{false};
 std::string hex64(uint64_t v) { char b[20]; std::snprintf(b, sizeof b, "%016llx", (unsigned long long)v); return b; }
 // Everything that decides which lamps a tile gets and where, except the files it is read from (checked
 // separately): version, settings, scenery order and libraries, airports, the tile's DSF in every pack.
+std::string cache_key_start() { return std::string("LumenGrid ") + kVersion + " lamps 6|"; }
 std::string tile_cache_key(const TileWork& w, bool probe) {
     if (!g_airports_ready || g_scen_fp.empty() || g_apt_fp.empty()) return "";  // the flag first: it publishes the strings
     char b[256];
-    std::snprintf(b, sizeof b, "LumenGrid %s lamps 5|X-Plane %d|tile %+03d%+04d|probe %d|motorway %d country %d traffic %.3f houses %.3f extras %.3f|",
-                  kVersion, g_xp_ver, w.lat, w.lon, probe ? 1 : 0, w.opt.motorway, w.opt.country, w.opt.traffic, w.opt.houses, w.opt.extras);
-    std::string k = b;
+    std::snprintf(b, sizeof b, "X-Plane %d|tile %+03d%+04d|probe %d|motorway %d country %d traffic %.3f houses %.3f extras %.3f|",
+                  g_xp_ver, w.lat, w.lon, probe ? 1 : 0, w.opt.motorway, w.opt.country, w.opt.traffic, w.opt.houses, w.opt.extras);
+    std::string k = cache_key_start() + b;
     for (const auto& z : w.zones) { std::snprintf(b, sizeof b, "off %.5f %.5f %.0f|", z.lat, z.lon, z.r_m); k += b; }
     char folder[16], name[16];
     std::snprintf(folder, sizeof folder, "%+03d%+04d", (int)std::floor(w.lat / 10.0) * 10, (int)std::floor(w.lon / 10.0) * 10);
@@ -460,6 +488,7 @@ void job_read(Job& j) {
             w.lamps = std::move(ct.lamps);
             w.cground = std::move(ct.ground);
             w.st.road_km = ct.road_km;
+            w.hills = std::move(ct.hills);
             w.from_cache = true;
             w.read_ms = (qpc_us() - t0) / 1000.0;
             ++g_cache_hits;
@@ -520,6 +549,7 @@ void job_read(Job& j) {
         if (!base.empty()) w.deps.push_back(base);
         scen::GroundMesh mesh;
         if (!base.empty()) scen::read_dsf_terrain_file(base, w.lat, w.lon, kElevN, w.elev, lamps::kMaskN, lamps::kDeepWaterM, masks.water, err, &mesh);
+        w.hills = spike::hill_tile(mesh.v, mesh.tri);
         if (g_airports_ready) g_airports.mask(w.lat, w.lon, lamps::kMaskN, masks.airport);
         auto fs = lamps::filter_lamps(w.lamps, 0, w.lat, w.lon, masks);
         if (fs.water || fs.airport || masks.no_base_mesh)
@@ -640,14 +670,14 @@ void job_build(Job& j) {
         if (!exact) for (size_t i = 0; i < w.lamps.size(); ++i) ground[i] = lamp_ground(w, w.lamps[i]);
         w.exact = exact;
         if (!w.cache_key.empty() &&
-            spike::cache_save(g_cache_dir + spike::cache_file_name(w.lat, w.lon, w.cache_key), w.cache_key, w.lat, w.lon, w.lamps, ground, w.st.road_km, w.deps) &&
+            spike::cache_save(g_cache_dir + spike::cache_file_name(w.lat, w.lon, w.cache_key), w.cache_key, w.lat, w.lon, w.lamps, ground, w.st.road_km, w.deps, w.hills.get()) &&
             ++g_cache_saves % 40 == 0)
             spike::cache_trim(g_cache_dir, spike::kCacheMaxBytes);
     }
     for (size_t i = 0, step = std::max<size_t>(1, w.lamps.size() / 2000); i < w.lamps.size(); i += step) w.checks.push_back({w.lamps[i].lat, w.lamps[i].lon, ground[i]});
     // Quadtree over the tile: node (depth d, ix, iy) covers 1/2^d degree. Leaves first, then parents by key.
     const int N = 1 << kTreeDepth;
-    struct Acc { double la = 0, lo = 0, h = 0; std::vector<uint32_t> idx; };
+    struct Acc { double la = 0, lo = 0, h = 0, top = -1e9; std::vector<uint32_t> idx; };
     std::vector<std::map<uint32_t, Acc>> lvl(kTreeDepth + 1);
     for (uint32_t i = 0; i < w.lamps.size(); ++i) {
         const auto& l = w.lamps[i];
@@ -656,7 +686,7 @@ void job_build(Job& j) {
         for (int d = w.max_depth; d >= 0; --d) {
             int sh = kTreeDepth - d;
             Acc& a = lvl[d][((uint32_t)(iy >> sh) << 16) | (uint32_t)(ix >> sh)];
-            a.la += l.lat; a.lo += l.lon; a.h += hh; a.idx.push_back(i);
+            a.la += l.lat; a.lo += l.lon; a.h += hh; a.top = std::max(a.top, hh); a.idx.push_back(i);
         }
     }
     auto radius = [&](double la, double lo, double s, double w_, double n_, double e_) {
@@ -680,6 +710,7 @@ void job_build(Job& j) {
             cb.lat = a.la / n;
             cb.lon = a.lo / n;
             cb.h = a.h / n;
+            cb.top = (float)a.top;
             cb.radius = radius(cb.lat, cb.lon, s, wst, s + deg, wst + deg);
             cb.size_m = std::max(deg * 110574.0, deg * kx);
             std::snprintf(name, sizeof name, "q%d_%d_%d", d, ix, iy);
@@ -787,7 +818,7 @@ void worker_main(int id) {
             g_scen_fp = hex64(h);
             plat::make_dir(g_cache_dir.substr(0, g_cache_dir.size() - 1));
             size_t removed = 0;
-            const uint64_t bytes = spike::cache_trim(g_cache_dir, spike::kCacheMaxBytes, &removed);
+            const uint64_t bytes = spike::cache_trim(g_cache_dir, spike::kCacheMaxBytes, &removed, cache_key_start());
             log("stream: lamp cache: %.0f MB in %s (limit %.0f MB%s)", bytes / 1048576.0, g_cache_dir.c_str(), spike::kCacheMaxBytes / 1048576.0,
                 removed ? (", " + std::to_string(removed) + " old files removed").c_str() : "");
         }
@@ -817,7 +848,7 @@ void worker_main(int id) {
     auto takes = [id](const Job& x) {
         if (id == 0) return true;
         if (id == 2) return g_scenery_ready.load() && (x.type == J_READ || x.type == J_BUILD);
-        return x.type == J_WRITE || x.type == J_DELETE_DIR || x.type == J_FREE;
+        return x.type == J_WRITE || x.type == J_DELETE_DIR || x.type == J_FREE || x.type == J_SKY;
     };
     for (;;) {
         Job j;
@@ -846,6 +877,11 @@ void worker_main(int id) {
             case J_WRITE: job_write(j); break;
             case J_DELETE_DIR: delete_dir(j.path); j.ok = true; break;
             case J_FREE: j.trash.reset(); break;
+            case J_SKY:
+                for (int k = 0; k < j.sky->n; ++k) j.sky->sky[k].look(j.sky->tiles, j.sky->eye[k].lat, j.sky->eye[k].lon, j.sky->eye[k].h, j.sky->far_m);
+                for (SkyWork::Piece& p : j.sky->pieces) p.hid = j.sky->hidden(p);
+                break;
+            case kJobTypes: break;
         }
         g_prof_us[j.type] += (int64_t)(qpc_us() - tj);
         ++g_prof_n[j.type];
@@ -1445,6 +1481,97 @@ void tick_camera(double now, const Vec3& craft) {
     const Vec3 m = g_cam_ecef - at;
     if (m.dot(m) > 25) { at = g_cam_ecef; ++g_lean_ver; }
 }
+// ---- pieces behind hills ----
+// A piece with ground between all of its lamps and the camera is not shown: its files stay loaded, only the instance goes.
+// Looked at from where the camera is and from where it will be in a few seconds, both a little higher than they are, on a
+// worker; so a piece is back before it comes into sight. When in doubt it is in sight.
+constexpr double kSkyAheadS = 4.0, kSkyAheadMost = 1500.0;
+constexpr double kSkyHideS = 3.0;  // it goes when it has been hidden for so long
+spike::Skyline::Tiles g_hills;
+bool g_hills_new = false;
+std::shared_ptr<const SkyWork> g_sky;
+bool g_sky_busy = false;
+int g_sky_new = 0;              // pieces not looked at before that may be looked at here this frame
+std::vector<int> g_sky_cells;   // pieces the walk asked about: each look goes through all of them
+SkyWork::Piece sky_piece(int ci) {
+    const Cell& c = g_cells[ci];
+    const double n = 1 << c.level;
+    return {ci, c.gen, std::floor(c.lat * n) / n, std::floor(c.lon * n) / n, 1 / n, c.top, 0};
+}
+void sky_result(Cell& c, uint8_t hid) {
+    if (!hid || (hid == 1 && c.hill != kBehind)) c.hill = c.hill == kBehind || (c.hill == kBack && c.cur < 0) ? kBack : kInSight;
+    else if (c.hill != kBehind && c.hill != kMaybe) { c.hill = c.cur < 0 ? kBehind : kMaybe; c.hill_t = g_walk_t; }
+}
+bool behind_hill(int ci) {
+    Cell& c = g_cells[ci];
+    c.sky_t = g_walk_t;
+    if (!c.sky) {
+        if (!g_sky || g_sync_load || g_sky_new <= 0) return false;
+        --g_sky_new;
+        c.sky = true;
+        g_sky_cells.push_back(ci);
+        sky_result(c, g_sky->hidden(sky_piece(ci)));
+    }
+    if (c.hill == kMaybe && g_walk_t - c.hill_t > kSkyHideS * 1e6 && g_stir < 20) c.hill = kBehind;
+    return c.hill == kBehind && !g_sync_load;
+}
+void take_sky(std::shared_ptr<const SkyWork> w) {
+    g_sky_busy = false;
+    for (const SkyWork::Piece& p : w->pieces) {
+        Cell& c = g_cells[p.cell];
+        if (c.alive && c.gen == p.gen) sky_result(c, p.hid);
+    }
+    g_sky = std::move(w);
+}
+// Asks for a new look at the ground whenever the camera has moved.
+void tick_sky(double now) {
+    static Vec3 at;
+    static double asked = 0, at_h = 0, cam_h = 0;
+    static Vec3 cam0, v;
+    // The camera's speed over the last tenths of a second: g_way is too slow for a swing.
+    const Vec3 v1 = (g_cam_ecef - cam0) * (1 / g_cam_dt);
+    cam0 = g_cam_ecef;
+    v = v1.len() < 5000 ? v + (v1 - v) * (1 - std::exp(-g_cam_dt / 0.15)) : Vec3{};
+    cam_h = g_cam_alt;
+    if (g_sky_busy || g_hills.empty() || !g_on || g_day_off || g_sync_load) return;
+    const Vec3 m = g_cam_ecef - at;
+    const bool new_ground = g_hills_new && now - asked > 2e6;
+    if (!new_ground && m.dot(m) < 40 * 40 && std::fabs(cam_h - at_h) < 5) return;
+    if (now - asked < (g_stir < 20 ? 0.5e6 : 0.1e6)) return;
+    asked = now;
+    at = g_cam_ecef;
+    at_h = cam_h;
+    g_hills_new = false;
+    auto w = std::make_shared<SkyWork>();
+    w->tiles = g_hills;
+    w->far_m = g_vis_radius + 20000;
+    // An outside view can go up any moment.
+    const double up = g_been.back().outside ? 40 : 15;
+    w->eye[0] = {g_cam_lat, g_cam_lon, cam_h + up};
+    Vec3 way = v * kSkyAheadS;
+    if (const double l = way.len(); l > 30) {
+        if (l > kSkyAheadMost) way = way * (kSkyAheadMost / l);
+        SkyWork::Eye& e = w->eye[1];
+        geo::from_ecef(g_cam_ecef + way, e.lat, e.lon, e.h);
+        e.h += up;
+        w->n = 2;
+    }
+    size_t m2 = 0;
+    for (int ci : g_sky_cells) {
+        Cell& c = g_cells[ci];
+        if (!c.alive || !c.sky) continue;
+        if (now - c.sky_t > 2e6) { c.sky = false; c.hill = kInSight; continue; }  // not asked about any more
+        g_sky_cells[m2++] = ci;
+        w->pieces.push_back(sky_piece(ci));
+    }
+    g_sky_cells.resize(m2);
+    Job j;
+    j.type = J_SKY;
+    j.prio = -1;
+    j.sky = std::move(w);
+    g_sky_busy = true;
+    push_job(std::move(j));
+}
 // The light of the piece's side-street lamps at one corner, as a multiple of the lamp alone, seen from v.
 float light_at(const spike::FarView& v, const float* box, int i) {
     const Corner k = corner(v, box, i);
@@ -1702,7 +1829,7 @@ void far_check(int ci, bool now_due = false) {
 constexpr uint32_t kWaitFrames = 45;
 bool up_to_date(int ci) {
     Cell& c = g_cells[ci];
-    if (g_sync_load || c.want != kFarBand || !c.obj[kFarBand]) return true;
+    if (g_sync_load || c.want != kFarBand || !c.obj[kFarBand] || behind_hill(ci)) return true;
     if (lean_wanted(c)) {  // it takes over with its lean file, or the change would be made twice
         lean_check(c);
         if (c.lean && c.lean->ok) return true;
@@ -1780,8 +1907,16 @@ bool wants_sub(const Node& n, const Cell& c) {
 // force: the parent just handed over to this node this frame, so it must show what it can now.
 void walk(Node& n, double cx, double cy, double cz, bool force = false) {
     Cell& c = g_cells[n.cell];
-    auto empty = [&] { if (c.want >= 0 && first_band(c) < 0) { c.hole = g_frame; ++g_holes; } };
-    if (n.kids.empty()) { c.tgt = gate_band(c, first_band(c), force); empty(); return; }
+    auto show = [&](bool now) {
+        if (behind_hill(n.cell)) {  // its files stay ready; a few a frame go
+            c.tgt = c.cur >= 0 && g_switch_budget <= 0 ? c.cur : -1;
+            if (c.cur >= 0 && c.tgt < 0) --g_switch_budget;
+            return;
+        }
+        c.tgt = now ? first_band(c) : gate_band(c, first_band(c), false);
+        if (c.want >= 0 && first_band(c) < 0) { c.hole = g_frame; ++g_holes; }
+    };
+    if (n.kids.empty()) { show(force); return; }
     const double split = kSplitK * c.size_m;
     bool want_sub = wants_sub(n, c);
     // Joined again only after a while: an outside view that swings would have pieces split and joined all the time, and
@@ -1800,7 +1935,7 @@ void walk(Node& n, double cx, double cy, double cz, bool force = false) {
         if (want_sub) {
             for (Node& k : n.kids) {
                 Cell& kc = g_cells[k.cell];
-                if (first_band(kc) < 0 && kc.near_m <= g_vis_radius) { ready = false; kc.soon = g_frame; }  // past the edge: shows nothing anyway
+                if (first_band(kc) < 0 && kc.near_m <= g_vis_radius && !behind_hill(k.cell)) { ready = false; kc.soon = g_frame; }  // past the edge: shows nothing anyway
             }
             if (ready) for (Node& k : n.kids) ready = up_to_date(k.cell) && ready;  // (all are asked, not only the first)
         } else if (first_band(c) >= 0) ready = up_to_date(n.cell);
@@ -1818,8 +1953,7 @@ void walk(Node& n, double cx, double cy, double cz, bool force = false) {
         c.tgt = -1;
         for (Node& k : n.kids) walk(k, cx, cy, cz, force || switched);
     } else {
-        c.tgt = (switched || force) ? first_band(c) : gate_band(c, first_band(c), false);
-        empty();
+        show(switched || force);
         for (Node& k : n.kids) deactivate(k);
     }
 }
@@ -1854,7 +1988,8 @@ void apply(Node& n, bool covered = false, bool hidden = false, Dissolve* dis = n
     }
     const bool was = c.cur >= 0, kids_were = n.kids_live;
     Dissolve own;
-    const bool mine = !dis && (tgt != c.cur || n.sub != n.kids_live) && (was || kids_were) && !hidden && can_dissolve(c);
+    const bool unseen = tgt < 0 && c.hill == kBehind && !n.sub && !kids_were;  // goes because the ground hides it
+    const bool mine = !dis && (tgt != c.cur || n.sub != n.kids_live) && (was || kids_were) && !hidden && !unseen && can_dissolve(c);
     if (mine) dis = &own;
     if (tgt != c.cur) {
         end_dissolves_of(n.cell);
@@ -1865,7 +2000,7 @@ void apply(Node& n, bool covered = false, bool hidden = false, Dissolve* dis = n
             c.inst = make_instance(c.obj[c.cur]);
             inst_made(n.cell);
             c.must_show = false;
-            const bool fade = !hidden && !was && !covered && !kids_were && !g_sync_load && g_fx[0] > 0;
+            const bool fade = !hidden && !was && !covered && !kids_were && !g_sync_load && g_fx[0] > 0 && c.hill != kBack;
             const bool part = dis && !fade && !hidden;
             c.fade_step = fade ? 0 : 255;
             c.hidden = hidden;
@@ -1914,6 +2049,7 @@ void select_lamps() {
     // Fewer lamps than a piece has: only while nothing else is waiting.
     g_less_budget = g_sync_load || g_loads_pending > 2 || g_seen_waiting > 0 ? 0 : 1;
     g_views_left = g_sync_load ? 0 : kViewsPerFrame;
+    g_sky_new = 100;
     g_glow_budget = g_sync_load ? 0 : 10;
     if (g_sync_load) g_cam_ecef = geo::to_ecef(g_cam_lat, g_cam_lon, g_cam_alt);  // (loop_cb did it)
     tick_views();
@@ -2164,6 +2300,7 @@ void update_tiles() {
         if (tile_need(t.lat, t.lon) < keep_m) { ++it; continue; }
         retire_tile(t);
         log("stream: tile %+03d%+04d unloaded (%.0f km away)", t.lat, t.lon, t.near_m / 1000);
+        g_hills.erase(it->first);
         it = g_tiles.erase(it);
     }
 }
@@ -2190,6 +2327,7 @@ bool finish_tile_build(Tile& t, double budget_us) {
         c.lon = cb.lon;
         c.h = cb.h;
         c.radius = cb.radius;
+        c.top = cb.top;
         c.src = cb.src;
         if (c.src) g_src_bytes += c.src->bytes();
         c.path = t.dir + plat::kSep + cb.name;
@@ -2207,6 +2345,7 @@ bool finish_tile_build(Tile& t, double budget_us) {
     if (!w.cells.empty()) B::build(t.root, 0, cell_of, kids);
     t.cells = w.cells.size();
     t.state = T_READY;
+    if (w.hills) { g_hills[{t.lat, t.lon}] = w.hills; g_hills_new = true; }
     g_checks.insert(g_checks.end(), w.checks.begin(), w.checks.end());
     ++g_tiles_built;
     log("stream: tile %+03d%+04d ready: %zu lamps, %zu road km, %s %.0f ms + build %.0f ms, %zu cells (%s), ground %s (%zu DSF terrain points), lamp mix: %s%s", t.lat, t.lon,
@@ -2401,6 +2540,7 @@ void process_done() {
             continue;
         }
         if (j.type == J_DELETE_DIR) continue;
+        if (j.type == J_SKY) { take_sky(std::move(j.sky)); continue; }
         auto it = g_tiles.find({j.lat, j.lon});
         if (it == g_tiles.end()) continue;  // tile unloaded meanwhile
         Tile* tp = &it->second;
@@ -2855,6 +2995,7 @@ void suite_frame(const Sample& s, double now) {
                 while (!g_reveal.items.empty()) { g_xp_busy = false; run_reveal(); }
                 for (auto& [k, t] : g_tiles) retire_tile(t);
                 g_tiles.clear();
+                g_hills.clear();
                 g_last_tile_update = 0;
                 g_cache_read_off = false;
                 g_cache_hits = g_cache_misses = 0;
@@ -3186,6 +3327,7 @@ float loop_cb(float, float, int, void*) {
         XPLMLocalToWorld(px, py, pz, &cla, &clo, &cal);
         tick_been(t_start, geo::to_ecef(cla, clo, cal), cal);
         tick_camera(t_start, geo::to_ecef(cla, clo, cal));
+        tick_sky(t_start);
         double a = qpc_us();
         if (t_start - g_last_tile_update > 1e6) {
             g_last_tile_update = t_start;
@@ -3265,6 +3407,10 @@ float loop_cb(float, float, int, void*) {
         size_t far_n = 0, lean_n = 0, asked = 0;
         for (int ci : g_live) { const Cell& c = g_cells[ci]; far_n += is_far(c.cur); lean_n += c.cur == kLeanBand; asked += is_far(c.cur) && c.cur != kLeanBand && lean_wanted(c); }
         log("stream: lean files: %zu of %zu far pieces show one, %zu more on screen wait for theirs; camera moves by itself at %.0f m/s, a spot is %.2f mrad", lean_n, far_n, asked, g_stir, g_spot * 1000);
+        size_t behind = 0;
+        const size_t cells = g_cells.size();
+        for (size_t i = 0; i < cells; ++i) { const Cell& c = g_cells[(int)i]; behind += c.alive && !c.dying && c.hill == kBehind && c.stamp > g_walk_t - 1e6; }
+        log("stream: %zu pieces are behind hills and not shown; looked for %d times, %.0f ms each on a worker", behind, g_prof_n[J_SKY].load(), g_prof_us[J_SKY] / 1000.0 / std::max(1, g_prof_n[J_SKY].load()));
         g_holes = 0;
         double n = (double)g_win.size();
         std::string steps;
