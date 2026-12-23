@@ -2147,10 +2147,10 @@ void visit(Node& n, double cx, double cy, double cz) {
     const int ci = n.cell;
     cell_near(c, cx, cy, cz);
     if (too_close(n, c)) {
-        c.want = c.near_m > g_vis_radius ? -1 : want_band(c);
+        c.want = too_far(n, c) ? -1 : want_band(c);
         return;
     }
-    if (c.near_m > g_vis_radius) {  // beyond the visible radius: prepare the band it will enter with, draw nothing yet
+    if (too_far(n, c)) {  // beyond the visible radius: prepare the band it will enter with, draw nothing yet
         c.want = -1;
         c.prep = want_band(c);
         ensure(ci, c.prep);
@@ -2182,6 +2182,11 @@ void deactivate(Node& n) {
 
 // Creating and taking down instances is X-Plane's slow part (a big detail switch made thousands in one frame,
 // and frames of 0.1-3 s when X-Plane was busy loading scenery). Each frame may make kSwitchesPerFrame changes;
+// Past the drawn distance? With a distance set by hand its edge runs through the city, and it moves with the camera: what is on
+// screen stays until it is well past it, or a swing of an outside view switches streets off and on.
+constexpr double kEdgeHold = 1.2;
+double drawn_to(bool shown) { return shown && g_range_km > 0 && g_guard.limit_km <= 0 ? g_vis_radius * kEdgeHold : g_vis_radius; }
+bool too_far(const Node& n, const Cell& c) { return c.near_m > drawn_to(c.cur >= 0 || n.sub); }
 // the rest wait a frame and keep showing what they show, so nothing goes dark or doubles meanwhile.
 constexpr double kStaggerM = 25000.0;  // tiles further than this are walked every 4th frame
 constexpr double kWalkM = 15.0;          // so are nearer ones with nothing to do, until the camera has moved this far
@@ -2208,7 +2213,7 @@ bool wants_sub(const Node& n, const Cell& c) {
     const double split = kSplitK * c.size_m;
     // A big piece reaching past the drawn distance would show all of its lights, up to its whole size beyond it
     // (1.1.1: lights ~100 km past a 50 km setting at altitude). It splits, so the pieces past the edge show nothing.
-    const bool edge = c.near_m <= g_vis_radius && c.near_m + 1.5 * c.size_m > g_vis_radius && c.size_m > 0.04 * g_vis_radius;
+    const bool edge = !too_far(n, c) && c.near_m + 1.5 * c.size_m > g_vis_radius && c.size_m > 0.04 * g_vis_radius;
     return edge || (n.sub ? c.near_m < split * (1 + kHyst) : c.near_m < split * (1 - kHyst));
 }
 
@@ -2216,7 +2221,7 @@ bool wants_sub(const Node& n, const Cell& c) {
 // own quarters: without that a camera that came down fast left the big piece with its few lights on screen for good.
 bool loaded(Node& n, double cx, double cy, double cz) {
     Cell& c = g_cells[n.cell];
-    if (c.near_m > g_vis_radius || behind_hill(n.cell)) return true;  // shows nothing anyway
+    if (too_far(n, c) || behind_hill(n.cell)) return true;  // shows nothing anyway
     if (too_close(n, c)) {
         bool all = true;
         for (Node& k : n.kids()) { visit(k, cx, cy, cz); all = loaded(k, cx, cy, cz) && all; }
@@ -2290,7 +2295,7 @@ bool cut_ready(const Node& n) {
             if (!cut_ready(k)) return false;
         return true;
     }
-    if (c.near_m > g_vis_radius) return true;
+    if (too_far(n, c)) return true;
     if (first_band(c) < 0) return false;
     return n.kids().empty() || !wants_sub(n, c);
 }
@@ -2718,7 +2723,7 @@ bool all_made(const Node& n) {
             if (!all_made(k)) return false;
         return true;
     }
-    if (c.near_m > g_vis_radius) return true;
+    if (too_far(n, c)) return true;
     return c.inst && (n.kids().empty() || !wants_sub(n, c));
 }
 void collect_shown(const Node& n, std::vector<Reveal::Item>& out) {
