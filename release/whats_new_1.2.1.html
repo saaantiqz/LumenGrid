@@ -1,0 +1,19 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>LumenGrid 1.2.1 - What's new</title></head>
+<body style="font-family:sans-serif;max-width:900px;margin:40px auto">
+<h2>LumenGrid 1.2.1</h2>
+<p><strong>🔧 Fixed</strong></p>
+<ul>
+<li><strong>Bug report</strong> · the file could include a line of text from another add-on. Now it only takes LumenGrid's own lines and hides email addresses. If you posted a report made with 1.2, have a quick look through it</li>
+<li><strong>Far lights at the wrong height</strong> · with some scenery (like simHeaven around Cologne and Frankfurt) they were placed at sea level instead of on the ground</li>
+<li><strong>Lights on airports</strong> · 15 default airports (Frankfurt, Denver, Orange County...) were missing part of their "no street lights" area</li>
+<li><strong>FPS guard</strong> · the distance could get stuck short if you use an FPS cap or vsync. Now it grows back</li>
+<li><strong>Short freezes</strong> · when big areas loaded</li>
+<li><strong>Daylight</strong> · some lights were never really taken down by day</li>
+<li><strong>Constant reloading</strong> · light files at the edge of the distance were loaded over and over</li>
+<li><strong>Dimmer at high altitude</strong> · no longer dims the lights while you're parked at a high airport</li>
+<li><strong>Lamps off</strong> · changing settings no longer takes 2 minutes to finish</li>
+</ul>
+<p><strong>Give it time to load:</strong> the saved lights are rebuilt once, so the first flight over each area loads slower.</p>
+<p><strong>Updating?</strong> Copy the new <code>LumenGrid</code> folder over the old one. Your settings and presets stay. On a Mac, choose Merge: Replace deletes them.</p>
+<p><strong>Mac and Linux:</strong> still not tested in the sim, please report how they run. If macOS blocks the plugin, run <code>xattr -dr com.apple.quarantine "X-Plane 12/Resources/plugins/LumenGrid"</code> in Terminal.</p>
+</body></html>

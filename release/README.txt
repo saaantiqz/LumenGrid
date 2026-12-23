@@ -1,4 +1,4 @@
-LumenGrid 1.2
+LumenGrid 1.2.1
 Street lights for every city in X-Plane 12, from up close to the horizon.
 Built and optimized by Claude (Anthropic). Tested by saantiqz.
 

@@ -90,7 +90,7 @@ namespace {
 // Kinds: residential, primary, highway, headlights, taillights, car park, house, junction mast, heritage lantern
 // (0.6x a side-street lamp: lower and smaller), Japanese security light (~0.45x: 1,000-2,000 lm units).
 constexpr float kKindCd[lamps::kNumKinds] = {7500.0f, 19500.0f, 28300.0f, 4500.0f, 1800.0f, 14000.0f, 3500.0f, 26000.0f, 4500.0f, 3400.0f};
-constexpr const char* kVersion = "1.2";
+constexpr const char* kVersion = "1.2.1";
 constexpr int kNumBands = 10;
 // near, far, merge cell (0 = every lamp). Bands 0-6 are mode G's; 7-9 extend it to the horizon.
 // 1.2: cells within 25 km are 0.7x the 1.1.1 size (~1/180 of the distance): lamps a few metres apart were
@@ -3244,7 +3244,7 @@ void show_settings() {
 // ---- About window: plain text in an X-Plane floating window ---------------------------------------
 XPLMWindowID g_about = nullptr;
 const char* const kAboutLines[] = {
-    "LumenGrid 1.2",
+    "LumenGrid 1.2.1",
     "",
     "Street lights for every city in X-Plane 12, from up close to the horizon.",
     "",
