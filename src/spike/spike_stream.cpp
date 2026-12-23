@@ -1613,8 +1613,9 @@ void tick_camera(double now, const Vec3& craft) {
 #else
     constexpr double kReal = 1;
 #endif
-    float spot = (float)(spike::kSpotPx * 2 * std::tan(fov / 2) / (std::max(w, 1280) * kReal));
-    if (dr_vr && XPLMGetDatai(dr_vr)) spot = std::min(spot, spike::kSpotPx * 0.00045f);
+    const float spot_px = g_qspec.spot;
+    float spot = (float)(spot_px * 2 * std::tan(fov / 2) / (std::max(w, 1280) * kReal));
+    if (dr_vr && XPLMGetDatai(dr_vr)) spot = std::min(spot, spot_px * 0.00045f);
     if (std::fabs(spot / g_spot - 1) > 0.01f) { g_zoom_t = now; ++g_lean_ver; }
     g_spot = spot;
     g_view_half = std::atan(std::tan(fov / 2) * std::hypot(1.0, w > 0 && h > 0 ? (double)h / w : 1.0));

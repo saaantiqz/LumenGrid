@@ -9,6 +9,7 @@
 //   craft LAT LON ALT AGL                the aircraft
 //   cam LAT LON ALT HDG PITCH ROLL FOV   the camera
 //   quality 0..3                         before the first settle
+//   size WIDTH HEIGHT                    of X-Plane's window; 1920 x 1080 without it
 //   settle SECONDS                       run until nothing changes any more
 //   count NAME                           one line of numbers, and NAME.lights for look_cmp
 //   fly HDG SPEED SECONDS                aircraft and camera together, 20 frames a second
@@ -56,12 +57,13 @@ geo::Vec3 local(double la, double lo, double al) {
     const geo::Vec3 d = geo::to_ecef(la, lo, al) - geo::to_ecef(g_lat0, g_lon0, 0);
     return {d.dot(e), d.dot(u), -d.dot(n)};
 }
+int g_win_w = 1920, g_win_h = 1080;
 void tell() {
     const geo::Vec3 c = local(g_cam.lat, g_cam.lon, g_cam.alt), a = local(g_craft.lat, g_craft.lon, g_craft.alt);
     fake::set("sim/graphics/view/view_x", c.x); fake::set("sim/graphics/view/view_y", c.y); fake::set("sim/graphics/view/view_z", c.z);
     fake::set("sim/graphics/view/view_heading", g_cam.hdg); fake::set("sim/graphics/view/view_pitch", g_cam.pitch); fake::set("sim/graphics/view/view_roll", g_cam.roll);
     fake::set("sim/graphics/view/field_of_view_deg", g_cam.fov);
-    fake::set("sim/graphics/view/window_width", 1920); fake::set("sim/graphics/view/window_height", 1080);
+    fake::set("sim/graphics/view/window_width", g_win_w); fake::set("sim/graphics/view/window_height", g_win_h);
     fake::set("sim/flightmodel/position/local_x", a.x); fake::set("sim/flightmodel/position/local_y", a.y); fake::set("sim/flightmodel/position/local_z", a.z);
     fake::set("sim/flightmodel/position/y_agl", g_agl);
     fake::set("sim/flightmodel/position/latitude", g_craft.lat); fake::set("sim/flightmodel/position/longitude", g_craft.lon); fake::set("sim/flightmodel/position/elevation", g_craft.alt);
@@ -179,6 +181,7 @@ int main(int argc, char** argv) {
         if (cmd == "origin") is >> g_lat0 >> g_lon0;
         else if (cmd == "craft") { is >> g_craft.lat >> g_craft.lon >> g_craft.alt >> g_agl; if (started) tell(); }
         else if (cmd == "cam") { is >> g_cam.lat >> g_cam.lon >> g_cam.alt >> g_cam.hdg >> g_cam.pitch >> g_cam.roll >> g_cam.fov; if (started) tell(); }
+        else if (cmd == "size") { is >> g_win_w >> g_win_h; tell(); }
         else if (cmd == "quality") {
             int q = 3;
             is >> q;

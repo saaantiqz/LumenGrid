@@ -155,13 +155,15 @@ inline bool keep_band(int band, int want, int prep, bool in_reach, bool root) {
 // alpha: lamps closer together than this on screen (radians, at low altitude) are left out along their street;
 // rows: streets closer together than rows x alpha are left out whole (FarView, far_look.h). The look stays the same
 // net of streets in every step: lower steps draw fewer streets, never blocks or big dots.
-struct QualitySpec { float alpha, rows; };
+// spot: one lamp for each spot of this many pixels (SpotView::spot). High and Ultra: 0.8, with 1.0 the streets look a
+// little coarser at 4 x zoom. Lights on screen over Los Angeles (view 1), Ultra to Low: 151,000, 135,000, 88,000, 59,000.
+struct QualitySpec { float alpha, rows, spot; };
 inline QualitySpec quality_spec(int q) {
     switch (std::clamp(q, 0, 3)) {
-        case 0: return {0.0018f, 3.0f};   // Low
-        case 1: return {0.0013f, 2.8f};   // Medium
-        case 2: return {0.0010f, 2.5f};   // High (default): about as many lights as 1.2
-        default: return {0.0008f, 1.8f};  // Ultra: about 1.6x as many
+        case 0: return {0.0018f, 3.0f, 1.6f};   // Low
+        case 1: return {0.0013f, 2.8f, 1.2f};   // Medium
+        case 2: return {0.0010f, 2.5f, 0.8f};   // High (default)
+        default: return {0.0008f, 1.8f, 0.8f};  // Ultra
     }
 }
 const char* quality_name(int q);
