@@ -188,7 +188,43 @@ static void test_hills() {
     CHECK(!s.hides(1.3, 1.3, 1.31, 1.31, ground(1.305, 1.305) + 12, 0));
 }
 
+// Lamps a piece leaves out are found with a table for the whole piece (LeftOut); cut into small pieces, where the table is much
+// tighter, exactly the same lamps must stay, with the same light.
+static void test_left_out() {
+    std::mt19937 rng(11);
+    auto u = [&](float lo, float hi) { return lo + (hi - lo) * (rng() % 1000003) / 1000003.0f; };
+    size_t kept = 0, all = 0, wrong = 0;
+    for (int k = 0; k < 60; ++k) {
+        const float half = u(400, 9000), d = u(1000, 120000), th = u(0, 6.28f);
+        std::vector<LodLight> v;
+        for (int i = 0; i < 4000; ++i) {
+            LodLight l{u(-half, half), u(-50, 400), u(-half, half), 1, 0.8f, 0.6f, u(1000, 30000)};
+            l.cls = (uint8_t)(rng() % 4); l.road = (uint8_t)(rng() % 4); l.step = (uint8_t)(rng() % 40 ? rng() % 10 : 250 + rng() % 6);
+            l.gap = (uint8_t)rng(); l.block = (uint8_t)rng(); l.dir = (uint8_t)rng(); l.rnd = (uint8_t)rng();
+            v.push_back(l);
+        }
+        FarView w;
+        w.x = d * std::cos(th); w.z = d * std::sin(th); w.y = u(50, 12000);
+        w.alpha = u(0.0005f, 0.002f); w.states = (uint8_t)(k % 4); w.round = k % 2 != 0; w.n_also = k % 2 ? 6 : k % 5;
+        for (int i = 0; i < w.n_also; ++i) w.also[i] = {(float)w.x + u(-9000, 9000), (float)w.y + u(-500, 9000), (float)w.z + u(-9000, 9000)};
+        w.mid = {(float)w.x, (float)w.y, (float)w.z};
+        std::vector<LodLight> whole, part, one;
+        far_lights(v, w, whole);
+        for (size_t i = 0; i < v.size(); i += 8) {
+            far_lights(std::vector<LodLight>(v.begin() + i, v.begin() + std::min(v.size(), i + 8)), w, one);
+            part.insert(part.end(), one.begin(), one.end());
+        }
+        all += v.size(); kept += whole.size();
+        CHECK(whole.size() == part.size());
+        for (size_t i = 0; i < std::min(whole.size(), part.size()); ++i) wrong += whole[i].x != part[i].x || whole[i].cd != part[i].cd || whole[i].cd_far != part[i].cd_far;
+    }
+    std::printf("left out: %zu of %zu lamps stay, %zu differ between a whole piece and its parts\n", kept, all, wrong);
+    CHECK(wrong == 0);
+    CHECK(kept > all / 20 && kept < all / 2);
+}
+
 int main() {
+    test_left_out();
     test_spots();
     test_night();
     test_hills();

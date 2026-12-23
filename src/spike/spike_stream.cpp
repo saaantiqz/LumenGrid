@@ -261,6 +261,10 @@ std::vector<int> g_free_cells;
 // Cells with an instance, so per-frame work and counts never scan every cell (1.2: up to 3 million cells,
 // and the 10 s status line scanned them all twice).
 std::vector<int> g_live;
+// For each of these: where the camera was when its glow was worked out, and how far it may go before that is due again
+// (tick_follow). Kept apart from the pieces, so looking at thousands of them every frame costs next to nothing.
+struct GlowDue { Vec3 at; double off = 0; };  // off 0: look at the piece itself
+std::vector<GlowDue> g_glow_due;
 size_t g_held = 0;       // lights held by all instances
 size_t g_both = 0;       // of these, lamps held in two strengths (one of them hidden)
 size_t g_src_bytes = 0;  // lamp data of all cells
@@ -309,6 +313,7 @@ void inst_made(int ci) {
     Cell& c = g_cells[ci];
     c.live_pos = (int32_t)g_live.size();
     g_live.push_back(ci);
+    g_glow_due.emplace_back();
     c.held_n = c.cur >= 0 ? c.lights[c.cur] : 0;
     g_held += c.held_n;
     c.both_n = c.cur == kFarBand ? c.both : c.cur == kLeanBand ? c.lean->now.both : 0;
@@ -328,6 +333,8 @@ XPLMInstanceRef inst_take(int ci) {
     if (c.live_pos >= 0 && c.live_pos < (int32_t)g_live.size() && g_live[c.live_pos] == ci) {
         const int last = g_live.back();
         g_live[c.live_pos] = last;
+        g_glow_due[c.live_pos] = g_glow_due.back();
+        g_glow_due.pop_back();
         g_cells[last].live_pos = c.live_pos;
         g_live.pop_back();
         if (g_fx_clean < g_live.size()) g_fx_clean = 0;  // order changed mid-sweep: sweep again
@@ -1345,7 +1352,8 @@ void tick_been(double now, const Vec3& craft, double craft_alt) {
     if (g_trail.empty() || far_from(c, g_trail.back().at, 100)) g_trail.push_back({c, g_cam_alt, now, away});
     else { g_trail.back().t = now; g_trail.back().r = std::min(g_trail.back().r, away); }  // it rests: this place stays the newest
     if (now - g_trail.front().t > kBeenS * 1e6) g_trail.erase(g_trail.begin(), std::find_if(g_trail.begin(), g_trail.end(), [&](const Trail& t) { return now - t.t <= kBeenS * 1e6; }));
-    if (far_from(c, ver_at, 300)) { ver_at = c; ++g_view_ver; }
+    // With a round, the lamps of a piece do not hang on where the camera is in it, only their strength far out does.
+    if (far_from(c, ver_at, g_been.back().round ? std::max(300.0, 0.1 * g_cam_alt) : 300.0)) { ver_at = c; ++g_view_ver; }
     Vec3 e, n, u;
     geo::enu_axes(g_cam_lat, g_cam_lon, e, n, u);
     double top[6];
@@ -1695,7 +1703,10 @@ void tick_leans() {
     static size_t cursor = 0;
     g_lean_budget = g_sync_load ? 0 : std::min(g_lean_budget + g_cam_dt * kLeanPerS, 24.0);
     if (g_sync_load) return;
-    for (size_t n = std::min<size_t>(g_live.size(), 300); n > 0 && !g_live.empty(); --n) {
+    // All of them twice a second; while the camera moves by itself, hundreds a frame.
+    size_t most = g_live.size();
+    if (g_stir < 20) most = 1 + (size_t)((double)most * std::min(1.0, 2 * g_cam_dt));
+    for (size_t n = std::min<size_t>(most, 300); n > 0 && !g_live.empty(); --n) {
         const int ci = g_live[cursor++ % g_live.size()];
         Cell& c = g_cells[ci];
         if (!is_far(c.cur) || c.want != kFarBand) continue;
@@ -1813,6 +1824,7 @@ void far_check(int ci, bool now_due = false) {
     Cell& c = g_cells[ci];
     if (c.want != kFarBand || c.fstate[kFarBand] != 2 || !c.obj[kFarBand] || c.stale[kFarBand] || c.loading[kFarBand] || (c.inst && c.fade_step != 255) || c.ghosts) return;
     if (!now_due) {
+        if (g_been.back().round && c.been == g_been_first + g_been.size() - 1 && c.far_file.states != spike::kGlowFar) return;  // written for just this
         const spike::FarView now = full_view(c);
         const spike::ViewChange ch = spike::view_change(written_view(c, now), now);
         // In reserve in the cockpit: nobody sees it, and the camera cannot get far before it is written again.
@@ -2031,17 +2043,17 @@ void apply(Node& n, bool covered = false, bool hidden = false, Dissolve* dis = n
 }
 
 // Shown pieces, in turn, after the camera moved: do they still have the lamps this view wants? (About 2 us each.)
-constexpr int kViewsPerFrame = 100;
 void tick_views() {
     static size_t cursor = 0;
     for (size_t n = 0; n < std::min<size_t>(g_live.size(), 2000) && g_views_left > 0 && g_far_budget > 0; ++n) {
         const int ci = g_live[cursor++ % g_live.size()];
         Cell& c = g_cells[ci];
         if (c.checked == g_view_ver || !is_far(c.cur) || c.fstate[kFarBand] != 2 || c.loading[kFarBand] || c.fade_step != 255 || c.ghosts) continue;  // busy: looked at when it is done
+        if (c.cur == kLeanBand && !g_been.back().outside && ((g_view_ver + (uint32_t)ci) & 3)) { c.checked = g_view_ver; continue; }  // only the reserve: a quarter of them each time
         --g_views_left;
         const int less = g_less_budget;
         far_check(ci);
-        if (less > 0 || g_less_budget > 0) c.checked = g_view_ver;
+        if (less > 0 || g_less_budget > 0 || g_stir < 20) c.checked = g_view_ver;
     }
 }
 
@@ -2059,7 +2071,8 @@ void select_lamps() {
     g_far_budget = g_sync_load ? 0 : g_been.back().outside ? 24 : 6;  // in the cockpit slowly, so nobody sees it
     // Fewer lamps than a piece has: only while nothing else is waiting.
     g_less_budget = g_sync_load || g_loads_pending > 2 || g_seen_waiting > 0 ? 0 : 1;
-    g_views_left = g_sync_load ? 0 : kViewsPerFrame;
+    // All shown pieces within a second; while the camera moves by itself, at once.
+    g_views_left = g_sync_load ? 0 : g_stir < 20 ? std::min(100, 1 + (int)((double)g_live.size() * g_cam_dt)) : 100;
     g_sky_new = 100;
     g_glow_budget = g_sync_load ? 0 : 10;
     if (g_sync_load) g_cam_ecef = geo::to_ecef(g_cam_lat, g_cam_lon, g_cam_alt);  // (loop_cb did it)
@@ -3163,10 +3176,11 @@ void pace_fx() {
 
 // What hangs on where the camera is: lamps near the end of X-Plane's ground light change their strength (glow_shares). Every
 // piece that needs it, in the same frame, those fading in or out too. About 1 us each. Nothing is ever moved.
-bool glow_due(const FarShown& s, double near_m) {  // the camera moved by 1/500 of the distance: nothing to see before that
+double glow_reach(double near_m) { return 0.002 * std::max(1000.0, near_m); }  // the camera moved by 1/500 of the distance: nothing to see before that
+bool glow_due(const FarShown& s, double near_m) {
     if (s.states != kBothStates) return false;
     const Vec3 m = g_cam_ecef - s.lit;
-    const double off = 0.002 * std::max(1000.0, near_m);
+    const double off = glow_reach(near_m);
     return m.dot(m) > off * off || std::fabs(s.lit_mid - g_ground_mid) > 0.002 * g_ground_mid;
 }
 void tick_follow() {
@@ -3175,13 +3189,21 @@ void tick_follow() {
     static double last_mid = 0;
     const Vec3 m = g_cam_ecef - last;
     if (m.dot(m) < 1.0 && last_mid == g_ground_mid) return;
+    const bool all = last_mid != g_ground_mid;  // zoomed
     last = g_cam_ecef;
     last_mid = g_ground_mid;
-    for (int ci : g_live) {
-        Cell& c = g_cells[ci];
-        if (!is_far(c.cur) || !c.inst || c.hidden) continue;
+    for (size_t i = 0; i < g_live.size(); ++i) {
+        GlowDue& due = g_glow_due[i];
+        const Vec3 gone = g_cam_ecef - due.at;
+        if (!all && gone.dot(gone) <= due.off * due.off) continue;
+        Cell& c = g_cells[g_live[i]];
+        due = GlowDue{};
+        if (!c.inst || c.hidden) continue;
+        if (!is_far(c.cur)) { due.off = 1e12; continue; }  // nothing to follow
         FarShown& s = far_shown(c);
+        if (s.states != kBothStates) { due.off = 1e12; continue; }
         if (glow_due(s, c.near_m) && glow_shares(c, s)) place(c, c.dusk_sent);
+        due = {s.lit, glow_reach(c.near_m)};
     }
     for (Dissolve& d : g_dissolves)
         for (Ghost& g : d.out) {

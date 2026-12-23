@@ -186,90 +186,158 @@ void night_lights(std::vector<LodLight>& lights, const LightFx& fx, bool late) {
     lights.resize(n);
 }
 
+namespace {
+// Text for an object file, put together in memory and written in one go. Hundreds of files are written on the way into a big
+// city, and printf took two thirds of that time. The same text as printf writes, and never a decimal comma.
+class ObjText {
+public:
+    explicit ObjText(size_t bytes) { s_.reserve(bytes); }
+    ObjText& operator<<(const char* t) { s_ += t; return *this; }
+    void num(float v, int decimals) {  // exact: a float times 1000 fits a double
+        static constexpr double k10[] = {1, 10, 100, 1000, 10000};
+        const double x = std::nearbyint(std::fabs((double)v) * k10[decimals]);
+        if (!(x < 1e15)) { s_ += '0'; return; }  // not a number, or far off the world
+        uint64_t n = (uint64_t)x;
+        char b[32];
+        char* p = b + sizeof b;
+        for (int i = 0; i < decimals; ++i) { *--p = (char)('0' + n % 10); n /= 10; }
+        if (decimals) *--p = '.';
+        do { *--p = (char)('0' + n % 10); n /= 10; } while (n);
+        if (std::signbit(v)) *--p = '-';
+        s_.append(p, (size_t)(b + sizeof b - p));
+    }
+    bool write(const std::string& path) const {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) return false;
+        std::setvbuf(f, nullptr, _IONBF, 0);
+        const bool all = std::fwrite(s_.data(), 1, s_.size(), f) == s_.size();
+        return (std::fclose(f) == 0) && all;
+    }
+private:
+    std::string s_;
+};
+}  // namespace
+
 bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& levels, const LightFx& fx, FxCounts* counts) {
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return false;
+    size_t total = 0;
+    for (const LodLevel& lv : levels) total += lv.lights.size();
+    ObjText f(total * 150 + 4096);
     FxCounts cnt;
-    struct Item { LodLight l; float cd; };
-    // Block key: dusk group, night mode (0 always, 1 off at night, 2 shown by day/evening only, 3 shown at
-    // night only), flicker phase bucket (-1 none), glow (0: one strength; 1-4 near, 5-8 far strength, by corner).
-    std::map<std::tuple<int, int, int, int>, std::vector<Item>> blocks;
-    auto put = [&](const LodLight& l, const LodLight& c, int g, int mode, int flick, float k) {
-        const int co = l.cd_far > 0 && fx.glow_dataref[0] ? 1 + glow_corner(l, fx.box) : 0;
-        blocks[{g, mode, flick, co}].push_back({c, l.cd * k});
-        if (co) blocks[{g, mode, flick, co + 4}].push_back({c, l.cd_far * k});
-    };
+    // Lights go into blocks that are switched together. Key, in this order: dusk group, night mode (0 always, 1 off at night,
+    // 2 shown by day/evening only, 3 shown at night only), flicker phase bucket (-1 none), glow (0: one strength; 1-4 near,
+    // 5-8 far strength, by corner).
+    struct Item { uint32_t key; uint32_t light; float g, b, cd; };
+    std::vector<Item> items;
     // X-Plane requires the first LOD to start at 0 and otherwise treats it as starting at 0 (the lights then
     // drew right on top of X-Plane's own lamps up close). A near gap is filled with one invisible, degenerate
     // triangle, so the lights really start at near_m.
     const bool lead = !levels.empty() && levels.front().near_m > 0;
-    std::fprintf(f, "I\n800\nOBJ\n\nTEXTURE lamp_alb.png\nPOINT_COUNTS %d 0 0 %d\n", lead ? 3 : 0, lead ? 3 : 0);
-    if (lead) std::fprintf(f, "VT 0 0 0 0 1 0 0 0\nVT 0 0 0 0 1 0 0 0\nVT 0 0 0 0 1 0 0 0\nIDX 0\nIDX 0\nIDX 0\n\nATTR_LOD 0 %.0f\nTRIS 0 3\n", levels.front().near_m);
+    f << "I\n800\nOBJ\n\nTEXTURE lamp_alb.png\nPOINT_COUNTS " << (lead ? "3 0 0 3\n" : "0 0 0 0\n");
+    if (lead) {
+        f << "VT 0 0 0 0 1 0 0 0\nVT 0 0 0 0 1 0 0 0\nVT 0 0 0 0 1 0 0 0\nIDX 0\nIDX 0\nIDX 0\n\nATTR_LOD 0 ";
+        f.num(levels.front().near_m, 0);
+        f << "\nTRIS 0 3\n";
+    }
     for (const LodLevel& lv : levels) {
-        blocks.clear();
-        for (const LodLight& l : lv.lights) {
-            int g = fx.dusk_dataref ? dusk_group(l) : 0;
-            float drift = 1.0f + ((pos_hash(l, 0xC0105u) & 1023) / 1023.0f - 0.5f) * 0.08f;
-            LodLight c = l;
-            c.g = std::min(1.0f, l.g * drift);
-            c.b = std::min(1.0f, l.b * drift);
+        items.clear();
+        items.reserve(lv.lights.size() + lv.lights.size() / 4);
+        for (uint32_t li = 0; li < lv.lights.size(); ++li) {
+            const LodLight& l = lv.lights[li];
+            const int g = fx.dusk_dataref ? dusk_group(l) : 0;
+            const float drift = 1.0f + ((pos_hash(l, 0xC0105u) & 1023) / 1023.0f - 0.5f) * 0.08f;
+            const float green = std::min(1.0f, l.g * drift), blue = std::min(1.0f, l.b * drift);
             const bool tail = is_tail(l), sodium = l.b < 0.3f && !tail;
+            const int corner = l.cd_far > 0 && fx.glow_dataref[0] ? 1 + glow_corner(l, fx.box) : 0;
             int flick = -1;
             if (!tail && fx.flicker && fx.flicker_dataref && unit(place_hash(l, 0xF11Cu)) < (sodium ? 1.0f / 300 : 1.0f / 1000)) {
                 flick = (int)(unit(pos_hash(l, 0xF4A5u)) * 14);  // phase in steps of 0.05 over 0..0.7
                 ++cnt.flicker;
             }
+            auto put = [&](int mode, float k) {
+                const uint32_t key = ((uint32_t)g << 16) | ((uint32_t)mode << 12) | ((uint32_t)(flick + 1) << 4) | (uint32_t)corner;
+                items.push_back({key, li, green, blue, l.cd * k});
+                if (corner) items.push_back({key + 4, li, green, blue, l.cd_far * k});
+            };
             const int mode = fx.night_dataref || fx.night_state >= 0 ? night_mode(l, fx) : 0;
             if (fx.night_state >= 0) {  // one state in the file: no hidden copies, no night animation
                 ++cnt.lights;
                 if (mode == 1) { ++cnt.night_off; if (fx.night_state == 1) continue; }
-                float k = 1;
-                if (mode == 2) { ++cnt.dimmed; if (fx.night_state == 1) k = fx.dim_factor; }
-                put(l, c, g, 0, flick, k);
+                if (mode == 2) ++cnt.dimmed;
+                put(0, mode == 2 && fx.night_state == 1 ? fx.dim_factor : 1.0f);
                 continue;
             }
-            put(l, c, g, mode, flick, 1);
+            put(mode, 1);
             ++cnt.lights;
             if (mode == 1) ++cnt.night_off;
             if (mode == 2) {
-                put(l, c, g, 3, flick, fx.dim_factor);
+                put(3, fx.dim_factor);
                 ++cnt.dimmed;
             }
         }
-        std::fprintf(f, "\nATTR_LOD %.0f %.0f\n", lv.near_m, lv.far_m);
-        for (auto& [key, items] : blocks) {
-            auto [g, mode, flick, glow] = key;
+        std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.key < b.key; });
+        f << "\nATTR_LOD ";
+        f.num(lv.near_m, 0);
+        f << " ";
+        f.num(lv.far_m, 0);
+        f << "\n";
+        auto hide = [&](float from, int d1, float to, int d2, const char* dataref) {
+            f << "ANIM_hide ";
+            f.num(from, d1);
+            f << " ";
+            f.num(to, d2);
+            f << " " << dataref << "\n";
+        };
+        for (size_t i = 0; i < items.size();) {
+            const uint32_t key = items[i].key;
+            const int g = (int)(key >> 16), mode = (int)(key >> 12) & 15, flick = (int)((key >> 4) & 255) - 1, glow = (int)(key & 15);
             int depth = 0;
+            auto begin = [&] { f << "ANIM_begin\n"; ++depth; };
             if (fx.dusk_dataref) {
-                const double on = (g + 0.5) / kDuskGroups;
-                std::fprintf(f, "ANIM_begin\nANIM_hide -1 %.4f %s\nANIM_hide %.4f 9 %s\n", on, fx.dusk_dataref, kLeaving + on, fx.dusk_dataref);
-                ++depth;
+                const float on = (g + 0.5f) / kDuskGroups;
+                begin();
+                hide(-1, 0, on, 4, fx.dusk_dataref);
+                hide((float)kLeaving + on, 4, 9, 0, fx.dusk_dataref);
             }
-            if (mode == 1 || mode == 2) { std::fprintf(f, "ANIM_begin\nANIM_hide 0.5 9 %s\n", fx.night_dataref); ++depth; }
-            if (mode == 3) { std::fprintf(f, "ANIM_begin\nANIM_hide -9 0.5 %s\n", fx.night_dataref); ++depth; }
-            if (flick >= 0) { std::fprintf(f, "ANIM_begin\nANIM_hide %.3f %.3f %s\n", flick * 0.05, flick * 0.05 + 0.3, fx.flicker_dataref); ++depth; }
+            if (mode == 1 || mode == 2) { begin(); hide(0.5f, 1, 9, 0, fx.night_dataref); }
+            if (mode == 3) { begin(); hide(-9, 0, 0.5f, 1, fx.night_dataref); }
+            if (flick >= 0) { begin(); hide(flick * 0.05f, 3, flick * 0.05f + 0.3f, 3, fx.flicker_dataref); }
             if (glow) {
-                const float on = glow_on(items.front().l);  // the same for the whole switch-on group
-                std::fprintf(f, glow > 4 ? "ANIM_begin\nANIM_hide -9 %.3f %s\n" : "ANIM_begin\nANIM_hide %.3f 9 %s\n", on, fx.glow_dataref[(glow - 1) & 3]);
-                ++depth;
+                const float on = glow_on(lv.lights[items[i].light]);  // the same for the whole switch-on group
+                begin();
+                if (glow > 4) hide(-9, 0, on, 3, fx.glow_dataref[(glow - 1) & 3]);
+                else hide(on, 3, 9, 0, fx.glow_dataref[(glow - 1) & 3]);
             }
-            for (const Item& it : items) {
-                const LodLight& l = it.l;
+            for (; i < items.size() && items[i].key == key; ++i) {
+                const Item& it = items[i];
+                const LodLight& l = lv.lights[it.light];
+                f << "LIGHT_PARAM spot_params_bb_pm ";
+                f.num(l.x, 1);
+                f << " ";
+                f.num(l.y, 1);
+                f << " ";
+                f.num(l.z, 1);
+                f << " ";
+                f.num(l.r, 3);
+                f << " ";
+                f.num(it.g, 3);
+                f << " ";
+                f.num(it.b, 3);
+                f << " ";
+                f.num(it.cd * fx.cd_scale, 0);
                 if (fx.aim) {
                     // Width: the omni share of a directional billboard. Interpolated by warmth (blue channel) so
                     // mixed colours land in between.
-                    float hps = std::clamp((0.42f - l.b) / 0.24f, 0.0f, 1.0f);
-                    std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 1 0 %.2f\n", l.x, l.y, l.z, l.r, l.g, l.b,
-                                 it.cd * fx.cd_scale, 0.25f + 0.45f * hps);
+                    f << "cd 0 1 0 ";
+                    f.num(0.25f + 0.45f * std::clamp((0.42f - it.b) / 0.24f, 0.0f, 1.0f), 2);
+                    f << "\n";
                 } else
-                    std::fprintf(f, "LIGHT_PARAM spot_params_bb_pm %.1f %.1f %.1f %.3f %.3f %.3f %.0fcd 0 0 0 1\n", l.x, l.y, l.z, l.r, l.g, l.b,
-                                 it.cd * fx.cd_scale);
+                    f << "cd 0 0 0 1\n";
             }
-            while (depth--) std::fprintf(f, "ANIM_end\n");
+            while (depth--) f << "ANIM_end\n";
         }
     }
     if (counts) *counts = cnt;
-    return std::fclose(f) == 0;
+    return f.write(path);
 }
 
 static_assert(sizeof(PackedLight) == 16, "packed light is 16 bytes");

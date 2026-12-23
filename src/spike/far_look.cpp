@@ -136,36 +136,85 @@ bool glow_outdated(uint8_t states, double nearest, double farthest, double groun
     return states && ((!(states & kGlowNear) && nearest < 1.4 * ground_mid) || (!(states & kGlowFar) && farthest > 0.65 * ground_mid));
 }
 
+// Most lamps of a piece are left out from far away. This finds most of those with one look into a table: for each street
+// direction, step and road class the narrowest street spacing that can still be wanted from any of the places. Every
+// bound is taken on the safe side over the whole piece, so nothing that would be drawn is ever refused here.
+constexpr int kOutDirs = 16;
+constexpr float kWanted = 0.1f;  // a lamp wanted less than this is left out
+class LeftOut {
+public:
+    LeftOut(const std::vector<LodLight>& in, const FarView& v, const float (&lrow)[4]) {
+        for (auto& a : min_gap_) for (auto& b : a) for (float& g : b) g = 1e9f;
+        float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+        for (const LodLight& l : in) {
+            const float p[3] = {l.x, l.y, l.z};
+            for (int i = 0; i < 3; ++i) { lo[i] = std::min(lo[i], p[i]); hi[i] = std::max(hi[i], p[i]); }
+        }
+        if (!v.round) add(v.x, v.y, v.z, lo, hi, v, lrow);
+        for (int i = 0; i < v.n_also; ++i) add(v.also[i].x, v.also[i].y, v.also[i].z, lo, hi, v, lrow);
+    }
+    bool operator()(const LodLight& l, float lgap) const {
+        return (l.gap == 255 ? 1e8f : lgap) < min_gap_[l.dir * kOutDirs / 256][std::min<int>(l.step, 15)][l.road & 3];
+    }
+private:
+    void add(double x, double y, double z, const float* lo, const float* hi, const FarView& v, const float (&lrow)[4]) {
+        constexpr double kPi = 3.14159265358979;
+        const double cx = 0.5 * (lo[0] + hi[0]), cz = 0.5 * (lo[2] + hi[2]), half = std::hypot(hi[0] - cx, hi[2] - cz) + 1.0;
+        const double mid = std::hypot(x - cx, z - cz), r0 = std::max(0.0, mid - half), r1 = mid + half;
+        const double y0 = y - hi[1], y1 = y - lo[1], yn = y0 > 0 ? y0 : y1 < 0 ? -y1 : 0.0;  // yn: the least height difference
+        const double d0 = std::hypot(r0, yn), d1 = std::hypot(r1, std::max(std::fabs(y0), std::fabs(y1)));
+        const float across = across_m(d0, v.alpha, y0 + r0 * r0 / (2.0 * kEarthR)), on = smooth(6.0f, 15.0f, across);
+        const float graze = std::max(kMinGraze, (float)std::clamp(y1 / std::max(1.0, d0), 0.0, 1.0));
+        const float rows = v.rows * (1.0f - 0.4f * smooth(14000.0f, 21000.0f, (float)d1) * (1.0f - smooth(24000.0f, 48000.0f, (float)d0)));
+        if (on < 0.01f) { for (auto& a : min_gap_) for (auto& b : a) for (float& g : b) g = -1e9f; return; }
+        // Angle between a street of each group and the line of sight, from anywhere in the piece.
+        const double to = std::atan2(x - cx, -(z - cz)), wide = (r0 > 0 ? std::asin(std::min(1.0, half / mid)) : kPi) + kPi / (2 * kOutDirs) + 0.01;
+        for (int di = 0; di < kOutDirs; ++di) {
+            const double a = std::remainder(to - (di + 0.5) * kPi / kOutDirs, kPi);  // 0: along the line of sight (street_cos is cos(to - th))
+            const double least = std::max(0.0, std::fabs(a) - wide), most = std::min(kPi / 2, std::fabs(a) + wide);
+            const float cmax = (float)std::cos(least), cmin = (float)std::cos(most);
+            const float s = street_need(across, graze, cmin, rows).s;  // lamps closest together: seen square on
+            const float between_r = street_need(across, graze, cmax, rows).r;  // streets closest together: seen end on
+            for (int st = 0; st < 16; ++st) {
+                const float w1 = 1 - on * (1 - std::clamp(st - s + 0.01f, 0.0f, 1.0f));
+                if (w1 < kWanted) continue;
+                const float need = 1 - (1 - kWanted / w1) / on;  // what the clamp in far_lights must reach
+                for (int road = 0; road < 4; ++road) {
+                    float& g = min_gap_[di][st][road];
+                    g = std::min(g, need <= 0 ? -1e9f : between_r + lrow[road] + 0.5f * (need - 1) - 0.02f);
+                }
+            }
+        }
+    }
+    float min_gap_[kOutDirs][16][4];
+};
+
 void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<LodLight>& out) {
     out.clear();
-    out.reserve(in.size());
+    if (in.empty()) return;
     float lgap[256], lrow[4];
     for (int i = 0; i < 256; ++i) lgap[i] = std::log2(lamps::gap_m((uint8_t)i));
     for (int i = 0; i < 4; ++i) lrow[i] = std::log2(kRowsByRoad[i]);
+    const LeftOut left_out(in, v, lrow);
     for (const LodLight& l : in) {
+        if (l.step < 254 && left_out(l, lgap[l.gap])) continue;
+        // Then exactly, with as few of the places as it takes.
         const Seen cam = see(v.x - l.x, v.y - l.y, v.z - l.z, v.alpha), s = v.round ? see(v.mid.x - l.x, v.mid.y - l.y, v.mid.z - l.z, v.alpha) : cam;
         Seen also[FarView::kMaxAlso];
-        for (int i = 0; i < v.n_also; ++i) also[i] = see(v.also[i].x - l.x, v.also[i].y - l.y, v.also[i].z - l.z, v.alpha);
-        LodLight q = l;
+        int seen = 0;  // of `also`
+        auto place = [&](int i) -> const Seen& {
+            for (; seen <= i; ++seen) also[seen] = see(v.also[seen].x - l.x, v.also[seen].y - l.y, v.also[seen].z - l.z, v.alpha);
+            return also[i];
+        };
         float others = 0;  // share of this lamp's light that is really that of streets left out beside it
-        float stronger = 0;   // far strength / near strength, if the piece holds both
-        if (l.step < 254 && (l.cls == kClsStreet || l.cls == kClsMotorway)) {  // not car parks: X-Plane has none there
-            const float part = kGlowByRoad[l.road & 3];
-            const Glow g = glow_at(v, cam, also);
-            const float a = cd_for(1.0f + part * (g.near_t - 1.0f)), b = cd_for(1.0f + part * (g.far_t - 1.0f));
-            if (v.states == (kGlowNear | kGlowFar)) { q.cd *= a; stronger = b / a; }
-            else q.cd *= v.states == kGlowNear ? a : v.states == kGlowFar ? b : a * std::pow(b / a, glow_share(cam.d, v.ground_mid));
-        }
-        // Real lamps: side street 1 : main road 2.2 : motorway 5 (lumens, docs/05). X-Plane's are 1 : 1.3 : 1.9, and ours
-        // match those where they take over close by; the real ratio comes in over the distance.
-        if (l.cls == kClsStreet || l.cls == kClsMotorway) q.cd *= 1.0f + (kRealByRoad[l.road & 3] - 1.0f) * smooth(6000.0f, 40000.0f, (float)s.d);
+        float w = 1, stands = 0;
         if (l.step < 254) {
             // Kept if it is wanted from any of the places, and as strong as where it stands for the fewest others.
-            const float th = l.dir * (3.14159265f / 256.0f);
-            float w = 0, stands = 1e9f;
+            const float th = l.dir * (3.14159265f / 256.0f), sth = std::sin(th), cth = std::cos(th);
+            w = 0; stands = 1e9f;
             for (int i = v.round ? 0 : -1; i < v.n_also && (w < 1 || stands > 0); ++i) {
-                const Seen& t = i < 0 ? s : also[i];
-                const Need n = street_need(t.across, t.graze, street_cos(t, th), rows_at(t.d, v.rows));
+                const Seen& t = i < 0 ? s : place(i);
+                const Need n = street_need(t.across, t.graze, t.sx * sth - t.sz * cth, rows_at(t.d, v.rows));
                 if (n.on <= 0) { w = 1; stands = 0; others = 0; break; }
                 const float R = n.r + lrow[l.road & 3];
                 const float w1 = 1 - n.on * (1 - std::clamp(l.step - n.s, 0.0f, 1.0f));
@@ -176,11 +225,25 @@ void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<L
                 const float stood = (std::max(0.0f, n.s + std::log2(lamps::kLampStepM / kLampGapM)) + beside) * n.on;
                 if (stood < stands) { stands = stood; others = l.road >= 2 ? 1.0f - std::exp2(-beside * n.on) : 0.0f; }
             }
-            if (w < 0.1f) continue;
-            // A little more of it far out, where the glow at the horizon is all there is to see.
-            const float power = v.power + 0.25f * smooth(40000.0f, 110000.0f, (float)s.d);
-            if (w < 1 || stands > 0) q.cd *= std::exp2(stands * power) * std::pow(w, 1.8f);  // 1.8: X-Plane's dots go with intensity^0.55
+            if (w < kWanted) continue;
         }
+        LodLight q = l;
+        float stronger = 0;   // far strength / near strength, if the piece holds both
+        if (l.step < 254 && (l.cls == kClsStreet || l.cls == kClsMotorway)) {  // not car parks: X-Plane has none there
+            const float part = kGlowByRoad[l.road & 3];
+            const bool both = v.states == (kGlowNear | kGlowFar);
+            if (both && v.n_also > 0) place(v.n_also - 1);
+            const Glow g = glow_at(v, cam, also);
+            const float a = cd_for(1.0f + part * (g.near_t - 1.0f)), b = cd_for(1.0f + part * (g.far_t - 1.0f));
+            if (both) { q.cd *= a; stronger = b / a; }
+            else q.cd *= v.states == kGlowNear ? a : v.states == kGlowFar ? b : a * std::pow(b / a, glow_share(cam.d, v.ground_mid));
+        }
+        // Real lamps: side street 1 : main road 2.2 : motorway 5 (lumens, docs/05). X-Plane's are 1 : 1.3 : 1.9, and ours
+        // match those where they take over close by; the real ratio comes in over the distance.
+        if (l.cls == kClsStreet || l.cls == kClsMotorway) q.cd *= 1.0f + (kRealByRoad[l.road & 3] - 1.0f) * smooth(6000.0f, 40000.0f, (float)s.d);
+        // A little more of what it stands for far out, where the glow at the horizon is all there is to see.
+        const float power = v.power + 0.25f * smooth(40000.0f, 110000.0f, (float)s.d);
+        if (w < 1 || stands > 0) q.cd *= std::exp2(stands * power) * std::pow(w, 1.8f);  // 1.8: X-Plane's dots go with intensity^0.55
         // Colour: X-Plane's own near its lamps, with a light tint of the region's real mix (docs/05) that comes so
         // slowly that no distance looks like a border (half of it by 30 km turned Paris orange right there); and some of the
         // haze's reddening taken back (measured on four screenshots, docs/07).
