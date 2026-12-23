@@ -23,6 +23,7 @@ struct Config {
     bool echo = true;             // log lines to the console
     double lat0 = 0, lon0 = 0;    // origin of the local coordinates on a round earth; 0, 0: a flat world around 52 N 4 E
     int load_frames = 0;          // frames until an object asked for is loaded (0: at once), then 8 a frame
+    bool read_objects = false;    // read the lights of every object that is loaded, for each_light()
 };
 extern Config cfg;
 extern int errors;                  // misuse of the X-Plane calls
@@ -52,6 +53,15 @@ struct Placed { double x, y, z; float value[8]; const void* obj; };  // where an
 const Placed& placed(const void* instance);
 extern size_t placements;
 extern void (*load_asked)(const void* obj, void* ref);  // an object is asked for (plugin's own ref)
+// What X-Plane would draw (cfg.read_objects): the lights of every instance, from the object files themselves.
+struct ObjLight { float x, y, z, cd; uint8_t r, g, b; };
+struct DrawnInstance { double x, y, z; const std::vector<ObjLight>* lights; size_t shown, hidden, blocks; };
+struct LightCall { const void* inst; double x, y, z; float cd; uint8_t r, g, b; const char* hidden_by; };  // place in local coordinates; the dataref that hides it, or null
+void each_light(void (*f)(const LightCall&, void*), void* ref, std::vector<DrawnInstance>* list = nullptr);
+struct ObjCalls { size_t load, unload, create, destroy; };  // since the start
+extern ObjCalls calls;
+extern double read_ms;                                 // time the stand-in itself took to read object files
+size_t objects_loaded(size_t* lights = nullptr);       // held now, and the lights in them
 extern std::string widget_texts;
 extern std::string log_text;
 }  // namespace fake

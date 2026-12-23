@@ -173,9 +173,14 @@ add_executable(test_flight tests/test_flight.cpp src/common/log.cpp src/common/p
 target_link_libraries(test_flight PRIVATE fake_xp)
 add_test(NAME flight COMMAND test_flight "${CMAKE_BINARY_DIR}/test_tmp/flight")
 set_tests_properties(flight PROPERTIES TIMEOUT 120)
-# These two have their own clipboard, web and folder opening: they must not touch the real ones.
+# Host tool: what X-Plane would draw at given cameras, from the object files the plugin loads (see the top of the file).
+add_executable(look_tool tests/look_tool.cpp src/spike/spike_stream.cpp src/common/log.cpp src/common/platform.cpp)
+target_link_libraries(look_tool PRIVATE fake_xp)
+add_executable(look_cmp tests/look_cmp.cpp)
+target_link_libraries(look_cmp PRIVATE lg_core)
+# These have their own clipboard, web and folder opening: they must not touch the real ones.
 set_source_files_properties(src/common/platform.cpp TARGET_DIRECTORY test_settings PROPERTIES
-  COMPILE_DEFINITIONS "$<$<OR:$<STREQUAL:$<TARGET_PROPERTY:NAME>,test_settings>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,test_flight>>:LG_TEST_SYSTEM>")
+  COMPILE_DEFINITIONS "$<$<OR:$<STREQUAL:$<TARGET_PROPERTY:NAME>,test_settings>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,test_flight>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,look_tool>>:LG_TEST_SYSTEM>")
 foreach(v "1.0;panel" "1.25;panel" "2.0;panel" "1.0;nofont")
   list(GET v 0 sc)
   list(GET v 1 mode)

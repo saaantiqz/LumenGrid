@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
     uint8_t states = spike::kGlowNear | spike::kGlowFar;
     std::string wires;
     double alpha = -1, rows = -1, unhaze = 0.6;
-    double pose[7] = {}, xp_edge = 21000, radius = 0, round_m = 0, expo = 0, haze = 100000, power = 0.55, boost = 0.25, bright = 0.8;
+    double craft_at[4] = {}, pose[7] = {}, xp_edge = 21000, radius = 0, round_m = 0, expo = 0, haze = 100000, power = 0.55, boost = 0.25, bright = 0.8;
     int W = 1920, H = 1080, q = 2;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -90,6 +90,7 @@ int main(int argc, char** argv) {
         else if (a == "--rows") rows = std::atof(val());
         else if (a == "--unhaze") unhaze = std::atof(val());
         else if (a == "--round") round_m = std::atof(val()) * 1000;  // an outside view this far from the aircraft (spike_stream.cpp, tick_been)
+        else if (a == "--craft") std::sscanf(val(), "%lf,%lf,%lf,%lf", &craft_at[0], &craft_at[1], &craft_at[2], &craft_at[3]);
         else if (a == "--radius") radius = std::atof(val()) * 1000;
         else if (a == "--expo") expo = std::atof(val());
         else if (a == "--pow") power = std::atof(val());
@@ -255,12 +256,23 @@ int main(int argc, char** argv) {
                     const double craft = std::max(40.0, calt - 0.7 * round_m), side = std::max(0.34 * round_m - craft, -0.34 * round_m);
                     auto place = [&](const geo::Vec3& to, double up) { const geo::Vec3 p = cv + cu * (craft - calt + up) + to; return spike::FarView::At{(float)p.dot(e), (float)p.dot(u), (float)-p.dot(no)}; };
                     fv.round = true;
+                    if (craft_at[0]) {
+                        const geo::Vec3 cr = geo::to_ecef(craft_at[0], craft_at[1], craft_at[2]) - O;
+                        const double up = std::min(round_m, std::max(500.0, 14000.0 - craft_at[2])), sd = std::max(0.34 * round_m - craft_at[3], -0.34 * round_m);
+                        auto at = [&](const geo::Vec3& to, double h) { const geo::Vec3 p = cr + cu * h + to; return spike::FarView::At{(float)p.dot(e), (float)p.dot(u), (float)-p.dot(no)}; };
+                        fv.alpha = (float)alpha * (round_m < 4000 ? 1.25f : round_m < 8000 ? 1.35f : 1.45f);
+                        fv.mid = at({0, 0, 0}, 0.5 * (up + sd));
+                        fv.also[fv.n_also++] = at({0, 0, 0}, up);
+                        fv.also[fv.n_also++] = at({0, 0, 0}, 0);
+                        for (const geo::Vec3& to : {ce, ce * -1.0, cn, cn * -1.0}) fv.also[fv.n_also++] = at(to * (0.94 * round_m), sd);
+                    } else {
                     fv.alpha = (float)alpha * (round_m < 4000 ? 1.25f : round_m < 8000 ? 1.35f : 1.45f);
                     const geo::Vec3 none{0, 0, 0};
                     fv.mid = place(none, 0.5 * (round_m + side));
                     fv.also[fv.n_also++] = place(none, round_m);
                     fv.also[fv.n_also++] = place(none, 0);
                     for (const geo::Vec3& to : {ce, ce * -1.0, cn, cn * -1.0}) fv.also[fv.n_also++] = place(to * (0.94 * round_m), side);
+                    }
                 }
                 in.clear();
                 for (uint32_t i : idx[ci]) {

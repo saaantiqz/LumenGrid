@@ -17,6 +17,7 @@
 #include <XPWidgets.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +26,7 @@
 #include <set>
 
 #include "common/geo.h"
+#include "common/xp_orient.h"
 #include "ui/gl_min.h"
 #include "ui/panel_api.h"
 
@@ -407,26 +409,121 @@ void XPLMCommandOnce(XPLMCommandRef) {}
 void XPLMControlCamera(XPLMCameraControlDuration, XPLMCameraControl_f, void*) {}
 void XPLMDontControlCamera(void) {}
 void XPLMReadCameraPosition(XPLMCameraPosition_t* p) { *p = XPLMCameraPosition_t{}; p->zoom = 1; }
-namespace { struct Inst { Placed p{}; int n = 0; }; struct Load { XPLMObjectLoaded_f f; void* r; int due; XPLMObjectRef o; }; std::deque<Load> g_loads; }
+namespace {
+struct Cond { int ref; bool hide; float a, b; };           // ANIM_hide / ANIM_show on one of Obj::refs
+struct ObjBlock { int parent; std::vector<Cond> cond; };   // ANIM_begin .. ANIM_end; block 0 is the file itself
+struct Obj { std::vector<ObjBlock> blocks{{-1, {}}}; std::vector<std::string> refs; std::vector<ObjLight> lights; std::vector<int> block; };
+struct Inst { Placed p{}; int n = 0; double hdg = 0, pitch = 0, roll = 0; std::vector<std::string> refs; };
+struct Load { XPLMObjectLoaded_f f; void* r; int due; XPLMObjectRef o; };
+std::deque<Load> g_loads;
+std::set<Inst*> g_insts;
+std::set<Obj*> g_objs;
+Obj* read_obj(const char* path) {
+    Obj* o = new Obj;
+    g_objs.insert(o);
+    ++calls.load;
+    if (!cfg.read_objects) return o;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string s;
+    // The file's name in the plugin's own folder: a test may keep that folder outside X-Plane's.
+    const std::string rel = path, dir = cfg.plugin_path.substr(0, cfg.plugin_path.find_last_of("/\\")) + "/..";
+    if (std::FILE* f = std::fopen((dir + rel.substr(std::min(rel.size(), rel.find("/generated/")))).c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END); s.resize((size_t)std::ftell(f)); std::fseek(f, 0, SEEK_SET);
+        s.resize(std::fread(&s[0], 1, s.size(), f)); std::fclose(f);
+    } else bad("an object that is loaded does not exist");
+    int now = 0;
+    for (size_t i = 0; i < s.size();) {
+        size_t e = s.find('\n', i);
+        if (e == std::string::npos) e = s.size();
+        const char* p = s.c_str() + i;
+        if (!std::strncmp(p, "LIGHT_PARAM spot_params_bb_pm ", 30)) {
+            char* q = (char*)p + 30;
+            float v[7];
+            for (float& x : v) x = std::strtof(q, &q);
+            o->lights.push_back({v[0], v[1], v[2], v[6], (uint8_t)std::lround(v[3] * 255), (uint8_t)std::lround(v[4] * 255), (uint8_t)std::lround(v[5] * 255)});
+            o->block.push_back(now);
+        } else if (!std::strncmp(p, "ANIM_begin", 10)) { o->blocks.push_back({now, {}}); now = (int)o->blocks.size() - 1; }
+        else if (!std::strncmp(p, "ANIM_end", 8)) { if (!now) bad("ANIM_end without a begin"); else now = o->blocks[now].parent; }
+        else if (!std::strncmp(p, "ANIM_hide ", 10) || !std::strncmp(p, "ANIM_show ", 10)) {
+            float a = 0, b = 0;
+            char name[128] = "";
+            std::sscanf(p + 10, "%f %f %127s", &a, &b, name);
+            size_t k = std::find(o->refs.begin(), o->refs.end(), name) - o->refs.begin();
+            if (k == o->refs.size()) o->refs.push_back(name);
+            o->blocks[now].cond.push_back({(int)k, p[5] == 'h', a, b});
+        }
+        i = e + 1;
+    }
+    if (now) bad("ANIM_begin without an end");
+    read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return o;
+}
+}  // namespace
+fake::ObjCalls fake::calls{};
+double fake::read_ms = 0;
+size_t fake::objects_loaded(size_t* lights) {
+    if (lights) { *lights = 0; for (const Obj* o : g_objs) *lights += o->lights.size(); }
+    return g_objs.size();
+}
+void fake::each_light(void (*f)(const LightCall&, void*), void* ref, std::vector<DrawnInstance>* list) {
+    std::vector<const char*> by;  // per block: what hides it
+    for (const Inst* i : g_insts) {
+        const Obj& o = *(const Obj*)i->p.obj;
+        std::vector<float> v;
+        for (const std::string& r : o.refs) {
+            const size_t k = std::find(i->refs.begin(), i->refs.end(), r) - i->refs.begin();
+            v.push_back(k < i->refs.size() && k < 8 ? i->p.value[k] : (float)XPLMGetDatad(XPLMFindDataRef(r.c_str())));
+        }
+        by.assign(o.blocks.size(), nullptr);
+        for (size_t b = 0; b < o.blocks.size(); ++b) {
+            if (o.blocks[b].parent >= 0) by[b] = by[o.blocks[b].parent];
+            const char* own = nullptr;
+            for (const Cond& c : o.blocks[b].cond) if (v[c.ref] >= c.a && v[c.ref] <= c.b) own = c.hide ? o.refs[c.ref].c_str() : nullptr;
+            if (!by[b]) by[b] = own;
+        }
+        const lg::geo::Mat3 R = lg::orient::compose({i->hdg, i->pitch, i->roll});
+        DrawnInstance d{i->p.x, i->p.y, i->p.z, &o.lights, 0, 0, o.blocks.size() - 1};
+        for (size_t k = 0; k < o.lights.size(); ++k) {
+            const ObjLight& l = o.lights[k];
+            const char* hidden_by = by[o.block[k]];
+            ++(hidden_by ? d.hidden : d.shown);
+            if (f) f({i, i->p.x + lg::orient::at(R, 0, 0) * l.x + lg::orient::at(R, 0, 1) * l.y + lg::orient::at(R, 0, 2) * l.z, i->p.y + lg::orient::at(R, 1, 0) * l.x + lg::orient::at(R, 1, 1) * l.y + lg::orient::at(R, 1, 2) * l.z,
+                     i->p.z + lg::orient::at(R, 2, 0) * l.x + lg::orient::at(R, 2, 1) * l.y + lg::orient::at(R, 2, 2) * l.z, l.cd, l.r, l.g, l.b, hidden_by}, ref);
+        }
+        if (list) list->push_back(d);
+    }
+}
 const Placed& fake::placed(const void* i) { return ((const Inst*)i)->p; }
-XPLMInstanceRef XPLMCreateInstance(XPLMObjectRef o, const char** refs) { ++instances; Inst* i = new Inst; i->p.obj = o; while (refs[i->n]) ++i->n; return (XPLMInstanceRef)i; }
-void XPLMDestroyInstance(XPLMInstanceRef i) { --instances; delete (Inst*)i; }
+XPLMInstanceRef XPLMCreateInstance(XPLMObjectRef o, const char** refs) {
+    if (!g_objs.count((Obj*)o)) bad("an instance of an object that is not loaded");
+    ++instances; ++calls.create;
+    Inst* i = new Inst;
+    i->p.obj = o;
+    while (refs[i->n]) i->refs.push_back(refs[i->n++]);
+    g_insts.insert(i);
+    return (XPLMInstanceRef)i;
+}
+void XPLMDestroyInstance(XPLMInstanceRef i) { --instances; ++calls.destroy; if (!g_insts.erase((Inst*)i)) bad("an instance destroyed twice"); else delete (Inst*)i; }
 void XPLMInstanceSetAutoShift(XPLMInstanceRef) {}
 void XPLMInstanceSetPositionDouble(XPLMInstanceRef r, const XPLMDrawInfoDouble_t* p, const float* v) {
     Inst& i = *(Inst*)r;
-    i.p.x = p->x; i.p.y = p->y; i.p.z = p->z;
+    i.p.x = p->x; i.p.y = p->y; i.p.z = p->z; i.hdg = p->heading; i.pitch = p->pitch; i.roll = p->roll;
     for (int k = 0; k < i.n && k < 8; ++k) i.p.value[k] = v[k];
     ++placements;
 }
-XPLMObjectRef XPLMLoadObject(const char*) { return (XPLMObjectRef)new int(0); }
+XPLMObjectRef XPLMLoadObject(const char* path) { return (XPLMObjectRef)read_obj(path); }
 void (*fake::load_asked)(const void*, void*) = nullptr;
-void XPLMLoadObjectAsync(const char*, XPLMObjectLoaded_f f, void* r) {
-    const XPLMObjectRef o = (XPLMObjectRef)new int(0);
+void XPLMLoadObjectAsync(const char* path, XPLMObjectLoaded_f f, void* r) {
+    const XPLMObjectRef o = (XPLMObjectRef)read_obj(path);
     if (fake::load_asked) fake::load_asked(o, r);
     if (cfg.load_frames > 0) g_loads.push_back({f, r, g_cycle + cfg.load_frames, o}); else f(o, r);
 }
 void fake::finish_loads() { for (int n = 0; n < 8 && !g_loads.empty() && g_loads.front().due <= g_cycle; ++n) { const Load l = g_loads.front(); g_loads.pop_front(); l.f(l.o, l.r); } }
-void XPLMUnloadObject(XPLMObjectRef o) { delete (int*)o; }
+void XPLMUnloadObject(XPLMObjectRef o) {
+    ++calls.unload;
+    for (const Inst* i : g_insts) if (i->p.obj == o) { bad("an object unloaded while it is shown"); break; }
+    if (!g_objs.erase((Obj*)o)) bad("an object unloaded twice"); else delete (Obj*)o;
+}
 XPLMProbeRef XPLMCreateProbe(XPLMProbeType) { return (XPLMProbeRef)1; }
 void XPLMDestroyProbe(XPLMProbeRef) {}
 XPLMProbeResult XPLMProbeTerrainXYZ(XPLMProbeRef, float, float, float, XPLMProbeInfo_t*) { return xplm_ProbeMissed; }
