@@ -126,7 +126,9 @@ void caps(Ui& u, float x, float cy, const char* s) {
 void line_icon(Ui& u, Icon i, float cx, float cy, float size, ImU32 color) { icon(u.dl, *u.fonts, i, {cx, cy}, size * u.s, std::max(1.0f, 1.4f * u.s), color); }
 
 // ---- controls ----
+void (*g_hit_probe)(const char* id, Rect r) = nullptr;
 Hit hit(Ui&, const char* id, Rect r, bool enabled) {
+    if (g_hit_probe) g_hit_probe(id, r);
     ImGui::SetCursorScreenPos({r.x0, r.y0});
     const bool c = ImGui::InvisibleButton(id, {std::max(1.0f, r.w()), std::max(1.0f, r.h())});
     if (!enabled) return {false, false, false};
@@ -150,8 +152,11 @@ void title(Ui& u, float em, float x, float cy, const char* s) {
 }
 void backdrop(Ui& u, float side) {
     const float W = u.size.x, H = u.size.y, r = u.P(12);
+    if (side <= 0) u.dl->AddRectFilled({0, 0}, {W, H}, col::kMain, r);
+    else {
     u.dl->AddRectFilled({0, 0}, {side, H}, col::kSidebar, r, ImDrawFlags_RoundTopLeft | ImDrawFlags_RoundBottomLeft);
     u.dl->AddRectFilled({side, 0}, {W, H}, col::kMain, r, ImDrawFlags_RoundTopRight | ImDrawFlags_RoundBottomRight);
+    }
     // The glow, strongest just outside the bottom right corner. A net of coloured points; its rows get shorter in the
     // round corners, so nothing sticks out.
     constexpr int kCols = 28, kRows = 20, kCorner = 6;
@@ -245,24 +250,187 @@ bool nav_item(Ui& u, const char* id, Rect r, Icon ic, const char* t, bool select
     label(u, selected ? kSemiBold : kMedium, 13, r.x0 + u.P(42), r.cy(), mix(col::kMenuText, col::kText, k), t);
     return h.clicked;
 }
-bool slider(Ui& u, const char* id, Rect r, int& v, int lo, int hi, int def) {
-    const Hit h = hit(u, id, {r.x0 - u.P(8), r.y0, r.x1 + u.P(8), r.y1});
+namespace {
+// Pointer, wheel and double-click of a slider; `knob` is the knob's radius. True if the value changed.
+bool slide(Ui& u, const char* id, Rect r, int& v, int lo, int hi, int def, float knob, Hit& h) {
+    h = hit(u, id, {r.x0 - u.P(8), r.y0, r.x1 + u.P(8), r.y1});
     const ImGuiID me = ImGui::GetItemID();
     const int before = v;
-    const float knob = u.P(16) / 2, a = r.x0 + knob, b = r.x1 - knob;
+    const float a = r.x0 + knob, b = r.x1 - knob;
     static ImGuiID reset = 0;  // the drag that follows a double-click must not move it away again
+    static float down_x = 0;
+    static bool moved = false;  // a click or drag on the knob itself starts moving it only after 2 pixels: no jump on double-click
+    const float mx = ImGui::GetIO().MousePos.x;
+    if (ImGui::IsItemActivated()) { down_x = mx; moved = std::fabs(mx - (a + (b - a) * (float)(v - lo) / (float)(hi - lo))) > knob; }
+    if (h.held && std::fabs(mx - down_x) >= 2) moved = true;
     if (h.hovered && ImGui::IsMouseDoubleClicked(0)) { v = def; reset = me; }
-    else if (h.held && reset != me) v = lo + (int)std::lround(std::clamp((ImGui::GetIO().MousePos.x - a) / (b - a), 0.0f, 1.0f) * (hi - lo));
+    else if (h.held && reset != me && moved) v = lo + (int)std::lround(std::clamp((mx - a) / (b - a), 0.0f, 1.0f) * (hi - lo));
     if (!h.held && reset == me) reset = 0;
     if (wheel_for(me, h.hovered)) v += (int)std::lround(ImGui::GetIO().MouseWheel) * std::max(1, (int)std::lround((hi - lo) / 50.0));
     v = std::clamp(v, lo, hi);
+    return v != before;
+}
+}  // namespace
+bool slider(Ui& u, const char* id, Rect r, int& v, int lo, int hi, int def) {
+    const float knob = u.P(16) / 2, a = r.x0 + knob, b = r.x1 - knob;
+    Hit h{};
+    const bool changed = slide(u, id, r, v, lo, hi, def, knob, h);
     const float x = a + (b - a) * (float)(v - lo) / (float)(hi - lo), cy = r.cy(), t = u.P(4) / 2;
     const float hot = fade(id, h.hovered || h.held);
     box(u, {r.x0, cy - t, r.x1, cy + t}, 2, IM_COL32(0xFF, 0xF6, 0xEA, 38));
     amber_fill(u, {r.x0, cy - t, x, cy + t}, 2, r.x1);
     if (hot > 0) u.dl->AddCircleFilled({x, cy}, knob + u.P(5) * hot, IM_COL32(255, 255, 255, (int)(28 * hot)), 32);
     u.dl->AddCircleFilled({x, cy}, knob, col::kText, 32);
-    return v != before;
+    return changed;
+}
+bool colour_slider(Ui& u, const char* id, Rect r, int& v, int lo, int hi, int def, ImU32 left, ImU32 mid, ImU32 right) {
+    const float knob = u.P(20) / 2, a = r.x0 + knob, b = r.x1 - knob;
+    Hit h{};
+    const bool changed = slide(u, id, r, v, lo, hi, def, knob, h);
+    const float cy = r.cy(), t = u.P(12) / 2, m = std::round(r.cx());
+    int from = u.dl->VtxBuffer.Size;
+    u.dl->AddRectFilled({r.x0, cy - t}, {m, cy + t}, IM_COL32_WHITE, t, ImDrawFlags_RoundTopLeft | ImDrawFlags_RoundBottomLeft);
+    shade(u.dl, from, {r.x0, 0}, {m, 0}, left, mid);
+    from = u.dl->VtxBuffer.Size;
+    u.dl->AddRectFilled({m, cy - t}, {r.x1, cy + t}, IM_COL32_WHITE, t, ImDrawFlags_RoundTopRight | ImDrawFlags_RoundBottomRight);
+    shade(u.dl, from, {m, 0}, {r.x1, 0}, mid, right);
+    const float x = a + (b - a) * (float)(v - lo) / (float)(hi - lo), hot = fade(id, h.hovered || h.held);
+    if (hot > 0) u.dl->AddCircleFilled({x, cy}, knob + u.P(5) * hot, IM_COL32(255, 255, 255, (int)(40 * hot)), 32);
+    u.dl->AddCircleFilled({x, cy}, knob, IM_COL32(0x1C, 0x1A, 0x18, 255), 32);  // dark ring: visible on the white end too
+    u.dl->AddCircleFilled({x, cy}, knob - u.P(3), col::kText, 32);
+    return changed;
+}
+
+// ---- typing ----
+namespace {
+int letters(const char* s) { int n = 0; for (; *s; ++s) n += (*s & 0xC0) != 0x80; return n; }
+struct EditData { std::string* text; int max_chars; };
+int edit_cb(ImGuiInputTextCallbackData* d) {
+    EditData& e = *(EditData*)d->UserData;
+    if (d->EventFlag == ImGuiInputTextFlags_CallbackResize) { e.text->resize(d->BufTextLen); d->Buf = e.text->data(); return 0; }
+    // Too long: cut at the end, never inside a letter.
+    while (letters(d->Buf) > e.max_chars) {
+        int p = d->BufTextLen - 1;
+        while (p > 0 && (d->Buf[p] & 0xC0) == 0x80) --p;
+        d->DeleteChars(p, d->BufTextLen - p);
+    }
+    return 0;
+}
+// ImGui's text box with our look; the caller has placed it. Returns what InputText returns.
+bool raw_edit(Ui& u, const char* id, Rect r, std::string& text, const char* hint, int max_chars, ImGuiInputTextFlags flags, bool centred_px) {
+    if (g_hit_probe) g_hit_probe(id, r);
+    const float px = font_px(*u.fonts, kMedium, 13 * u.s);
+    ImGui::PushFont(u.fonts->face[kMedium], px);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(centred_px ? u.P(8) : u.P(12), std::floor((r.h() - px) / 2)));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, 0);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, 0);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, 0);
+    ImGui::PushStyleColor(ImGuiCol_Text, col::kText);
+    ImGui::PushStyleColor(ImGuiCol_TextDisabled, IM_COL32(0x8C, 0x85, 0x7C, 255));
+    ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, IM_COL32(0xFF, 0xF6, 0xEA, 70));
+    ImGui::PushStyleColor(ImGuiCol_InputTextCursor, col::kText);
+    ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
+    ImGui::SetCursorScreenPos({r.x0, r.y0});
+    ImGui::SetNextItemWidth(r.w());
+    const std::string label_id = std::string("##") + id;
+    EditData e{&text, max_chars};
+    const bool done = ImGui::InputTextWithHint(label_id.c_str(), hint, text.data(), text.capacity() + 1, flags | ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_CallbackEdit, edit_cb, &e);
+    ImGui::PopStyleColor(8);
+    ImGui::PopStyleVar(2);
+    ImGui::PopFont();
+    return done;
+}
+}  // namespace
+bool edit(Ui& u, const char* id, Rect r, std::string& text, const char* hint, int max_chars, bool bad) {
+    char f[80];
+    std::snprintf(f, sizeof f, "%s/focus", id);
+    const bool was = ImGui::GetStateStorage()->GetBool(ImGui::GetID(f), false);
+    const float t = fade(id, was);
+    box(u, r, 8, IM_COL32(0, 0, 0, 80), bad ? col::kRed : mix(IM_COL32(0xFF, 0xF0, 0xE0, 20), IM_COL32(0xFF, 0xF0, 0xE0, 90), t));
+    const bool enter = raw_edit(u, id, r, text, hint, max_chars, ImGuiInputTextFlags_EnterReturnsTrue, false);
+    ImGui::GetStateStorage()->SetBool(ImGui::GetID(f), ImGui::IsItemActive());
+    return enter;
+}
+bool typed_value(Ui& u, const char* id, float x1, float cy, float w, const char* shown, const char* start, std::string& typed) {
+    static ImGuiID open = 0;
+    static ImGuiContext* where = nullptr;
+    static std::string buf;
+    static bool fresh = false;
+    const ImGuiID me = ImGui::GetID(id);
+    const Rect r{x1 - u.P(w), cy - u.P(14), x1 + u.P(8), cy + u.P(14)};
+    if (open == me && where == ImGui::GetCurrentContext()) {
+        box(u, r, 6, IM_COL32(0, 0, 0, 110), IM_COL32(0xFF, 0xF0, 0xE0, 90));
+        if (fresh) ImGui::SetKeyboardFocusHere();
+        char b[80];
+        std::snprintf(b, sizeof b, "%s/type", id);
+        const bool enter = raw_edit(u, b, r, buf, "", 8, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll, true);
+        const bool active = ImGui::IsItemActive(), left = ImGui::IsItemDeactivated(), esc = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+        if (enter || (left && !fresh)) {  // Enter or a click elsewhere takes it, Escape does not
+            open = 0;
+            typed = buf;
+            return !esc && !buf.empty() && buf != start;
+        }
+        if (active) fresh = false;
+        return false;
+    }
+    const Hit h = hit(u, id, r);
+    const float hot = fade(id, h.hovered);
+    if (hot > 0) box(u, r, 6, mix(col::kNoGlass, col::kGlassHot, hot * 0.7f));
+    number(u, kMedium, 13, x1, cy, col::kText, shown, 1);
+    if (h.clicked) { open = me; where = ImGui::GetCurrentContext(); buf = start; fresh = true; }
+    return false;
+}
+
+// ---- popup menus ----
+void open_popup(const char* id) { ImGui::OpenPopup(id); }
+int popup(Ui& u, const char* id, Rect at, float w, const PopupItem* items, int n, bool right_aligned) {
+    if (!ImGui::IsPopupOpen(id)) return -1;
+    const float rh = u.P(36), pad = u.P(6), W = u.P(w), full = rh * n + 2 * pad;
+    const float below = u.size.y - at.y1 - u.P(14), above = at.y0 - u.P(14);
+    const bool down = full <= below || below >= above;
+    const float h = std::min(full, std::max(rh + 2 * pad, down ? below : above));
+    float x = right_aligned ? at.x1 - W : at.x0;
+    x = std::clamp(x, u.P(8), std::max(u.P(8), u.size.x - W - u.P(8)));
+    ImGui::SetNextWindowPos({std::round(x), std::round(down ? at.y1 + u.P(6) : at.y0 - u.P(6) - h)});
+    ImGui::SetNextWindowSize({W, std::round(h)});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
+    int chosen = -1;
+    if (ImGui::BeginPopup(id, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
+        ImDrawList* keep = u.dl;
+        u.dl = ImGui::GetWindowDrawList();
+        const ImVec2 p = ImGui::GetWindowPos();
+        const Rect all{p.x, p.y, p.x + W, p.y + std::round(h)};
+        box(u, all, 10, col::kPopup, IM_COL32(0x4A, 0x42, 0x38, 255));
+        u.dl->PushClipRect({all.x0, all.y0 + u.P(4)}, {all.x1, all.y1 - u.P(4)}, true);
+        float y = p.y + pad - ImGui::GetScrollY();
+        for (int i = 0; i < n; ++i, y += rh) {
+            const Rect r{all.x0 + pad, y, all.x1 - pad, y + rh};
+            char b[80];
+            std::snprintf(b, sizeof b, "%s/item%d", id, i);
+            const Hit hh = hit(u, b, r);
+            const float hot = fade(b, hh.hovered);
+            if (hot > 0) box(u, r, 7, mix(IM_COL32(0x40, 0x3A, 0x33, 0), IM_COL32(0x40, 0x3A, 0x33, 255), hot));
+            float tx = r.x0 + u.P(12);
+            if (items[i].icon != Icon::kCount) { line_icon(u, items[i].icon, r.x0 + u.P(20), r.cy(), 16, mix(col::kIcon, col::kText, hot)); tx = r.x0 + u.P(40); }
+            label(u, items[i].checked ? kSemiBold : kMedium, 13, tx, r.cy(), mix(col::kMenuText, col::kText, items[i].checked ? 1.0f : hot), items[i].name);
+            if (items[i].checked) line_icon(u, Icon::kCheck, r.x1 - u.P(18), r.cy(), 16, col::kText);
+            else if (items[i].note) label(u, kRegular, 12, r.x1 - u.P(12), r.cy(), col::kDim, items[i].note, 1);
+            if (hh.clicked) { chosen = i; ImGui::CloseCurrentPopup(); }
+        }
+        ImGui::SetCursorScreenPos({all.x0, y + pad - 1});
+        ImGui::Dummy({1, 1});
+        u.dl->PopClipRect();
+        if (full > h) {  // slim scrollbar
+            const float room = h - u.P(16), bh = std::max(u.P(24), room * h / full), by = all.y0 + u.P(8) + (room - bh) * (ImGui::GetScrollY() / std::max(1.0f, ImGui::GetScrollMaxY()));
+            box(u, {all.x1 - u.P(7), by, all.x1 - u.P(3), by + bh}, 2, IM_COL32(0x5C, 0x55, 0x4C, 255));
+        }
+        u.dl = keep;
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+    return chosen;
 }
 void info(Ui& u, const char* id, float cx, float cy, const char* t) {
     const Rect r{cx - u.P(10), cy - u.P(10), cx + u.P(10), cy + u.P(10)};

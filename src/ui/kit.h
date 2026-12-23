@@ -6,6 +6,7 @@
 #include "ui/ui_core.h"
 
 #include <cmath>
+#include <string>
 
 namespace ui {
 
@@ -44,6 +45,7 @@ void line_icon(Ui& u, Icon i, float cx, float cy, float size, ImU32 color);
 // ---- controls; `id` must be unique in the window ----
 struct Hit { bool clicked, hovered, held; };
 Hit hit(Ui& u, const char* id, Rect r, bool enabled = true);
+extern void (*g_hit_probe)(const char* id, Rect r);  // tests only: where every control is
 void box(Ui& u, Rect r, float radius, ImU32 color, ImU32 border = 0);
 void card(Ui& u, Rect r);                                                                  // glass with a thin warm light on its top edge
 void title(Ui& u, float em, float x, float cy, const char* s);                              // bold, white fading to cream
@@ -53,9 +55,19 @@ bool icon_button(Ui& u, const char* id, Rect r, Icon ic, float size = 18, ImU32 
 bool toggle(Ui& u, const char* id, float x1, float cy, bool& on);  // right edge at x1
 bool segments(Ui& u, const char* id, Rect r, const char* const* names, int n, int& sel);
 bool nav_item(Ui& u, const char* id, Rect r, Icon ic, const char* text, bool selected);
+// A text box; `text` is UTF-8. True when Enter was pressed. `bad`: red edge. `max_chars` counts letters, not bytes.
+bool edit(Ui& u, const char* id, Rect r, std::string& text, const char* hint, int max_chars, bool bad = false);
+// A value that can be clicked to type an exact one: true with the typed text in `typed`. Right edge at x1.
+bool typed_value(Ui& u, const char* id, float x1, float cy, float w, const char* shown, const char* start, std::string& typed);
+// Popup menus: open_popup() on the click, popup() every frame. Returns the chosen entry or -1.
+struct PopupItem { const char* name; Icon icon; bool checked; const char* note; };
+void open_popup(const char* id);
+int popup(Ui& u, const char* id, Rect anchor, float w, const PopupItem* items, int n, bool right_aligned);
 // Whole steps lo..hi. Double-click: back to `def`. The mouse wheel moves it only if the pointer was already on it when
 // the scrolling began.
 bool slider(Ui& u, const char* id, Rect r, int& v, int lo, int hi, int def);
+// The same, over a strip going from orange through the middle to white.
+bool colour_slider(Ui& u, const char* id, Rect r, int& v, int lo, int hi, int def, ImU32 left, ImU32 mid, ImU32 right);
 void info(Ui& u, const char* id, float cx, float cy, const char* text);  // (i) with a tooltip
 void draw_tip(Ui& u);
 void progress(Ui& u, Rect r, float t);
