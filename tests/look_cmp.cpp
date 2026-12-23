@@ -158,6 +158,18 @@ int main(int argc, char** argv) {
         for (int k = 0; k < 6; ++k) { on[s] += tot[0][k]; hidden[s] += tot[1][k]; }
     }
 
+    if (const char* path = std::getenv("LG_SEEN")) {  // the old build's lights in sight: x, y, distance, candela, colour
+        std::ofstream f(path, std::ios::binary);
+        for (size_t i = 0; i < d[0].l.size(); ++i) {
+            if (!seen[0][i]) continue;
+            const Record& l = d[0].l[i];
+            double sx, sy, dist;
+            cam.project(l.x, l.y, l.z, sx, sy, dist);
+            const float v[7] = {(float)sx, (float)sy, (float)dist, l.cd, l.r / 255.0f, l.g / 255.0f, l.b / 255.0f};
+            f.write((const char*)v, sizeof v);
+        }
+    }
+
     // ---- the pictures
     const double zoom = cam.k / 2016.0, S2 = 2 * 0.52 * 0.52, K = 0.78 / (3.14159265 * S2) * std::pow(zoom, 0.85);
     auto paint = [&](int s, double dx, std::vector<float>& im) {
@@ -183,12 +195,12 @@ int main(int argc, char** argv) {
         }
     };
     auto screen = [](float v) { return 255.0f * std::pow(std::min(1.0f, 0.58f * std::pow(v, 0.8f) + 0.004f), 1 / 2.2f); };  // the curve of the screenshots
-    std::vector<float> im[3];
-    std::thread t0([&] { paint(0, 0, im[0]); }), t1([&] { paint(1, 0, im[1]); });
-    paint(0, 0.25, im[2]);  // the old picture with the camera turned by a quarter of a pixel
-    t0.join(); t1.join();
-    std::vector<float> lum[3], scr[3];
-    for (int s = 0; s < 3; ++s) {
+    std::vector<float> im[4];
+    std::thread t0([&] { paint(0, 0, im[0]); }), t1([&] { paint(1, 0, im[1]); }), t2([&] { paint(1, 0.25, im[3]); });
+    paint(0, 0.25, im[2]);  // both pictures with the camera turned by a quarter of a pixel
+    t0.join(); t1.join(); t2.join();
+    std::vector<float> lum[4], scr[4];
+    for (int s = 0; s < 4; ++s) {
         lum[s].resize((size_t)W * H); scr[s].resize((size_t)W * H);
         for (size_t i = 0; i < lum[s].size(); ++i) { lum[s][i] = 0.2126f * im[s][i * 3] + 0.7152f * im[s][i * 3 + 1] + 0.0722f * im[s][i * 3 + 2]; scr[s][i] = screen(lum[s][i]); }
     }
@@ -217,7 +229,7 @@ int main(int argc, char** argv) {
         }
         return std::sqrt(e / std::max<size_t>(1, n));
     };
-    const double e_new = diff(0, 1), e_move = diff(0, 2);
+    const double e_new = diff(0, 1), e_move = diff(0, 2), e_shimmer = diff(1, 3);
     // Lights that stood alone and have nothing in their place any more.
     size_t alone = 0, lost = 0;
     for (size_t i = 0; i < d[0].l.size(); ++i) {
@@ -232,10 +244,10 @@ int main(int argc, char** argv) {
         for (int j = -1; j <= 1; ++j) for (int k = -1; k <= 1; ++k) best = std::max(best, scr[1][(size_t)(y + j) * W + x + k]);
         lost += best - 21 < 0.5f * (scr[0][(size_t)y * W + x] - 21);
     }
-    std::printf("%dx%d fov %.0f p %.2f | on screen %7zu -> %7zu (%+.0f %%), in sight %7zu -> %7zu | light %+.1f %%, blocks p5/p50/p95 %+.1f/%+.1f/%+.1f levels, worst %.1f | pattern %+.1f %% | colour p95 %.2f | pixels %.2f levels (camera moved 1/4 px: %.2f) | lost %.2f %%\n",
+    std::printf("%dx%d fov %.0f p %.2f | on screen %7zu -> %7zu (%+.0f %%), in sight %7zu -> %7zu | light %+.1f %%, blocks p5/p50/p95 %+.1f/%+.1f/%+.1f levels, worst %.1f | pattern %+.1f %% | colour p95 %.2f | pixels %.2f levels (camera moved 1/4 px: %.2f, new %.2f) | lost %.2f %%\n",
                 W, H, cam.fov, power, on[0], on[1], 100.0 * on[1] / std::max<size_t>(1, on[0]) - 100, on[0] - hidden[0], on[1] - hidden[1], 100 * sum[1] / sum[0] - 100,
                 pct([](const Block& b) { return b.m[1] - b.m[0]; }, 0.05), pct([](const Block& b) { return b.m[1] - b.m[0]; }, 0.5), pct([](const Block& b) { return b.m[1] - b.m[0]; }, 0.95),
-                pct([](const Block& b) { return std::fabs(b.m[1] - b.m[0]); }, 1.0), 100 * con[1] / con[0] - 100, pct([](const Block& b) { return std::fabs(b.hue[1] - b.hue[0]); }, 0.95), e_new, e_move, 100.0 * lost / std::max<size_t>(1, alone));
+                pct([](const Block& b) { return std::fabs(b.m[1] - b.m[0]); }, 1.0), 100 * con[1] / con[0] - 100, pct([](const Block& b) { return std::fabs(b.hue[1] - b.hue[0]); }, 0.95), e_new, e_move, e_shimmer, 100.0 * lost / std::max<size_t>(1, alone));
     if (!out.empty()) {
         auto save = [&](const std::string& name, int s, int x0, int y0, int w, int h, int z) {
             std::vector<uint8_t> px((size_t)w * z * h * z * 4);
