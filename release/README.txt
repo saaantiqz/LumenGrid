@@ -109,10 +109,16 @@ UPDATES
 When X-Plane starts, LumenGrid asks GitHub once whether a newer version is
 out, and shows a small notice if there is one (Open download page / Later /
 Skip this version). Nothing about you or your PC is sent. Turn it off in
-the settings window ("Check for a new version when X-Plane starts").
+the settings window (Overview, "Check for a new version at start").
 
 SETTINGS WINDOW
+Seven pages: Overview, Lights, Colour, Performance, Regions, Night, Presets.
 Changes apply on their own about a second after you stop moving a slider.
+Click a value to type an exact number. Double-click a slider to go back to
+its default. The mouse wheel moves the slider you point at. Point at (i) for
+help. Drag the window by its top, resize it by its edges; it remembers its
+place. The ... menu next to the name has About, Make bug report, Reload
+settings file, Check for updates and "Open in its own window".
 - Brightness / dot size    25-200 %. Lower = smaller, sharper dots
 - Lamp colour              middle = the real mix for each region; left =
                            more old orange sodium, right = more white LED
@@ -141,27 +147,28 @@ Changes apply on their own about a second after you stop moving a slider.
 - Fade near the ground     thins LumenGrid's lights below 1,500 ft so
                            runway lights stand out on final
 - Late night               00:30-05:00 local: some streets go dark or dim
-                           where towns do that. Untick to keep them all on
+                           where towns do that. Switch it off to keep all on
 - No LumenGrid lights near: airport codes, e.g. "EGLL KJFK:8" (km around
-                           the airport, 5 if left out), then press Set. For
+                           the airport, 5 if left out), then press Add. A code
+                           that is not in your scenery is shown in red. For
                            airports whose scenery has its own street lights
-The window also shows how loading is going (areas ready, lights shown) and
-how far lights are drawn right now.
-Presets: pick one with < > and press Load preset. Save your own with
-"Save current as preset": it becomes a file in LumenGrid\presets\ that you
-can share. To import one, drop the file in that folder (Open presets folder)
-and press Rescan. "Copy settings" / "Paste settings" share them as text,
-e.g. in a Discord or forum message. Presets don't change your FPS guard or
-airport list. Built in: "VR" (softer, smaller dots, 120 km, a bit less
-traffic and houses), "Classic orange sodium everywhere" and "Modern white
-LED everywhere".
+Overview shows how loading is going (areas ready, lights shown) and how far
+lights are drawn right now.
+Presets: press Load, or pick one on the left or on Overview. Save your own
+with a name: it becomes a file in LumenGrid\presets\ that you can share. To
+import one, drop the file in that folder (Open folder) and press Rescan.
+"Copy to share" and "Paste" share settings as text, e.g. in a Discord or
+forum message. Presets don't change your FPS guard or airport list. Built
+in: "VR" (softer, smaller dots, 120 km, a bit less traffic and houses),
+"Classic orange sodium everywhere" and "Modern white LED everywhere".
+The window's own place and size are kept in LumenGrid_window.txt.
 Defaults (1.2): brightness 80 %, traffic 70 %, house lights 70 %, roads
 between towns by region. Pick "Default" in the presets to get them back.
 
 IF THE SETTINGS WINDOW DOES NOT OPEN
 (seen on one networked visuals PC.) Log.txt shows "LumenGrid: stream:
-settings:" lines that say why; if the window can't show, a plain window
-opens instead. Either way you can use the settings file:
+settings:" and "window:" lines that say why. If the new window cannot
+start, the old settings window opens by itself. Either way you can use the settings file:
   X-Plane 12/Resources/plugins/LumenGrid/LumenGrid_prefs.txt
 Edit it with a text editor (Notepad), save, then choose Plugins >
 LumenGrid > Reload settings file (or bind lumengrid/reload_settings).
@@ -251,5 +258,9 @@ CREDITS
 -------
 Built and optimized by Claude (Anthropic).
 Tested by saantiqz.
-All code is original. No files from X-Plane or other add-ons are copied or
-modified.
+LumenGrid's own code is original. No files from X-Plane or other add-ons are
+copied or modified. The windows also use, with their licences in
+THIRD_PARTY_LICENSES.txt:
+- Dear ImGui by Omar Cornut (MIT)
+- Montserrat font by The Montserrat Project Authors (SIL Open Font License)
+- Lucide icons (ISC, some MIT)

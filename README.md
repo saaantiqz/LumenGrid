@@ -1,8 +1,10 @@
+<img src="assets/icon/lumengrid-app-128.png" width="96" alt="LumenGrid icon">
+
 # LumenGrid
 
 > [!WARNING]
 > **100% vibe coded by Claude.** ✨
-> Every line of LumenGrid (the plugin, the road reader, its own 7-Zip decoder, the tests, even this README)
+> Every line of LumenGrid's own code (the plugin, the road reader, its own 7-Zip decoder, the tests, even this README)
 > was written and optimized by **Claude (Anthropic)**, from plain-English requests and screenshots.
 > No human wrote the code. A human (**saantiqz**) flew it night after night, pointed at what looked wrong
 > and said "fix it". Treat it like any community add-on: it has been tested, but not by a team.
@@ -34,7 +36,7 @@ Features:
 - preloading during X-Plane's loading screen, so flights start fully lit
 - far traffic, lit towns and suburbs, car parks and junction masts
 - motorways and roads between towns dark in Europe, the USA and Canada, as they really are (can be changed)
-- a settings window (Plugins → LumenGrid → Settings and presets): sliders for brightness, distance, lamp colour,
+- a settings window (Plugins → LumenGrid → Settings and presets) with seven pages: brightness, distance, lamp colour,
   traffic, houses and car parks, four quality levels, plus presets you can save, share and import
 - an optional FPS guard that draws less far while your FPS is low
 - far cities made of real lamps on real streets: small streets blend together first, then main roads, then highways
@@ -74,12 +76,17 @@ On Windows the C runtime is linked statically: no redistributables are needed.
 | `src/spike/far_look.*` | which lamps of far streets are drawn, how bright and in which colour |
 | `src/lamps/placer.*` | turns road chains and lamp rules into lamps; regional lamp mix and night policy |
 | `src/scenery/` | scenery pack order, library resolution, DSF and .net readers, own LZMA/7z decoder |
+| `src/spike/windows.inc` | connects the windows to the settings |
+| `src/ui/` | LumenGrid's windows: look, controls, pages, and drawing them in X-Plane |
+| `assets/` | the LumenGrid icon and the Montserrat font |
+| `third_party/` | Dear ImGui and Lucide icons, unchanged, with their licences |
 | `src/common/` | geodesy, logging, PNG writer |
 | `tests/` | host-only tests (no X-Plane needed) |
 | `tools/` | development helpers (deploy, benchmark waiter, toolchain fetcher) |
 | `docs/` | research notes and measurements from development |
 
-All code is original. It reads X-Plane's scenery and library files but never changes anything in the
+LumenGrid's own code is original. Its windows also use Dear ImGui (MIT), Lucide icons (ISC) and the Montserrat font
+(SIL Open Font License): see [third_party/README.md](third_party/README.md). It reads X-Plane's scenery and library files but never changes anything in the
 X-Plane folder, the registry or other programs.
 
 ## License

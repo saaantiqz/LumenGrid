@@ -66,6 +66,8 @@ jobs:
           cp build/plugins/LumenGrid/${{ matrix.name }}/LumenGrid.xpl "$d/${{ matrix.name }}/"
           cp release/README.txt "$d/"
           cp LICENSE "$d/LICENSE.txt"
+          cp release/THIRD_PARTY_LICENSES.txt "$d/"
+          cp -r assets/fonts "$d/fonts"
           echo "Put shared LumenGrid preset files (.txt) here, then press Rescan in the settings window." > "$d/presets/README.txt"
 
       - uses: actions/upload-artifact@v4
