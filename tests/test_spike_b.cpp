@@ -415,6 +415,56 @@ int main(int argc, char** argv) {
             a.x = 3000; a.y = 600; b = a; b.z = 2500;
             CHECK(view_change(a, b) == 0);
         }
+        // Lights drawn in front of the power lines: every lamp stays where it is on screen, but higher than the wires.
+        {
+            for (double h : {900.0, 1514.0, 4000.0, 8250.0, 11400.0})
+                for (double km : {8.0, 12.0, 20.0}) {
+                    if (h > km * 900) continue;
+                    FarView v;
+                    const double ground = std::sqrt(km * km * 1e6 - h * h);
+                    v.x = 0.6 * ground; v.z = -0.8 * ground; v.y = h - ground * ground / (2 * 6371000.0);
+                    std::vector<LodLight> a, p;
+                    far_lights(town, v, a);
+                    v.pull = pull_for(v);
+                    CHECK(v.pull > 0.002f && v.pull <= 0.05f && !pull_outdated(v, v.pull) && pull_outdated(v, 0));
+                    far_lights(town, v, p);
+                    CHECK(a.size() == p.size());
+                    // The camera flies on until the piece is placed again (spike_stream.cpp: 0.0004 rad): still less than a pixel.
+                    for (double moved : {0.0, 0.0004 / v.pull * std::max(6000.0, km * 1000 - 9200)}) {  // from the nearest lamp
+                        const Pos3 cam{v.x + moved, v.y, v.z}, o = pulled_origin({0, 0, 0}, {v.x, v.y, v.z}, v.pull);
+                        double off = 0, lift = 1e9;
+                        for (size_t i = 0; i < std::min(a.size(), p.size()); ++i) {
+                            const double ax = a[i].x - cam.x, ay = a[i].y - cam.y, az = a[i].z - cam.z;
+                            const double qx = o.x + p[i].x - cam.x, qy = o.y + p[i].y - cam.y, qz = o.z + p[i].z - cam.z;
+                            const double cx = ay * qz - az * qy, cy = az * qx - ax * qz, cz = ax * qy - ay * qx;
+                            const double la = std::sqrt(ax * ax + ay * ay + az * az), lp = std::sqrt(qx * qx + qy * qy + qz * qz);
+                            if (la < 6000) continue;  // the edge of this 9 km town that is closer than wires matter
+                            off = std::max(off, std::sqrt(cx * cx + cy * cy + cz * cz) / (la * lp));
+                            lift = std::min(lift, o.y + p[i].y - a[i].y);
+                        }
+                        CHECK(off < (moved > 0 ? 0.0005 : 0.00001));
+                        CHECK(lift > 27);  // wires up to 36 m, lamps at 9 m
+                    }
+                }
+            FarView v;
+            v.y = 1500;
+            v.x = 4000; CHECK(pull_for(v) == 0);   // close by, wires look like wires
+            v.x = 27000; CHECK(pull_for(v) == 0);  // X-Plane draws none there
+            CHECK(!pull_outdated(v, 0));
+        }
+        // What X-Plane's ground light and our glow add up to does not change where the ground light ends.
+        {
+            for (double h : {8200.0, 11400.0}) {
+                for (double d = h + 200; d < 17000; d += 100) {
+                    const float down = (float)(h / d), t = std::clamp(((float)d - 12000) / 3000, 0.0f, 1.0f), xp = 2.5f * down * (1 - t * t * (3 - 2 * t));
+                    const float all = glow(d, down) + xp * 1.56f;  // 1.56: X-Plane lights more lamps than we draw there
+                    const float want = 1 + 3.9f * down;  // what the angle alone makes of it
+                    CHECK(all > 0.95f * want && all < 1.15f * want);
+                }
+            }
+            CHECK(glow(4500, 0.3f) == 1.0f);  // the lights of the nearer pieces have none: no edge between them
+            for (double d = 4500; d < 150000; d *= 1.05) CHECK(glow(d, (float)(1514 / d)) >= 1.0f && glow(d, (float)(1514 / d)) < 2.0f);
+        }
         // Each quality step draws more than the one below.
         size_t n[4];
         for (int q = 0; q < 4; ++q) {

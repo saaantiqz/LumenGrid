@@ -8,6 +8,8 @@
 //             --pose "lat lon alt hdg pitch roll fov" [--size 1920x1080] --out PREFIX
 //             [--q 0..3] [--boost A] [--bright B] [--xp-edge KM] [--no-xp] [--no-lg]
 //             [--radius KM] [--expo K] [--haze KM] [--csv FILE]
+//             [--no-ground] without the light X-Plane's lamps throw on the ground; [--wires FILE] power lines in front of the
+//             lights, one per line: any word, then lat lon lat lon...; [--no-pull] lights not drawn in front of them
 //             [--all] every lamp, whatever the distance; [--alpha MRAD] [--rows N] [--unhaze S] to try other settings
 #include "common/png_write.h"
 #include "look_sim.h"
@@ -57,7 +59,8 @@ struct Tile { int la = 0, lo = 0; std::vector<lamps::RoadLamp> l; std::vector<fl
 
 int main(int argc, char** argv) {
     std::string cache, root = "D:/SteamLibrary/steamapps/common/X-Plane 12", out, csv;
-    bool from_root = false, draw_xp = true, draw_lg = true;
+    bool from_root = false, draw_xp = true, draw_lg = true, ground_light = true, pull = true;
+    std::string wires;
     double alpha = -1, rows = -1, unhaze = 0.6;
     double pose[7] = {}, xp_edge = 21000, radius = 0, expo = 0, haze = 100000, power = 0.55, boost = 0.25, bright = 0.8;
     int W = 1920, H = 1080, q = 2;
@@ -75,6 +78,9 @@ int main(int argc, char** argv) {
         else if (a == "--xp-edge") xp_edge = std::atof(val()) * 1000;
         else if (a == "--no-xp") draw_xp = false;
         else if (a == "--no-lg") draw_lg = false;
+        else if (a == "--no-ground") ground_light = false;
+        else if (a == "--no-pull") pull = false;
+        else if (a == "--wires") wires = val();
         else if (a == "--all") alpha = 0;
         else if (a == "--alpha") alpha = std::atof(val()) / 1000;
         else if (a == "--rows") rows = std::atof(val());
@@ -153,17 +159,51 @@ int main(int argc, char** argv) {
     };
     auto xp_fade = [&](double d) { const double t = std::clamp((xp_edge * 1.01 - d) / (xp_edge * 0.12), 0.0, 1.0); return t * t * (3 - 2 * t); };
     size_t n_view[2] = {};
+    // Power lines: X-Plane draws each wire at least a pixel thick; what is behind it is covered (0: nothing there).
+    std::vector<float> wire((size_t)W * H, 0.0f);
+    if (!wires.empty()) {
+        std::ifstream f(wires);
+        std::string line, word;
+        while (std::getline(f, line)) {
+            std::istringstream is(line);
+            is >> word;
+            std::vector<std::pair<double, double>> pts;
+            for (double la, lo; is >> la >> lo;) pts.push_back({la, lo});
+            for (size_t i = 1; i < pts.size(); ++i)
+                for (double h : {25.8, 30.3, 35.6}) {
+                    double ax, ay, ad, bx, by, bd;
+                    const double gnd = 30.0;  // about right for Los Angeles
+                    const geo::Vec3 a = fr.at(pts[i - 1].first, pts[i - 1].second, gnd + h), b = fr.at(pts[i].first, pts[i].second, gnd + h);
+                    if (!cam.project(a.x, a.y, a.z, ax, ay, ad) || !cam.project(b.x, b.y, b.z, bx, by, bd) || std::min(ad, bd) > 20000) continue;
+                    const double len = std::hypot(bx - ax, by - ay);
+                    if (len > 4000) continue;
+                    for (int k = 0, n = (int)len + 1; k <= n; ++k) {
+                        const double t = (double)k / n;
+                        const int x = (int)(ax + (bx - ax) * t), y = (int)(ay + (by - ay) * t);
+                        if (x < 0 || y < 0 || x >= W || y >= H) continue;
+                        float& w = wire[(size_t)y * W + x];
+                        const float d = (float)(ad * bd / (bd + (ad - bd) * t));
+                        w = w > 0 ? std::min(w, d) : d;
+                    }
+                }
+        }
+    }
     auto draw = [&](int src, const geo::Vec3& p, double cd, const float* c, int road) {
         double sx, sy, d;
         if (!cam.project(p.x, p.y, p.z, sx, sy, d) || sx < 0 || sy < 0 || sx >= W || sy >= H) return;
         ++n_view[src];
         if (cf) std::fprintf(cf, "%d,%.1f,%.1f,%.0f,%.0f,%d,%.2f,%.2f,%.2f\n", src, sx, sy, d, cd, road, c[0], c[1], c[2]);
-        const double A = (src ? K_lg : K_xp * xp_fade(d)) * std::pow(cd / (d * d) / 2.2e-4, power);
+        double A = (src ? K_lg : K_xp * xp_fade(d)) * std::pow(cd / (d * d) / 2.2e-4, power);
+        if (!src && ground_light) {  // on the ground under a lamp: measured on two pictures (docs/07 section 9)
+            const double t = std::clamp((d - 12000.0) / 3000.0, 0.0, 1.0);
+            A += K_lg * std::pow(0.8 * cd / (d * d) / 2.2e-4, power) * 2.5 * std::max(0.0, cam.z - p.z) / d * (1 - t * t * (3 - 2 * t)) * (road <= 1 ? 1.0 : 0.25);
+        }
         double a[3];
         for (int k = 0; k < 3; ++k) a[k] = A * c[k] * haze_t(d, k);
         for (int y = (int)sy - 2; y <= (int)sy + 2; ++y)
             for (int x = (int)sx - 2; x <= (int)sx + 2; ++x) {
                 if (x < 0 || y < 0 || x >= W || y >= H) continue;
+                if (const float wd = wire[(size_t)y * W + x]; wd > 0 && wd < d) continue;
                 const double gx = x + 0.5 - sx, gy = y + 0.5 - sy, w = std::exp(-(gx * gx + gy * gy) / S2);
                 float* o = &img[((size_t)y * W + x) * 3];
                 for (int k = 0; k < 3; ++k) o[k] += (float)(a[k] * w);
@@ -213,15 +253,17 @@ int main(int argc, char** argv) {
                     if (d > vis || d < 1600 || (l.far_only && d < 2500)) continue;
                     in.push_back(spike::lamp_light(l, x, y, z, g_xpl));
                 }
-                if (alpha > 0) spike::far_lights(in, fv, res); else res = in;
+                fv.pull = pull ? spike::pull_for(fv) : 0.0f;
+                if (alpha > 0) spike::far_lights(in, fv, res); else { res = in; fv.pull = 0; }
+                const spike::Pos3 o2 = spike::pulled_origin({O.x, O.y, O.z}, {O.x + cv.x, O.y + cv.y, O.z + cv.z}, fv.pull);
                 held += res.size();
                 for (const auto& l : res) {
-                    const geo::Vec3 q0{O.x + e.x * l.x + u.x * l.y - no.x * l.z, O.y + e.y * l.x + u.y * l.y - no.y * l.z, O.z + e.z * l.x + u.z * l.y - no.z * l.z};
+                    const geo::Vec3 q0{o2.x + e.x * l.x + u.x * l.y - no.x * l.z, o2.y + e.y * l.x + u.y * l.y - no.y * l.z, o2.z + e.z * l.x + u.z * l.y - no.z * l.z};
                     const geo::Vec3 d = q0 - fr.o;
                     const float c[3] = {l.r, l.g, l.b};
                     const size_t v0 = n_view[1];
                     draw(1, {d.dot(fr.e), d.dot(fr.n), d.dot(fr.u)}, l.cd * (float)bright, c, l.road);
-                    const double dd = std::hypot(l.x - fv.x, l.y - fv.y, l.z - fv.z) / 1000;
+                    const double k = 1.0 - fv.pull, dd = std::hypot(l.x / k - fv.x, l.y / k - fv.y, l.z / k - fv.z) / 1000;
                     by_dist[dd < 10 ? 0 : dd < 21 ? 1 : dd < 40 ? 2 : dd < 80 ? 3 : 4] += n_view[1] - v0;
                 }
             }

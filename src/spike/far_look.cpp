@@ -76,15 +76,40 @@ static inline Need street_need(float across, float graze, float c, float rows) {
     const float c2 = std::min(1.0f, c * c), along = std::sqrt(1.0f - c2 + c2 * graze * graze + 0.0025f), between = std::min(1.0f, graze / along);
     return {std::log2(across / along / lamps::kLampStepM), std::log2(rows * across / between), smooth(6.0f, 15.0f, across)};
 }
-struct Seen { float across, graze, sx, sz; double d; };  // sx, sz: direction to the camera on the ground
+struct Seen { float across, graze, down, sx, sz; double d; };  // down: sine of the angle one looks down at; sx, sz: direction to the camera on the ground
 static inline Seen see(double dx, double dy, double dz, float alpha) {
     const double r2 = dx * dx + dz * dz, r = std::sqrt(r2) + 1e-6, d = std::sqrt(r2 + dy * dy) + 1e-6;
-    return {across_m(d, alpha, dy + r2 / (2.0 * kEarthR)), std::max(kMinGraze, (float)(dy / d)), (float)(dx / r), (float)(dz / r), d};
+    const float down = (float)(dy / d);
+    return {across_m(d, alpha, dy + r2 / (2.0 * kEarthR)), std::max(kMinGraze, down), std::max(0.0f, down), (float)(dx / r), (float)(dz / r), d};
 }
 // X-Plane draws every lamp up to about 21 km (from 2,300 m); just past that more streets stay than further out, so the
 // city does not get emptier in one step there.
 static inline float rows_at(double d, float rows) { return rows * (1.0f - 0.4f * smooth(14000.0f, 21000.0f, (float)d) * (1.0f - smooth(24000.0f, 48000.0f, (float)d))); }
 static inline float street_cos(const Seen& s, float th) { return s.sx * std::sin(th) - s.sz * std::cos(th); }
+
+// X-Plane's lamps also light the ground under them. From above, that light is most of what a side street shows, 2.5 x
+// the lamp itself seen straight from above and less the flatter one looks; it fades from 12 km and is gone at 15 km
+// (measured on two pictures from 8 and 11 km up). Seen flat, from 5,000 ft, a side street loses two thirds of its light
+// between 3 and 7 km. Our lamps make up for both, so a city glows the same near and far. 3.9, not 2.5: fewer of ours
+// are drawn there than X-Plane lights. Towards the horizon, where the streets run together, less.
+float glow(double d, float down) {
+    const float dm = (float)d;
+    const float ground = 3.9f * down * smooth(12000.0f, 15000.0f, dm);
+    const float flat = 0.5f * smooth(4600.0f, 8500.0f, dm) * std::max(0.0f, 1.0f - 1.5f * down);
+    return 1.0f + ground + flat * (1.0f - 0.6f * smooth(20000.0f, 60000.0f, dm));
+}
+// By road class: main roads and motorways hardly change where the ground light ends, but have to stay the brighter ones.
+static const float kGlowByRoad[4] = {1.0f, 1.0f, 0.45f, 0.35f};
+constexpr float kDotPower = 0.55f;  // light of a dot on screen: intensity^0.55 (docs/07)
+
+float pull_for(const FarView& v) {
+    const double r2 = v.x * v.x + v.z * v.z, d = std::sqrt(r2 + v.y * v.y), h = v.y + r2 / (2.0 * kEarthR);
+    // All or nothing: it cannot be seen, so there is no need to let it come in slowly (each step would be a new file).
+    return d > 5000.0 && d < 24000.0 && h > 1.0 ? std::min(0.05f, kWireLiftM / (float)h) : 0.0f;
+}
+bool pull_outdated(const FarView& now, float pull) {
+    return pull < 0.5f * pull_for(now);  // wires would show again; too much does no harm and ends with the next file
+}
 
 void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<LodLight>& out) {
     out.clear();
@@ -97,9 +122,8 @@ void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<L
         const float rows = rows_at(s.d, v.rows);
         LodLight q = l;
         float others = 0;  // share of this lamp's light that is really that of streets left out beside it
-        // X-Plane's lamps lie on ours up to where it stops drawing them (~21 km from 2,300 m); from there ours alone keep
-        // their side streets as bright as both were together (X-Plane's look 0.45 x as bright, docs/07).
-        if (l.road <= 1 && l.cls == kClsStreet) q.cd *= 1.0f + 0.45f * smooth(12000.0f, 26000.0f, (float)s.d);
+        if (l.step < 254 && (l.cls == kClsStreet || l.cls == kClsMotorway))  // not car parks: X-Plane has none there
+            q.cd *= std::pow(1.0f + kGlowByRoad[l.road & 3] * (glow(s.d, s.down) - 1.0f), 1.0f / kDotPower);
         // Real lamps: side street 1 : main road 2.2 : motorway 5 (lumens, docs/05). X-Plane's are 1 : 1.3 : 1.9, and ours
         // match those where they take over close by; the real ratio comes in over the distance.
         if (l.cls == kClsStreet || l.cls == kClsMotorway) q.cd *= 1.0f + (kRealByRoad[l.road & 3] - 1.0f) * smooth(6000.0f, 40000.0f, (float)s.d);
@@ -137,6 +161,11 @@ void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<L
         c[2] = std::min(top, c[2] * std::exp(h / 1.05f));
         const float m = std::max({c[0], c[1], c[2], 1e-3f});
         q.r = c[0] / m; q.g = c[1] / m; q.b = c[2] / m;
+        if (v.pull > 0) {  // nearer the camera, so a little less intensity for the same look
+            const float k = 1.0f - v.pull;
+            q.x *= k; q.y *= k; q.z *= k;
+            q.cd *= k * k;
+        }
         out.push_back(q);
     }
 }
@@ -152,7 +181,8 @@ float view_change(const FarView& a, const FarView& b) {
         const float dr = std::max(0.0f, na.r - base) * na.on - std::max(0.0f, nb.r - base) * nb.on;
         sum += std::max(ds * ds, dr * dr);
     }
-    return std::sqrt(sum / 8);
+    const float dg = 0.7f * std::log2(glow(sa.d, sa.down) / glow(sb.d, sb.down));
+    return std::max(std::sqrt(sum / 8), std::fabs(dg));
 }
 
 std::vector<LodLight> piece_lights(const PieceSrc& p) {

@@ -111,7 +111,54 @@ masts 3.5 ×.
 ## 8. Not known without the sim
 
 - Real frame times, and whether a swap is noticeable while flying.
-- How X-Plane decides where its own lamps end at other heights and settings. Ours never depend on it, but where its lamps
-  end much closer, a slight change could show there.
+- How X-Plane decides where its own lamps, and their light on the ground, end at other heights and settings. Section 9
+  has what two flights showed; the glow is set for that.
 
 Pictures: `07-pictures/` (before, preview and new; same view, size and haze).
+
+## 9. The glow line and the dark lines (2026-12-23)
+
+Two things seen in the sim with the first 2.0 build, from three screenshots over Los Angeles. The cameras were worked out
+from the lamps (heights 11,470 m, 8,247 m and 1,514 m; the log says 11,292, 8,228 and 1,526).
+
+**Glow line.** Looking down on the city, streets were bright near the camera and dim past a curved line.
+
+- The line is a circle: the extra light fades from about 12 km and is gone at 14.4–15 km from the camera, in both high views.
+- It is not the edge of our pieces (mapped on the ground: the pieces are squares, the line is not).
+- Only side streets change, main roads and motorways hardly do.
+- It is stronger the steeper one looks: side streets 3.6 x our own light at 64°, 2.4 x at 43°, little at 5,000 ft.
+- That fits the light X-Plane's lamps throw **on the ground**, which ends closer than the lamps themselves (21 km, docs/06).
+  It is concluded from these measurements, not from X-Plane's documentation.
+
+`glow()` in `far_look.cpp` gives side-street lamps that light where it ends (main roads 45 % and motorways 35 % of it, so
+they stay the brighter ones). Light per lamp in the 8 km view, 16 km before = 1:
+
+| km | sim before | model before | model now |
+|---|---|---|---|
+| 12 | 2.9 | 3.2 | 3.4 |
+| 13 | 2.2 | 2.3 | 3.4 |
+| 14 | 1.6 | 1.3 | 3.3 |
+| 15 | 1.1 | 1.0 | 3.0 |
+| 18 | 1.0 | 1.0 | 2.6 |
+| 25 | 0.8 | 0.8 | 1.7 |
+
+At 5,000 ft a side street lost two thirds of its light between 3 and 7 km. Up to 1.5 x the light from 8.5 km on makes up for
+part of it.
+
+**Dark lines.** Long straight dark lines ran through the far streets at 5,000 ft. They lie exactly on X-Plane's power lines
+(simHeaven's "aerials" and the road overlays): it draws their wires at least a pixel thick out to 20 km, and they cover the
+lights behind them. Our own rule leaves no such gaps: with every lamp drawn the picture tool showed none.
+
+Lights 5–24 km away are now drawn a little nearer the camera (`pull_for`), 35 m higher than the lamp and so in front of the
+wires, and that much smaller, so each one stays where it is on screen. Hills still hide them, except for their top 35 m.
+That X-Plane draws its wires before the lights (so that this helps) is likely, but only the sim can show it.
+
+**Cost.** Lights in view and held are the same as before in all three views. Files written again in simulated flights:
+
+| | before | now |
+|---|---|---|
+| 5,000 ft, 130 m/s | 24.7 /s | 25.3 /s |
+| 27,000 ft, 230 m/s | 24.3 /s | 27.0 /s |
+| 37,000 ft, 235 m/s | 18.8 /s | 22.5 /s |
+
+Pieces moved to follow the camera: 300 per second at 5,000 ft, 20–45 higher up. X-Plane's log gives 1 µs for such a call.

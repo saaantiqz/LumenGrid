@@ -107,6 +107,7 @@ inline bool keeps_lamps(int depth, int max_depth) { return depth == max_depth ||
 // same stretch to both: its lamps up close, ours from where they fade.
 constexpr float kXpLampLodM = 750.0f;
 constexpr double kHyst = 0.06;
+constexpr double kPullOffRad = 0.0004;             // lights drawn in front of the power lines: at most this far off on screen
 constexpr double kProbeM = 60000.0;                // tiles this close are measured with terrain probes
 constexpr int kElevN = 256;                        // DSF terrain grid per tile (~400 m)
 constexpr int kMaxInFlight = 6;
@@ -198,6 +199,8 @@ struct Cell {
     int32_t live_pos = -1;   // index in g_live while it has an instance
     uint32_t held_n = 0;     // lights its instance holds
     float seen[3] = {};      // where the camera was (piece frame, metres) when its far band was last written
+    float pull = 0, pull_file = 0;  // spike::pull_for of its loaded far lights, and of the newest file
+    Vec3 put;                // where the camera was (earth frame) when its instance was last placed
 };
 spike::BlockList<Cell> g_cells;
 std::vector<int> g_free_cells;
@@ -831,17 +834,32 @@ int g_pose_budget = 0;  // pose precomputes left this frame  // preload while X-
 size_t g_loads_done = 0, g_unloads = 0, g_writes_done = 0, g_swaps = 0, g_tiles_built = 0, g_unload_cursor = 0;
 double g_probe_ms = 0;
 
-struct LoadRef { int cell; uint32_t gen; int band; uint16_t wg; double t_req; };
+struct LoadRef { int cell; uint32_t gen; int band; uint16_t wg; double t_req; float pull; };
 // Fade-in steps (see tick_fades).
 constexpr int kFadeSteps = 4, kFadeSets = 48;
 constexpr double kFadeS = 1.6;
 XPLMDrawInfoDouble_t cell_pose(const Cell& c);
+Vec3 g_cam_ecef;
+// Where a piece's lights go when they are drawn nearer the camera, in front of the power lines (spike::pull_for).
+XPLMDrawInfoDouble_t pulled(XPLMDrawInfoDouble_t p, float pull) {
+    const spike::Pos3 q = spike::pulled_origin({p.x, p.y, p.z}, {g_cx, g_cy, g_cz}, pull);
+    p.x = q.x; p.y = q.y; p.z = q.z;
+    return p;
+}
+float shown_pull(const Cell& c) { return c.cur == kFarBand ? c.pull : 0.0f; }
+// Places the piece's instance for the camera as it is now, with these effect values.
+void place(Cell& c, const float* fx) {
+    if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
+    const XPLMDrawInfoDouble_t p = pulled(c.pose, shown_pull(c));
+    xp_pos(c.inst, &p, fx);
+    c.put = g_cam_ecef;
+}
 
 // Dissolve: when lights take the place of others (a piece's far lamps chosen again, a big piece handing over to its small
 // ones or back), the new ones come in and the old ones go in the same kFadeSteps steps, a quarter of the lamps at a time.
 // A lamp has the same group in every file, so at any moment it is shown exactly once: lamps in both stay lit, only the
 // difference comes or goes, and never a whole piece at once. All instances of one dissolve change in the same frame.
-struct Ghost { XPLMInstanceRef inst; XPLMDrawInfoDouble_t pose; XPLMObjectRef own; int cell; uint32_t gen, held; };  // own: object to unload with it
+struct Ghost { XPLMInstanceRef inst; XPLMDrawInfoDouble_t pose; XPLMObjectRef own; int cell; uint32_t gen, held; float pull; };  // own: object to unload with it
 struct Dissolve {
     std::vector<Ghost> out;
     std::vector<std::pair<int, uint32_t>> in;  // cell, gen
@@ -858,13 +876,14 @@ bool can_dissolve(const Cell& c) {
 void ghost_out(Dissolve& d, int ci, XPLMObjectRef own) {
     Cell& c = g_cells[ci];
     if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
-    Ghost g{nullptr, c.pose, own, ci, c.gen, c.held_n};
+    Ghost g{nullptr, c.pose, own, ci, c.gen, c.held_n, shown_pull(c)};
     g.inst = inst_take(ci);
     if (!g.inst) { if (own) xp_unload(own); return; }
     g_held += g.held;
     ++c.ghosts;
     const float fx[3] = {spike::kLeaving, g_fx[1], g_fx[2]};
-    xp_pos(g.inst, &g.pose, fx);
+    const XPLMDrawInfoDouble_t p = pulled(g.pose, g.pull);
+    xp_pos(g.inst, &p, fx);
     d.out.push_back(g);
 }
 void dissolve_in(Dissolve& d, int ci) {
@@ -881,9 +900,8 @@ int dissolve_step(Dissolve& d, int s) {
     for (auto [ci, gen] : d.in) {
         Cell& c = g_cells[ci];
         if (c.gen != gen || !c.inst || !c.dissolving) continue;
-        if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
         const float fx[3] = {end ? g_fx[0] : g_fx[0] * s / kFadeSteps, g_fx[1], g_fx[2]};
-        xp_pos(c.inst, &c.pose, fx);
+        place(c, fx);
         c.fade_step = (uint8_t)s;
         if (end) { c.fade_step = 255; c.dissolving = false; c.ver_all = g_ver_all; c.ver_flick = g_ver_flick; }
         ++calls;
@@ -892,7 +910,8 @@ int dissolve_step(Dissolve& d, int s) {
         ++calls;
         if (!end) {
             const float fx[3] = {spike::kLeaving + (float)s / kFadeSteps, g_fx[1], g_fx[2]};
-            xp_pos(g.inst, &g.pose, fx);
+            const XPLMDrawInfoDouble_t p = pulled(g.pose, g.pull);
+            xp_pos(g.inst, &p, fx);
             continue;
         }
         xp_destroy(g.inst);
@@ -1006,7 +1025,7 @@ void take_loaded(XPLMObjectRef obj, LoadRef* r) {
         const int b = r->band;
         if (r->wg != c.wg[b]) {  // finished after a brightness change: only a stand-in until the new file loads
             if (c.obj[b]) xp_unload(obj);
-            else { c.obj[b] = obj; c.stale[b] = true; }
+            else { c.obj[b] = obj; c.stale[b] = true; if (b == kFarBand) c.pull = r->pull; }
         } else {
             if (c.ghosts || c.dissolving) end_dissolves_of(r->cell);
             XPLMObjectRef old = c.obj[b];
@@ -1019,11 +1038,14 @@ void take_loaded(XPLMObjectRef obj, LoadRef* r) {
                         if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
                         const bool dis = can_dissolve(c);
                         float fx[3] = {c.hidden || dis ? 0.0f : c.fade_step <= kFadeSteps ? g_fx[0] * c.fade_step / kFadeSteps : g_fx[0], g_fx[1], g_fx[2]};
-                        xp_pos(ni, &c.pose, fx);
+                        const XPLMDrawInfoDouble_t p = pulled(c.pose, b == kFarBand ? r->pull : 0.0f);
+                        xp_pos(ni, &p, fx);
                         Dissolve d;
                         if (dis) { ghost_out(d, r->cell, old); old = nullptr; }
                         else inst_drop(r->cell);
                         c.inst = ni;
+                        c.put = g_cam_ecef;
+                        if (b == kFarBand) c.pull = r->pull;  // the old one left with its own
                         inst_made(r->cell);
                         if (dis) { dissolve_in(d, r->cell); start_dissolve(std::move(d)); }
                         else if (c.fade_step > kFadeSteps) { c.ver_all = g_ver_all; c.ver_flick = g_ver_flick; }
@@ -1033,6 +1055,7 @@ void take_loaded(XPLMObjectRef obj, LoadRef* r) {
             }
             c.obj[b] = obj;
             c.stale[b] = false;
+            if (b == kFarBand) c.pull = r->pull;
         }
         ++g_loads_done;
     }
@@ -1108,7 +1131,6 @@ int want_band(const Cell& c) {
 }
 
 // The camera in the piece's own frame, with the quality: what decides which of its far lamps are drawn.
-Vec3 g_cam_ecef;
 spike::FarView far_view(const Cell& c) {
     Vec3 e, n, u;
     geo::enu_axes(c.lat, c.lon, e, n, u);
@@ -1136,6 +1158,7 @@ void ensure(int ci, int b) {
         j.src = c.src;
         if (b == kFarBand) {
             j.view = far_view(c);
+            j.view.pull = c.pull_file = spike::pull_for(j.view);
             c.seen[0] = (float)j.view.x; c.seen[1] = (float)j.view.y; c.seen[2] = (float)j.view.z;
         }
         // Within ~4 km: the closest ring belongs to X-Plane's own lamps. X-Plane switches a whole object by the
@@ -1192,7 +1215,7 @@ void far_check(int ci) {
     const spike::FarView now = far_view(c);
     spike::FarView then = now;
     then.x = c.seen[0]; then.y = c.seen[1]; then.z = c.seen[2];
-    if (spike::view_change(then, now) < spike::kViewChange) return;
+    if (spike::view_change(then, now) < spike::kViewChange && !spike::pull_outdated(now, c.pull)) return;
     --g_far_budget;
     c.fstate[kFarBand] = 0;
     c.stale[kFarBand] = true;
@@ -1341,7 +1364,7 @@ void apply(Node& n, bool covered = false, bool hidden = false, Dissolve* dis = n
             c.hidden = hidden;
             if (part) dissolve_in(*dis, n.cell);
             if (fade) { c.fade_t0 = qpc_us(); g_fading.push_back(n.cell); }
-            xp_pos(c.inst, &c.pose, fx);
+            place(c, fx);
             c.ver_all = g_ver_all;
             c.ver_flick = g_ver_flick;
         }
@@ -1405,8 +1428,8 @@ void select_lamps() {
         std::string p = g_rel_gen + c.path + suffix;
         for (auto& ch : p)
             if (ch == '\\') ch = '/';
-        if (g_sync_load) loaded_cb(XPLMLoadObject(p.c_str()), new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us()});
-        else XPLMLoadObjectAsync(p.c_str(), loaded_cb, new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us()});
+        if (g_sync_load) loaded_cb(XPLMLoadObject(p.c_str()), new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us(), c.pull_file});
+        else XPLMLoadObjectAsync(p.c_str(), loaded_cb, new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us(), c.pull_file});
     }
     double t_load = qpc_us();
     step_time(S_LOAD, t_load - t_walk);
@@ -1740,8 +1763,7 @@ void run_reveal() {
             g_dying.push_back(it.cell);
         } else if (c.inst && c.hidden) {
             c.hidden = false;
-            if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
-            xp_pos(c.inst, &c.pose, g_fx);
+            place(c, g_fx);
             c.ver_all = g_ver_all;
             c.ver_flick = g_ver_flick;
         }
@@ -2393,7 +2415,7 @@ void tick_fades() {
         if (step > c.fade_step && sets < kFadeSets && !g_xp_busy) {
             c.fade_step = (uint8_t)step;
             float fx[3] = {g_fx[0] * step / kFadeSteps, g_fx[1], g_fx[2]};
-            xp_pos(c.inst, &c.pose, fx);
+            place(c, fx);
             ++sets;
             if (step == kFadeSteps) { c.fade_step = 255; c.ver_all = g_ver_all; c.ver_flick = g_ver_flick; g_fading[i] = g_fading.back(); g_fading.pop_back(); continue; }
         }
@@ -2414,12 +2436,39 @@ void pace_fx() {
         ++g_fx_clean;
         if (c.cur < 0 || c.fade_step != 255 || c.hidden) continue;  // fading in: tick_fades sets it; hidden: the sweep does
         if (c.ver_all == g_ver_all && (c.ver_flick == g_ver_flick || !c.flick[c.cur])) continue;
-        if (!c.pose_ok) { c.pose = cell_pose(c); c.pose_ok = true; }
-        xp_pos(c.inst, &c.pose, g_fx);
+        place(c, g_fx);
         c.ver_all = g_ver_all;
         c.ver_flick = g_ver_flick;
         ++sets;
     }
+}
+
+// Pieces drawn nearer the camera (spike::pull_for) follow it: each is placed again once it would look about half a pixel
+// off, a few hundred metres of flight. After a jump of the camera all of them, at once.
+size_t g_pull_cursor = 0;
+void tick_pull() {
+    const size_t N = g_live.size();
+    if (N == 0 || g_sync_load) return;
+    const Vec3 cam = g_cam_ecef;
+    static Vec3 last = cam;
+    const Vec3 dj = cam - last;
+    last = cam;
+    const int max_sets = dj.dot(dj) > 300.0 * 300.0 ? 400 : 40;
+    int sets = 0;
+    size_t n = 0;
+    for (; n < N && sets < max_sets && !g_xp_busy; ++n) {
+        Cell& c = g_cells[g_live[(g_pull_cursor + n) % N]];
+        const float pull = shown_pull(c);
+        if (pull <= 0 || !c.inst || c.fade_step != 255 || c.hidden) continue;  // fading in: placed at every step
+        const Vec3 m = cam - c.put;
+        const double off = kPullOffRad / pull * std::max(1000.0, c.near_m);
+        if (m.dot(m) < off * off) continue;
+        place(c, g_fx);
+        c.ver_all = g_ver_all;
+        c.ver_flick = g_ver_flick;
+        ++sets;
+    }
+    g_pull_cursor = (g_pull_cursor + n) % N;
 }
 
 // Share of lamps on from the sun's elevation (or X-Plane's own street-light switch, if it is further along,
@@ -2577,6 +2626,7 @@ float loop_cb(float, float, int, void*) {
         update_night_and_flicker();
         pace_fx();
         tick_fades();
+        tick_pull();
         tick_dissolves();
         b = qpc_us(); step_time(S_FX, b - a);
         a = b;
