@@ -105,6 +105,62 @@ int alt_dim_level(double alt_m, int cur) {
     return l;
 }
 
+void bug_report_lines(const std::string& log, std::vector<std::string>& head, std::vector<std::string>& ours) {
+    static const std::string kOurs = "LumenGrid:";
+    auto starts = [](const std::string& l, const char* p) { return l.rfind(p, 0) == 0; };
+    // X-Plane's own messages: "0:08:46.565 W/TEX: ..." (plugins that copy the time have no "letter/" after it).
+    auto xplane = [](const std::string& l) {
+        size_t i = 0;
+        while (i < l.size() && (std::isdigit((unsigned char)l[i]) || l[i] == ':' || l[i] == '.')) ++i;
+        return i >= 8 && i + 2 < l.size() && l[i] == ' ' && std::isupper((unsigned char)l[i + 1]) && l[i + 2] == '/';
+    };
+    bool top = true;
+    for (size_t pos = 0; pos < log.size();) {
+        size_t e = log.find('\n', pos);
+        if (e == std::string::npos) e = log.size();
+        std::string line = log.substr(pos, e - pos);
+        pos = e + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t at = line.find(kOurs);
+        if (at != std::string::npos || starts(line, "Fetching plugins") || starts(line, "Loaded:") || head.size() >= 60) top = false;
+        if (top) head.push_back(line);
+        else if (at != std::string::npos) ours.push_back(line.substr(at));
+        else if (line.find("LumenGrid") != std::string::npos && (starts(line, "Loaded:") || starts(line, "Unloading plugin") || xplane(line)))
+            ours.push_back(line);
+    }
+}
+
+void hide_folder(std::string& text, std::string folder, const std::string& to) {
+    auto norm = [](char c) { return c == '\\' ? '/' : (char)std::tolower((unsigned char)c); };
+    while (!folder.empty() && (folder.back() == '/' || folder.back() == '\\')) folder.pop_back();
+    if (folder.size() < 4) return;
+    for (char& c : folder) c = norm(c);
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size();) {
+        size_t k = 0;
+        while (k < folder.size() && i + k < text.size() && norm(text[i + k]) == folder[k]) ++k;
+        const char next = i + k < text.size() ? text[i + k] : '\n';
+        // Only the whole folder name: "C:/Users/Sam" is not part of "C:/Users/Samuel".
+        if (k == folder.size() && !std::isalnum((unsigned char)next) && next != '_' && next != '-' && (unsigned char)next < 128) { out += to; i += k; }
+        else out += text[i++];
+    }
+    text.swap(out);
+}
+
+void hide_emails(std::string& text) {
+    auto part = [](char c) { return std::isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-' || c == '+' || c == '%' || (unsigned char)c >= 128; };
+    for (size_t p = text.find('@'); p != std::string::npos; p = text.find('@', p)) {
+        size_t a = p, b = p + 1;
+        while (a > 0 && part(text[a - 1])) --a;
+        while (b < text.size() && part(text[b])) ++b;
+        const size_t dot = text.find('.', p + 1);
+        if (a == p || dot == std::string::npos || dot <= p + 1 || dot + 1 >= b) { ++p; continue; }
+        text.replace(a, b - a, "<email>");
+        p = a + 7;
+    }
+}
+
 bool FpsGuard::update(int target, double fps, double dt, double cur_km) {
     const double before = limit_km;
     if (target <= 0 || !std::isfinite(fps) || fps <= 0) {

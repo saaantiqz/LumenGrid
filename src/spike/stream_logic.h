@@ -169,4 +169,15 @@ int radial_k(double ratio, int cur_k, int kmax);
 int radial_sector(double ang, int cur);
 inline double sector_angle(int s) { return (s + 0.5) * 6.283185307179586 / kRadialSectors; }
 
+// ---- bug report ---------------------------------------------------------------------------------
+// What a bug report takes from Log.txt. Reports are posted in public, so other programs' text stays out, also
+// when one of them left its line unfinished and ours follows on it.
+//   head: the system and graphics card lines at the top (at most 60, ends where X-Plane starts on plugins).
+//   ours: LumenGrid's own messages, from "LumenGrid:" on, and X-Plane's own lines that name LumenGrid.
+void bug_report_lines(const std::string& log, std::vector<std::string>& head, std::vector<std::string>& ours);
+// Replaces every spelling of a folder (either kind of slash, any letter case) by `to`.
+void hide_folder(std::string& text, std::string folder, const std::string& to);
+// Replaces anything that looks like an email address by "<email>".
+void hide_emails(std::string& text);
+
 }  // namespace lg::spike

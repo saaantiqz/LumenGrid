@@ -3450,12 +3450,9 @@ void step_preset(int d) {
 
 // ---- bug report -----------------------------------------------------------------------------------
 // One text file with what a bug report needs: versions, screens, the settings, what LumenGrid is doing, the
-// top of Log.txt (system and graphics card) and every LumenGrid line in it. Folder names of the X-Plane
-// folder and the user's home folder are replaced. Nothing is sent anywhere: the user decides what to share.
-void replace_all(std::string& t, const std::string& from, const std::string& to) {
-    if (from.size() < 4) return;
-    for (size_t p = t.find(from); p != std::string::npos; p = t.find(from, p + to.size())) t.replace(p, from.size(), to);
-}
+// top of Log.txt (system and graphics card) and LumenGrid's own lines in it, never another program's text. The
+// X-Plane folder, the user's home folder and email addresses are replaced. Nothing is sent anywhere: the user
+// decides what to share.
 void make_bug_report() {
     std::string r = "LumenGrid bug report\nPlease read it before you post it. Nothing was sent anywhere.\n\n";
     char b[512];
@@ -3502,24 +3499,17 @@ void make_bug_report() {
     if (text.empty()) r += "\n--- Log.txt could not be read ---\n";
     else {
         std::vector<std::string> head, ours;
-        size_t pos = 0;
-        while (pos < text.size()) {
-            size_t e = text.find('\n', pos);
-            if (e == std::string::npos) e = text.size();
-            std::string line = text.substr(pos, e - pos);
-            pos = e + 1;
-            if (head.size() < 60) head.push_back(line);
-            else if (line.find("LumenGrid") != std::string::npos) ours.push_back(line);
-        }
+        spike::bug_report_lines(text, head, ours);
         r += "\n--- top of Log.txt ---\n";
         for (auto& l : head) r += l + "\n";
         const size_t keep = 1500;
         r += "\n--- LumenGrid lines in Log.txt (" + std::to_string(ours.size()) + (ours.size() > keep ? ", last 1500" : "") + ") ---\n";
         for (size_t i = ours.size() > keep ? ours.size() - keep : 0; i < ours.size(); ++i) r += ours[i] + "\n";
     }
-    replace_all(r, g_xp_root, "<X-Plane folder>/");
+    spike::hide_folder(r, g_xp_root, "<X-Plane folder>");
     for (const char* var : {"USERPROFILE", "HOME"})
-        if (const char* h = std::getenv(var)) replace_all(r, h, "<home>");
+        if (const char* h = std::getenv(var)) spike::hide_folder(r, h, "<home>");
+    spike::hide_emails(r);
     const std::string out = g_dir + "LumenGrid_bug_report.txt";
     if (write_file(out, r)) {
         log("stream: bug report written to %s", out.c_str());

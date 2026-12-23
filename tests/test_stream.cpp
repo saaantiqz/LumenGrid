@@ -152,6 +152,37 @@ int main() {
         CHECK(g.update(0, 30, 1, 100) && g.limit_km == 0);    // switched off: limit gone
         CHECK(guarded_range_km(0, 0) == 0 && guarded_range_km(0, 120) == 120 && guarded_range_km(80, 120) == 80 && guarded_range_km(200, 120) == 120);
     }
+    // --- bug report: only our own lines leave Log.txt, never another program's (seen in a real log: a line of
+    // another add-on left unfinished, with an email field, and ours following on it)
+    {
+        const std::string log =
+            "Log.txt for X-Plane 12.4.4\r\nCPU type: X\r\n\r\nFetching plugins for C:\\Users\\Sam/X-Plane 12/Resources/plugins\n"
+            "Loaded: C:\\Users\\Sam/X-Plane 12/Resources/plugins/Other/win.xpl (other).\n"
+            "Loaded: C:\\Users\\Sam/X-Plane 12/Resources/plugins/LumenGrid/win_x64/LumenGrid.xpl (claude.lumengrid).\n"
+            "Other 15:13 Request email=sam@example.com&pcid=SECRET1LumenGrid: stream: hello\n"
+            "LumenGrid: stream: cache in c:/users/sam/X-Plane 12/x, c:/users/samuel/y\n"
+            "0:08:46.565 E/OBJ: Resources/plugins/LumenGrid/generated/a.obj failed\n"
+            "0:08:46.565 LiveTraffic: token=SECRET2 next to LumenGrid\nOther: SECRET3 about LumenGrid\nOther: SECRET4\n";
+        std::vector<std::string> head, ours;
+        bug_report_lines(log, head, ours);
+        CHECK(head.size() == 3 && head[1] == "CPU type: X");
+        CHECK(ours.size() == 4 && ours[1] == "LumenGrid: stream: hello");
+        std::string r;
+        for (auto* v : {&head, &ours}) for (auto& l : *v) r += l + "\n";
+        CHECK(r.find("SECRET") == std::string::npos && r.find("email") == std::string::npos);
+        hide_folder(r, "C:\\Users\\Sam\\", "<home>");
+        CHECK(r.find("Loaded: <home>/X-Plane 12/") != std::string::npos && r.find("cache in <home>/X-Plane 12/x, c:/users/samuel/y") != std::string::npos);
+        std::string t = "off near EGLL, a.b+c@mail.example.org! x @ y, @me, me@pc";
+        hide_emails(t);
+        CHECK(t == "off near EGLL, <email>! x @ y, @me, me@pc");
+        hide_folder(t, "/", "?");
+        CHECK(t[0] == 'o');  // a root folder is never replaced
+        std::vector<std::string> h2, o2;
+        std::string many;
+        for (int i = 0; i < 80; ++i) many += "line\n";
+        bug_report_lines(many, h2, o2);
+        CHECK(h2.size() == 60 && o2.empty());
+    }
     // --- 1.2 quality: merge strips along the view
     {
         CHECK(quality_spec(3).px == 0 && quality_spec(2).px == 0 && quality_spec(0).px > quality_spec(1).px && quality_spec(1).px > 0);
