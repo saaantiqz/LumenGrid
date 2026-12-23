@@ -122,7 +122,8 @@ Changes apply on their own about a second after you stop moving a slider.
 - FPS guard                pick a frame rate (15-120, all the way left =
                            off). When your FPS stays below it, LumenGrid
                            draws less far (down to 40 km) and grows back
-                           when FPS recovers. Good for VR
+                           step by step while your FPS holds (also with
+                           an FPS cap or vsync). Good for VR
 - Quality                  High (default): as 1.1.1. Medium / Low: far
                            lights that overlap on screen are merged into
                            one, for slower PCs (far cities look a bit

@@ -150,6 +150,30 @@ int main() {
         CHECK(g.limit_km == 0);                               // a bad sample restarts the count
         g.limit_km = 100;
         CHECK(g.update(0, 30, 1, 100) && g.limit_km == 0);    // switched off: limit gone
+        // A frame cap at the target (30 on 30, 60 on 60): "well above" never comes, yet a dip must not shorten the
+        // distance for good.
+        for (int cap : {30, 60}) {
+            FpsGuard k;
+            for (int i = 0; i < 24; ++i) k.update(cap, cap * 0.7, 1, k.limit_km > 0 ? k.limit_km : 300);
+            CHECK(k.limit_km < 80);
+            int s = 0;
+            while (k.limit_km > 0 && s < 3600) { k.update(cap, s % 20 == 0 ? cap - 2 : cap, 1, k.limit_km); ++s; }  // a slow second now and then
+            CHECK(k.limit_km == 0 && s > 60 && s < 1200);
+        }
+        {   // The PC really cannot do more than 100 km: it settles there, never drifts down, and tries ever less often.
+            FpsGuard k;
+            k.limit_km = 100;
+            int ups = 0, late = 0;
+            double lo = 1e9, hi = 0;
+            for (int i = 0; i < 7200; ++i) {
+                const double was = k.limit_km;
+                k.update(30, k.limit_km > 100 ? 25 : 30, 1, k.limit_km);
+                if (k.limit_km > was) { ++ups; if (i >= 3600) ++late; }
+                lo = std::min(lo, k.limit_km);
+                hi = std::max(hi, k.limit_km);
+            }
+            CHECK(lo == 100 && hi == std::floor(100 * 1.15) && ups <= 16 && late <= 7);
+        }
         CHECK(guarded_range_km(0, 0) == 0 && guarded_range_km(0, 120) == 120 && guarded_range_km(80, 120) == 80 && guarded_range_km(200, 120) == 120);
     }
     // --- bug report: only our own lines leave Log.txt, never another program's (seen in a real log: a line of

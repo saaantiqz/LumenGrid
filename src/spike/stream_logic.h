@@ -98,10 +98,17 @@ inline float alt_dim_factor(int level, float amount) { return 1.0f - std::clamp(
 
 // FPS guard: when the frame rate stays under the target, the drawing distance shrinks step by step (to at
 // least kGuardMinKm); when it is well above for a while, it grows back until there is no limit.
+// With a frame cap (or vsync) near the target it can never be well above, so holding the target for a while
+// also grows it, one step as a try: if the frame rate drops again, it goes back to where it was and waits twice
+// as long before the next try (30 s up to 10 min).
 constexpr double kGuardMinKm = 40.0;
+constexpr double kGuardTryS = 30.0, kGuardTryMaxS = 600.0, kGuardUndoS = 120.0, kGuardCalmS = 900.0;
 struct FpsGuard {
     double limit_km = 0;  // 0: no limit
     double low_s = 0, high_s = 0;
+    double hold_s = 0, wait_s = kGuardTryS;  // time at or above the target; how much of it the next try needs
+    double prev_km = 0, up_s = 0;            // distance before the last step up (0: none to undo), time since it
+    double good_s = 0;                       // time since the last step down
     // fps: typical frame rate over the last `dt` seconds; cur_km: distance drawn now. True when the limit changed.
     bool update(int target, double fps, double dt, double cur_km);
 };

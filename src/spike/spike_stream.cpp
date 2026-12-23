@@ -3147,7 +3147,7 @@ void show_settings() {
         slider("Distance (right = horizon)", kRangeMinKm, kRangeHorizon, g_sl_range, g_v_range,
                "How far away LumenGrid draws lights. All the way right goes to the horizon (up to 300 km). Lower it if your FPS drops when flying high.");
         slider("FPS guard (left = off)", 10, 120, g_sl_fps, g_v_fps,
-               "Pick the lowest FPS you are OK with. If you drop below it, LumenGrid draws less far (down to 40 km) until your FPS recovers. Good for VR.");
+               "Pick the lowest FPS you are OK with. If you drop below it, LumenGrid draws less far (down to 40 km), then slowly further again while your FPS holds. Good for VR.");
         slider("Highway traffic", 0, 200, g_sl_traffic, g_v_traffic,
                "Car headlights and taillights on big roads far away. Close up, X-Plane draws its own cars.");
         slider("House lights", 0, 200, g_sl_houses, g_v_houses,

@@ -163,29 +163,43 @@ void hide_emails(std::string& text) {
 
 bool FpsGuard::update(int target, double fps, double dt, double cur_km) {
     const double before = limit_km;
-    if (target <= 0 || !std::isfinite(fps) || fps <= 0) {
-        if (target <= 0) limit_km = 0;
+    if (target <= 0) {
+        *this = FpsGuard{};
+        return before != 0;
+    }
+    if (!std::isfinite(fps) || fps <= 0) {
         low_s = high_s = 0;
-        return limit_km != before;
+        return false;
     }
     if (fps < target - 1.0) {
         high_s = 0;
+        hold_s = std::max(0.0, hold_s - 5 * dt);  // now and then a slow second: not back to the start
         low_s += dt;
-        if (low_s >= 3.0) {  // a few seconds under the target: draw 20 % less far
-            low_s = 0;
-            double from = limit_km > 0 ? limit_km : cur_km;
-            limit_km = std::max(kGuardMinKm, std::floor(from * 0.8));
+        if (low_s >= 3.0) {  // a few seconds under the target
+            low_s = hold_s = good_s = 0;
+            if (prev_km > 0) {  // the last step up was too much: back to where it was
+                limit_km = prev_km;
+                prev_km = 0;
+                wait_s = std::min(kGuardTryMaxS, wait_s * 2);
+            } else {  // draw 20 % less far
+                double from = limit_km > 0 ? limit_km : cur_km;
+                limit_km = std::max(kGuardMinKm, std::floor(from * 0.8));
+            }
         }
-    } else if (fps > target * 1.15 + 2.0) {
-        low_s = 0;
-        high_s += dt;
-        if (high_s >= 15.0 && limit_km > 0) {  // comfortably above for a while: 15 % further again
-            high_s = 0;
-            limit_km = std::floor(limit_km * 1.15);
-            if (limit_km >= kRangeMaxKm) limit_km = 0;
-        }
-    } else {
-        low_s = high_s = 0;
+        return limit_km != before;
+    }
+    low_s = 0;
+    high_s = fps > target * 1.15 + 2.0 ? high_s + dt : 0;
+    hold_s += dt;
+    up_s += dt;
+    good_s += dt;
+    if (up_s >= kGuardUndoS) prev_km = 0;
+    if (good_s >= kGuardCalmS) wait_s = kGuardTryS;
+    if (limit_km > 0 && (high_s >= 15.0 || hold_s >= wait_s)) {  // comfortably above, or holding the target: 15 % further again
+        prev_km = limit_km;
+        up_s = high_s = hold_s = 0;
+        limit_km = std::floor(limit_km * 1.15);
+        if (limit_km >= kRangeMaxKm) limit_km = 0;
     }
     return limit_km != before;
 }
