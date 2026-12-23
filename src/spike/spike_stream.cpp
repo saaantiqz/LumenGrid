@@ -1325,7 +1325,11 @@ struct Been {
     float coarse = 1;    // times FarView::alpha
     bool outside = false;  // someone looks from outside: files for it are wanted soon
     Vec3 mid;
+    bool ahead = false;    // `front`: the place furthest ahead of these kFrontS from now. Far files hold its lamps too, or they
+    Vec3 front;            // would be written again every few seconds as the aircraft gets nearer
 };
+constexpr double kFrontS = 60.0, kFrontMps = 30.0;  // (from this speed on)
+Vec3 g_fly;                // velocity of the aircraft, m/s, over the last second (tick_camera)
 std::deque<Been> g_been(1);       // every set there was: files are written with one of them (Cell::been)
 uint32_t g_been_first = 0;        // the number of g_been.front()
 uint32_t g_view_ver = 1;          // goes up when the camera has moved or the places changed: pieces are looked at again
@@ -1381,6 +1385,11 @@ void tick_been(double now, const Vec3& craft, double craft_alt) {
             for (int i = 0; i < b.n; ++i) fresh &= far_from(p, b.at[i], same);
             if (fresh) b.at[b.n++] = p;
         }
+    if (const double v = g_fly.len(); v > kFrontMps) {
+        b.ahead = true;
+        const Vec3 to = g_fly * kFrontS;
+        b.front = b.round ? craft + to + g_fly * (0.94 * r / v) + craft * (std::max(0.34 * r - agl, -0.34 * r) / craft.len()) : g_cam_ecef + to;
+    }
     // A new set only if a place in it is new, or one is gone.
     const Been& old = g_been.back();
     if (b.round && old.round) {
@@ -1396,18 +1405,20 @@ void tick_been(double now, const Vec3& craft, double craft_alt) {
         }
         return true;
     };
-    if (!b.round && !old.round && covered(b, old) && covered(old, b)) return;
+    const bool front = b.ahead == old.ahead && (!b.ahead || !far_from(b.front, old.front, 0.5 * kFrontS * g_fly.len()));
+    if (!b.round && !old.round && front && covered(b, old) && covered(old, b)) return;
     g_been.push_back(b);
     ++g_view_ver;
     if (g_been.size() > 20000) { g_been.pop_front(); ++g_been_first; }
 }
-void add_been(const Cell& c, spike::FarView& v, const Been& b) {
-    if (b.n == 0) return;
+void add_been(const Cell& c, spike::FarView& v, const Been& b, bool front) {
+    if (b.n == 0 && !(front && b.ahead)) return;
     Vec3 e, n, u;
     geo::enu_axes(c.lat, c.lon, e, n, u);
     const Vec3 O = geo::to_ecef(c.lat, c.lon, c.h);
     for (int i = 0; i < b.n; ++i) { const Vec3 d = b.at[i] - O; v.also[i] = {(float)d.dot(e), (float)d.dot(u), (float)-d.dot(n)}; }
     v.n_also = b.n;
+    if (front && b.ahead && b.n < spike::FarView::kMaxAlso) { const Vec3 d = b.front - O; v.also[v.n_also++] = {(float)d.dot(e), (float)d.dot(u), (float)-d.dot(n)}; }
     v.alpha *= b.coarse;
     v.round = b.round;
     if (b.round) { const Vec3 d = b.mid - O; v.mid = {(float)d.dot(e), (float)d.dot(u), (float)-d.dot(n)}; }
@@ -1426,9 +1437,9 @@ spike::FarView far_view(const Cell& c) {
     v.ground_mid = (float)g_ground_mid;
     return v;
 }
-spike::FarView full_view(const Cell& c) {  // with the places the camera has been
+spike::FarView full_view(const Cell& c, bool front = false) {  // with the places the camera has been, and will be
     spike::FarView v = far_view(c);
-    add_been(c, v, g_been.back());
+    add_been(c, v, g_been.back(), front);
     return v;
 }
 // ---- lean files ----
@@ -1447,7 +1458,7 @@ uint32_t g_lean_ver = 1;               // goes up when the camera moved or zoome
 double g_lean_budget = 0;              // lean files that may be asked for this frame
 double g_cam_dt = 0;                   // seconds since the last frame
 void tick_camera(double now, const Vec3& craft) {
-    static Vec3 cam0, craft0, fly, at;
+    static Vec3 cam0, craft0, at;
     static double t0 = 0;
     const double dt = std::clamp((now - t0) / 1e6, 1e-3, 1.0);
     t0 = now;
@@ -1456,8 +1467,8 @@ void tick_camera(double now, const Vec3& craft) {
     cam0 = g_cam_ecef; craft0 = craft;
     const double k = 1 - std::exp(-dt / 1.0);
     if (v.len() < 2000) g_way = g_way + (v - g_way) * k;
-    if (f.len() < 2000) fly = fly + (f - fly) * k;
-    g_stir = std::max(std::min({v.len(), (v - f).len(), (v - fly).len(), 2000.0}), g_stir * std::exp(-dt / 0.6));
+    if (f.len() < 2000) g_fly = g_fly + (f - g_fly) * k;
+    g_stir = std::max(std::min({v.len(), (v - f).len(), (v - g_fly).len(), 2000.0}), g_stir * std::exp(-dt / 0.6));
     g_cam_up = g_cam_ecef * (1 / std::max(1.0, g_cam_ecef.len()));
     // A headset has finer pixels than its window says; a Mac may report half of its real ones.
     const double fov = std::clamp(dr_fov ? (double)XPLMGetDataf(dr_fov) : 72.5, 2.0, 150.0) * geo::kDeg;
@@ -1701,7 +1712,7 @@ spike::FarView written_view(const Cell& c, const spike::FarView& now) {
     v.alpha = g_qspec.alpha;
     v.x = c.seen[0]; v.y = c.seen[1]; v.z = c.seen[2];
     v.states = c.far_file.states;
-    add_been(c, v, c.been < g_been_first ? Been{} : g_been[c.been - g_been_first]);
+    add_been(c, v, c.been < g_been_first ? Been{} : g_been[c.been - g_been_first], true);
     return v;
 }
 
@@ -1730,7 +1741,7 @@ void ensure(int ci, int b) {
         j.band = b;
         j.src = c.src;
         if (b == kFarBand) {
-            j.view = full_view(c);
+            j.view = full_view(c, true);
             FarFile& f = c.far_file;
             j.view.states = f.states = spike::glow_states(c.near_m, c.near_m + 2 * c.radius, g_ground_mid);
             cell_box(c, j.box);
@@ -1807,7 +1818,7 @@ void far_check(int ci, bool now_due = false) {
         // In reserve in the cockpit: nobody sees it, and the camera cannot get far before it is written again.
         const float most = c.cur == kLeanBand && !g_been.back().outside ? kReserveMore : spike::kViewMore;
         if (ch.more < most && ch.light < spike::kViewLight) {
-            if (ch.less < spike::kViewLess || g_less_budget <= 0 || c.cur == kLeanBand) return;  // (in reserve they cost nothing)
+            if (ch.less < spike::kViewLess || g_less_budget <= 0 || g_stir < 20) return;  // (else a lean file is shown, or nobody sees it)
             --g_less_budget;
             ++g_why[2];
         } else {
@@ -1865,7 +1876,7 @@ void visit(const Node& n, double cx, double cy, double cz) {
     // by tick_views, and the rest every 16th walk of its tile (far tiles are walked every 4th frame, so frame/4 keeps every
     // cell in turn).
     if (g_glow_budget > 0 && ((c.cur == kFarBand && c.far_now.off > 1.2f) || spike::glow_outdated(c.far_now.states, c.near_m, c.near_m + 2 * c.radius, g_ground_mid))) far_check(ci, true);
-    else if (g_far_budget > 0 && !is_far(c.cur) && ((ci + (g_frame >> 2)) & 15) == 0) far_check(ci);
+    else if (g_far_budget > 0 && !is_far(c.cur) && g_been.back().outside && ((ci + (g_frame >> 2)) & 15) == 0) far_check(ci);  // (in the cockpit: when it takes over, up_to_date)
     ensure(ci, c.want);
     if (c.fstate[kLeanBand] == 2 && (!c.obj[kLeanBand] || c.stale[kLeanBand])) ensure(ci, kLeanBand);
     if (c.want > 0 && c.near_m < kBands[c.want - 1].far_m * 1.35) ensure(ci, c.want - 1);  // 1.35: edges move +-15 %
