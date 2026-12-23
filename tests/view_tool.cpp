@@ -4,7 +4,7 @@
 // to the far lights can be judged without X-Plane. Pieces, detail levels, merging and intensities use the plugin's
 // own code; the numbers that live in spike_stream.cpp are repeated here and checked against that file at start.
 // X-Plane's own lamps (which end at --xp-edge) are drawn from the same lamp data plus a freeway file.
-// The brightness model is tuned on a screenshot with LumenGrid off (docs/06). Read-only on the X-Plane folder.
+// The brightness model is measured on screenshots with LumenGrid on and off (docs/07). Read-only on the X-Plane folder.
 //   view_tool --cache DIR | --root XPLANE   lamps from lamp cache files, or placed from the installed scenery
 //             --pose "lat lon alt hdg pitch roll fov" [--size 1920x1080] --out PREFIX
 //             [--q 0..3] [--boost A] [--bright B] [--xp-edge KM] [--fwy FILE] [--no-xp] [--no-lg] [--lg-from KM]
@@ -94,9 +94,9 @@ struct Tile { int la = 0, lo = 0; std::vector<lamps::RoadLamp> l; std::vector<fl
 
 int main(int argc, char** argv) {
     std::string cache, root = "D:/SteamLibrary/steamapps/common/X-Plane 12", fwy, out, csv;
-    bool from_root = false, draw_xp = true, draw_lg = true;
+    bool from_root = false, draw_xp = true, draw_lg = true, all = false;
     double thin = 0, thin_main = 2.2;
-    double pose[7] = {}, xp_edge = 21000, lg_from = 0, radius = 0, expo = 0, haze = 65000, power = 0.55, boost = 0.25, bright = 0.8;
+    double pose[7] = {}, xp_edge = 21000, lg_from = 0, radius = 0, expo = 0, haze = 100000, power = 0.55, boost = 0.25, bright = 0.8;
     int W = 1920, H = 1080, q = 2;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -114,6 +114,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-xp") draw_xp = false;
         else if (a == "--no-lg") draw_lg = false;
         else if (a == "--lg-from") lg_from = std::atof(val()) * 1000;
+        else if (a == "--all") { all = true; thin = 1000; }
         else if (a == "--thin") thin = std::atof(val()) * 1000;
         else if (a == "--thin-main") thin_main = std::atof(val());
         else if (a == "--radius") radius = std::atof(val()) * 1000;
@@ -176,19 +177,26 @@ int main(int argc, char** argv) {
     std::vector<float> img((size_t)W * H * 3, 0.0f);
     FILE* cf = csv.empty() ? nullptr : std::fopen(csv.c_str(), "wb");
     if (cf) std::fprintf(cf, "src,x_px,y_px,dist_m,cd,n,r,g,b,cell_m,depth\n");
-    // Brightness model: X-Plane draws a light of intensity cd at distance d as a small dot about as bright as
-    // (cd/d^2)^0.55 (lights.txt LIGHT_PARAMS decay exponent; screenshot F, field of view 51 degrees, K = 0.42).
-    // In a wide view (100 degrees) dots get smaller than a pixel and fade faster: power 1.3, K = 0.24 (F-off).
-    const double K = expo > 0 ? expo : 0.42, S2 = 2 * 0.62 * 0.62;
-    // Haze reddens with distance (measured on screenshot F: green keeps 88 % and blue 65 % at 23 km, 56 % and 14 % at 150 km).
-    auto haze_t = [&](double d, int k) { return haze <= 0 || k == 0 ? 1.0 : std::exp(-std::pow(d / (haze * (k == 1 ? 4.6 : 1.0)), 0.8)); };
+    // Brightness model, measured lamp by lamp on four screenshots (docs/07): X-Plane draws a light of intensity cd at
+    // distance d as a small dot whose light goes with (cd/d^2)^0.55, more when zoomed in (0.85 power of the zoom).
+    // Haze and terrain take exp(-(d/100 km)^2) of it, a little more of the green and much more of the blue.
+    // X-Plane's own road lamps shine down: from the air they reach us at about a third of that, less in a wide view,
+    // and fade out over the last kilometres before their edge.
+    const double zoom = cam.k / 2016.0, S2 = 2 * 0.52 * 0.52;
+    const double K_lg = (expo > 0 ? expo : 0.78) / (3.14159265 * S2) * std::pow(zoom, 0.85), K_xp = 0.45 * std::pow(zoom, 0.9) * K_lg;
+    auto haze_t = [&](double d, int k) {
+        if (haze <= 0) return 1.0;
+        const double q = d / haze;
+        return std::exp(-q * q - (k == 1 ? q / 2.7 : k == 2 ? q / 1.05 : 0.0));
+    };
+    auto xp_fade = [&](double d) { const double t = std::clamp((xp_edge * 1.01 - d) / (xp_edge * 0.12), 0.0, 1.0); return t * t * (3 - 2 * t); };
     size_t n_view[2] = {};
     auto draw = [&](int src, const geo::Vec3& p, double cd, const float* c, int n, float cell, int depth) {
         double sx, sy, d;
         if (!cam.project(p.x, p.y, p.z, sx, sy, d) || sx < 0 || sy < 0 || sx >= W || sy >= H) return;
         ++n_view[src];
         if (cf) std::fprintf(cf, "%d,%.1f,%.1f,%.0f,%.0f,%d,%.2f,%.2f,%.2f,%.0f,%d\n", src, sx, sy, d, cd, n, c[0], c[1], c[2], cell, depth);
-        const double A = K * std::pow(cd / (d * d) / 2.2e-4, power);
+        const double A = (src ? K_lg : K_xp * xp_fade(d)) * std::pow(cd / (d * d) / 2.2e-4, power);
         double a[3];
         for (int k = 0; k < 3; ++k) a[k] = A * c[k] * haze_t(d, k);
         for (int y = (int)sy - 2; y <= (int)sy + 2; ++y)
@@ -234,12 +242,13 @@ int main(int argc, char** argv) {
         // Shares are chosen per 1/64 degree block in steps of 2^(1/2), as a plugin with blocks would do it.
         auto one = [&](const geo::Vec3& q, double lat, double lon, uint32_t i, int kind, double cd, const float* c) {
             const double d = std::hypot(q.x, q.y, q.z - calt);
-            if (d < (draw_xp ? xp_edge : 0) || d > vis) return;
+            if (d < (all ? 4000.0 : draw_xp ? xp_edge : 0) || d > vis) return;
             const double bla = (std::floor(lat * 64) + 0.5) / 64, blo = (std::floor(lon * 64) + 0.5) / 64;
             const double bd = std::hypot(spike::ground_dist(clat, clon, bla, blo), calt) * band_jitter(bla, blo);
             const double d0 = thin * (kind == scen::LAMP_HIGHWAY ? 5.0 : kind == 1 ? thin_main : 1.0);
             double f = bd <= d0 ? 1.0 : (d0 / bd) * (d0 / bd);
             f = std::pow(2.0, -0.5 * std::ceil(-2.0 * std::log2(f)));
+            if (all) f = 1;
             if (rank(i) >= f) return;
             ++held;
             draw(1, q, cd * std::pow(f, -0.6), c, (int)(1 / f), 0, 0);
@@ -346,9 +355,25 @@ int main(int argc, char** argv) {
     std::printf("\n");
 
     // ---- picture: night background plus lights, filmic-ish curve, display gamma
-    const float bg[3] = {0.0194f, 0.0152f, 0.0103f};
+    // Background: black ground near the aircraft, air glowing in the city's light further out, a sky that gets dark
+    // above the horizon (levels between screenshots E and F, whose exposure differs).
+    const float air[3] = {0.0060f, 0.0036f, 0.0013f}, base[3] = {0.0006f, 0.0005f, 0.0004f};
+    auto background = [&](double x, double y, float bg[3]) {
+        double gx, gy, d;
+        double a = 1;
+        if (cam.ground(x + 0.5, y + 0.5, 0, gx, gy, d)) a = 1.0 - std::exp(-std::pow(d / 32000.0, 1.5));
+        else {
+            const double rx = (x + 0.5 - 0.5 * W) / cam.k, ry = (0.5 * H - y - 0.5) / cam.k;
+            const double up = (cam.f.z + rx * cam.r.z + ry * cam.u.z) / std::sqrt(1 + rx * rx + ry * ry);
+            const double dip = std::sqrt(2.0 * std::max(1.0, calt) / 6371000.0);
+            a = std::exp(-std::max(0.0, up + dip) / 0.10);
+        }
+        for (int c = 0; c < 3; ++c) bg[c] = base[c] + air[c] * (float)(haze > 0 ? a : 0);
+    };
     std::vector<uint8_t> png((size_t)W * H * 4);
     for (size_t i = 0; i < (size_t)W * H; ++i) {
+        float bg[3];
+        background((double)(i % W), (double)(i / W), bg);
         for (int c = 0; c < 3; ++c) {
             const float v = bg[c] + img[i * 3 + c], t = v < 0.5f ? v : 1.0f - 0.5f * std::exp(-(v - 0.5f) / 0.5f);
             png[i * 4 + c] = (uint8_t)std::lround(255.0f * std::pow(std::min(1.0f, t), 1.0f / 2.2f));
