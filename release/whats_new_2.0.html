@@ -35,7 +35,7 @@ blockquote p:last-child{margin:0}
 <div id="bar"><button id="copy" type="button">Copy for the forum</button><span id="said" role="status">Then paste it into the What's new box.</span></div>
 <main>
 <section>
-<p class="c lead">What's new in LumenGrid 2.0</p>
+<p class="lead">What's new in LumenGrid 2.0</p>
 </section>
 <section>
 <h2>Far cities, done again from scratch</h2>
@@ -97,6 +97,8 @@ function clean(node){
     for(const a of [...e.attributes]) if(a.name!=="href") e.removeAttribute(a.name);
     if(centred) e.style.textAlign="center";
   });
+  // The forum shows h2 very large next to its small text, so headings are copied one size smaller.
+  box.querySelectorAll("h2").forEach(e=>{ const h=document.createElement("h3"); h.append(...e.childNodes); e.replaceWith(h); });
   return box.innerHTML.trim();
 }
 const main=document.querySelector("main"), said=document.getElementById("said");
