@@ -5,7 +5,12 @@
 //   test_flight <work folder>                                              a made-up town, limits checked (a ctest)
 //   test_flight <work folder> <X-Plane folder> [LumenGrid_prefs.txt]       Los Angeles from a real installation (only
 //                                                                          read), numbers only
+// The plugin's clock is the test's: the computer's own, or for the parts in kFixed one that only goes on from frame to frame.
+#include "common/platform.h"
+namespace plat { double test_now_us(); }
+#define now_us test_now_us
 #include "../src/spike/spike_stream.cpp"
+#undef now_us
 
 #include <filesystem>
 #include <fstream>
@@ -23,8 +28,14 @@ void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 namespace fs = std::filesystem;
+// Parts whose numbers must be the same on every computer, however fast or busy it is: a fixed clock, and the workers finish what
+// a frame asks for before the next one. The other parts fly in real time: whether the workers keep up is part of what they check.
+constexpr const char* kFixed = "e";
+static bool t_fixed = false;
+static std::atomic<double> t_clock_us{1e9};
 // Nothing outside: no web, no clipboard, no windows of the system.
 namespace plat {
+double test_now_us() { return t_fixed ? t_clock_us.load() : now_us(); }
 bool clipboard_set(const std::string&) { return true; }
 bool clipboard_get(std::string&) { return false; }
 void open_external(const std::string&) {}
@@ -199,6 +210,7 @@ int main(int argc, char** argv) {
     const bool real = argc > 2;
     const char* only = std::getenv("LG_PARTS");  // 0,3,7: only these, in this order, so two halves can fly at the same time
     const bool ridge = only && std::strpbrk(only, "89c");  // these fly over hills
+    t_fixed = only && std::strpbrk(only, kFixed);
     const fs::path root = fs::absolute(argv[1]), plug = root / "Resources/plugins/LumenGrid";
     std::error_code ec;
     if (fs::exists(root) && !fs::exists(root / "made_by_test_flight")) { std::printf("%s is not a folder of this test\n", argv[1]); return 2; }
@@ -242,12 +254,18 @@ int main(int argc, char** argv) {
         check(spike::cache_save(g_cache_dir + spike::cache_file_name(la, lo, key), key, la, lo, t.lamps, t.ground, t.road_km, {}, ridge ? ridges().get() : nullptr), "the town is saved");
     }
 
-    using clk = std::chrono::steady_clock;
-    auto now = [] { return std::chrono::duration<double>(clk::now().time_since_epoch()).count(); };
+    auto now = [] { return plat::test_now_us() / 1e6; };
+    auto settle = [] {  // fixed clock: until the workers have done all of it
+        for (int i = 0;; ++i) {
+            if (flush_jobs()) { std::lock_guard<std::mutex> lk(g_mx); if (g_jobs.empty() && g_jobs_running == 0) return; }
+            if (i < 200) std::this_thread::yield(); else std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    };
     double next = now();
     auto frame = [&](double length) {  // one frame in real time: the workers have as long as in the sim
         const double t = now();
         fake::frame();
+        if (t_fixed) { settle(); t_clock_us = t_clock_us + length * 1e6; return 0.0; }
         const double ms = (now() - t) * 1000;
         next = std::max(next + length, now() - 0.1);
         const double left = next - now();
@@ -279,7 +297,8 @@ int main(int argc, char** argv) {
                 frame(0);
                 ms += (now() - t) * 1000 - (fake::read_ms - r0);
                 news += t_news - n0; news_max = std::max(news_max, t_news - n0);
-                std::this_thread::sleep_for(std::chrono::duration<double>(std::max(0.0, kFrame - (now() - t))));
+                if (t_fixed) t_clock_us = t_clock_us + kFrame * 1e6;
+                else std::this_thread::sleep_for(std::chrono::duration<double>(std::max(0.0, kFrame - (now() - t))));
             }
         };
         auto say = [&](const char* what, double seconds) {
@@ -335,7 +354,11 @@ int main(int argc, char** argv) {
             std::printf("camera swings at %.0f m/s: at most %zu lights on screen, %zu to %zu held, %zu files written, %zu loaded, %zu objects made; %zu when it is still again\n", most, peak, least, held, files, loads, made, after);
             check(files == 0 && loads < 40 && made < 40, "a swinging camera: the lights are fixed, nothing is written or loaded again (0)");
             check(held < held0 * 1.01 && least > held0 * 0.99, "a swinging camera: the same lights are held");
-            check(peak < (most > 1000 ? 115000 : 91000) && held < 640000, "a swinging camera: hardly more lights on screen than one at rest, and in all (92,000 and 73,000; 510,000)");
+            const size_t peak_max = most > 1000 ? 115000 : 91000, held_max = 640000;
+            if (peak >= peak_max || held >= held_max || files || loads >= 40 || made >= 40)
+                std::printf("limits at %.0f m/s: on screen %zu, must be under %zu: %s | held %zu, must be under %zu: %s | files %zu, must be 0 | loaded %zu and made %zu, must be under 40 | a spot is %.4f mrad for a window %d wide\n", most,
+                            peak, peak_max, peak < peak_max ? "fine" : "TOO MANY", held, held_max, held < held_max ? "fine" : "TOO MANY", files, loads, made, g_spot * 1000, dr_win_w ? XPLMGetDatai(dr_win_w) : 0);
+            check(peak < peak_max && held < held_max, "a swinging camera: hardly more lights on screen than one at rest, and in all (92,000 and 73,000; 510,000)");
         }
         if (swings) {  // back into the cockpit, and out again
             // Low, where the city is seen flat and what is too much piles up to a band.
