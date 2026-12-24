@@ -23,6 +23,7 @@ constexpr const char* kSep = "/";
 #endif
 
 double now_us();  // monotonic clock, microseconds
+double screen_scale();  // real pixels for each one a window's size is told in: 2 on a Mac's Retina screen, else 1. Not for every frame
 
 void make_dir(const std::string& dir);  // one level; fine if it exists
 struct DirEntry {

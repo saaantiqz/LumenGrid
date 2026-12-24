@@ -1735,16 +1735,19 @@ void tick_camera(double now, const Vec3& craft) {
     if (g_stir > 20) g_stir_t = now;
     if (g_stir > kRush) g_rush_t = now;
     g_cam_up = g_cam_ecef * (1 / std::max(1.0, g_cam_ecef.len()));
-    // A headset has finer pixels than its window says; a Mac may report half of its real ones.
+    // A headset has finer pixels than its window says; a Mac with a Retina screen may report half of its real ones.
     const double fov = std::clamp(dr_fov ? (double)XPLMGetDataf(dr_fov) : 72.5, 2.0, 150.0) * geo::kDeg;
     const int w = dr_win_w ? XPLMGetDatai(dr_win_w) : 0, h = dr_win_h ? XPLMGetDatai(dr_win_h) : 0;
-#ifdef __APPLE__
-    constexpr double kReal = 2;
-#else
-    constexpr double kReal = 1;
-#endif
+    static int asked_w = -1, asked_h = -1;
+    static double real = 1;
+    if (w != asked_w || h != asked_h) {  // at the start, and when the window changes
+        asked_w = w; asked_h = h;
+        const double was = real;
+        real = plat::screen_scale();
+        if (real != was) log("stream: the screen has %.2f real pixels for each one X-Plane may tell (window %dx%d)", real, w, h);
+    }
     const float spot_px = g_qspec.spot;
-    float spot = (float)(spot_px * 2 * std::tan(fov / 2) / (std::max(w, 1280) * kReal));
+    float spot = (float)(spot_px * 2 * std::tan(fov / 2) / (std::max(w, 1280) * real));
     if (dr_vr && XPLMGetDatai(dr_vr)) spot = std::min(spot, spot_px * 0.00045f);
     if (std::fabs(spot / g_spot - 1) > 0.01f) { g_zoom_t = now; ++g_lean_ver; g_zoom_new = true; }
     else if (g_zoom_new && now - g_zoom_t > 1.1e6) { g_zoom_new = false; ++g_view_ver; }  // (zoomed)

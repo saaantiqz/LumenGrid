@@ -76,6 +76,9 @@ add_library(lg_common STATIC
 )
 target_include_directories(lg_common PUBLIC src)
 target_link_libraries(lg_common PUBLIC xplm lg_core Threads::Threads)
+if(APPLE)
+  target_link_libraries(lg_common PUBLIC "-framework CoreGraphics")  # how many real pixels the screen has
+endif()
 
 # ---- Checkpoint 3 test: lamps on the real roads (path B1, X-Plane photometric lights via XPLMInstance) ----
 add_library(LumenGrid SHARED src/spike/spike_stream.cpp src/ui/xp_window.cpp src/ui/gl_min.cpp)

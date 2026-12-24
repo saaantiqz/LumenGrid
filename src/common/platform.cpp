@@ -27,6 +27,8 @@ double now_us() {
     return (double)t.QuadPart * 1e6 / (double)f.QuadPart;
 }
 
+double screen_scale() { return 1; }
+
 void make_dir(const std::string& dir) { CreateDirectoryA(dir.c_str(), nullptr); }
 std::vector<DirEntry> list_dir(const std::string& dir) {
     std::vector<DirEntry> out;
@@ -192,6 +194,7 @@ std::string https_get(const char* host, const char* path, const char* user_agent
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <CoreGraphics/CoreGraphics.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <sys/qos.h>
@@ -209,6 +212,25 @@ double now_us() {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3;
 }
+
+#if defined(__APPLE__) && !defined(LG_TEST_SYSTEM)  // (the tests bring their own screen: one real pixel for each)
+// The finest screen that is on: which one X-Plane's window is on can change, and too many lamps look the same, too few do not.
+double screen_scale() {
+    CGDirectDisplayID ids[16];
+    uint32_t n = 0;
+    double most = 0;
+    if (CGGetActiveDisplayList(16, ids, &n) == kCGErrorSuccess)
+        for (uint32_t i = 0; i < n; ++i)
+            if (CGDisplayModeRef m = CGDisplayCopyDisplayMode(ids[i])) {
+                const double told = (double)CGDisplayModeGetWidth(m), real = (double)CGDisplayModeGetPixelWidth(m);
+                if (told > 0 && real / told > most) most = real / told;
+                CGDisplayModeRelease(m);
+            }
+    return most >= 1 ? most : 2;  // it does not say: as for a Retina screen
+}
+#else
+double screen_scale() { return 1; }
+#endif
 
 void make_dir(const std::string& dir) {
     std::string d = dir;
