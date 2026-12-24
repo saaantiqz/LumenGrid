@@ -230,3 +230,20 @@ Other cities, High, 5,000 m, against the locked look [C]: Paris 238,536 lights o
 loading for the first time.
 
 Tried and dropped: fewer hidden copies (1 to 3 % fewer, not worth a wrong glow). Guard: `flight_g`.
+
+### The white band at the horizon (2026-12-23, evening)
+**What was wrong** [C, from the user's picture at 407 m in the cockpit]. The lights for all around an outside view were kept for 3 minutes after going back into
+the cockpit, and even the files made for the cockpit had the lamps wanted from the other places, up to 14 km high. Seen flat, those extra streets pile up: twice the
+lamps between 10 and 40 km. **Now** a camera that is back at the aircraft (within 400 m for 1.5 s) gets files for its own place alone. The far files for outside
+stay loaded, so going out again writes none of them.
+
+| Cockpit, High, against the locked look [C] | before | now |
+|---|---|---|
+| 440 m, just after an outside view: light, 95 % of blocks up to | +11 %, +40 levels | -0.8 %, 0 |
+| the same: lights on screen (locked 122,268) | 138,971 | 64,460 |
+| 1,500 m: light, lights on screen | +3.9 %, 133,727 | -8.1 %, 89,723 |
+| 4,000 m | +6.3 %, 148,419 | -3.4 %, 116,390 |
+| 10,000 m | +13.6 %, 135,032 | -0.5 %, 99,448 |
+
+The change takes between 5 and 17 s after going back in. Not changed: an outside camera that is low and more than 400 m from the aircraft has the band of the locked look.
+Guard: `flight_e` fails if a cockpit file has lamps for other places.
