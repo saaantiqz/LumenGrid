@@ -1,65 +1,177 @@
-<!DOCTYPE html><html><head><meta charset="utf-8"><title>LumenGrid forum post</title></head>
-<body style="font-family:sans-serif;max-width:900px;margin:40px auto">
-<h1 style="text-align:center">🌃 LumenGrid</h1>
-<p style="text-align:center"><em>Street lights for every city in X-Plane 12, from up close to the horizon.</em></p>
-<blockquote><p>⚠️ <strong>100% VIBE CODED BY CLAUDE</strong><br>Every single line was written and optimized by <strong>Claude (Anthropic)</strong>, from plain-English requests and screenshots. No human wrote the code. I flew it night after night, pointed at what looked wrong, and said <em>"fix it"</em>. — saantiqz</p></blockquote>
-<blockquote><h2>⭐ Recommended: use with Bay's Lighting Mod v2</h2><p><em>(if you want the look in the screenshots)</em></p><p>LumenGrid adds the street lights; <strong>Bay's Lighting Mod v2</strong> sets how every light in X-Plane looks. Together they give the most realistic night I've tested. LumenGrid also works on its own and with other lighting mods. Bay's mod is a separate add-on by its own author.</p><p><strong>Optional:</strong> YALP (paid add-on) for extra glow around the lights.</p></blockquote>
-<p style="text-align:center"><strong>Latest: 2.0</strong> · far cities made of real streets, lights that stay put when you move the camera, a new settings window</p>
-<hr>
-<h2>✨ Why</h2>
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LumenGrid forum post</title>
+<style>
+@font-face{font-family:Montserrat;font-weight:400;src:url(../assets/fonts/Montserrat-Regular.ttf)}
+@font-face{font-family:Montserrat;font-weight:500;src:url(../assets/fonts/Montserrat-Medium.ttf)}
+@font-face{font-family:Montserrat;font-weight:600;src:url(../assets/fonts/Montserrat-SemiBold.ttf)}
+@font-face{font-family:Montserrat;font-weight:700;src:url(../assets/fonts/Montserrat-Bold.ttf)}
+*{box-sizing:border-box}
+html{background:#191918}
+body{margin:0;color:#d9cdbf;font:500 16px/1.65 Montserrat,"Segoe UI",sans-serif;background:radial-gradient(1100px 620px at 50% 330px,rgba(150,92,30,.42),transparent 70%),radial-gradient(1000px 700px at 50% 100%,rgba(150,92,30,.38),transparent 70%),#191918}
+main{max-width:980px;margin:0 auto;padding:24px 24px 72px}
+img{display:block;width:100%;height:auto;border-radius:16px;margin:0 0 28px;box-shadow:0 0 0 1px rgba(246,176,75,.22),0 18px 50px rgba(0,0,0,.45)}
+h2{margin:0 0 14px;font-size:30px;line-height:1.2;font-weight:600;letter-spacing:-.01em;background:linear-gradient(90deg,#f3efe9,#f0cf98 420px);-webkit-background-clip:text;background-clip:text;color:transparent}
+section{margin:0 0 56px}
+p{margin:0 0 14px}
+.c{text-align:center}
+.lead{font-size:21px;line-height:1.5;color:#efd9bd;margin:4px 0 28px}
+ul,ol{margin:0 0 14px;padding:0;list-style:none}
+li{position:relative;margin:0;padding:11px 0 11px 26px;border-top:1px solid rgba(240,207,152,.12)}
+li:first-child{border-top:0}
+ul>li:before{content:"";position:absolute;left:4px;top:20px;width:8px;height:8px;border-radius:50%;background:#f6b04b}
+ol{counter-reset:n}ol>li{counter-increment:n}ol>li:before{content:counter(n);position:absolute;left:2px;color:#f6b04b;font-weight:700}
+strong{color:#f6eee3;font-weight:600}
+a{color:#f6b04b}
+code{font:14px/1.5 Consolas,Menlo,monospace;color:#f3d9b0;background:rgba(0,0,0,.35);border-radius:6px;padding:2px 6px;overflow-wrap:anywhere}
+blockquote{margin:0 0 16px;padding:18px 22px;border-radius:14px;background:rgba(255,255,255,.045);border:1px solid rgba(246,176,75,.25)}
+blockquote p:last-child{margin:0}
+.small{font-size:13.5px;color:#a99c8d}
+#bar{position:sticky;top:0;z-index:2;display:flex;gap:16px;align-items:center;justify-content:center;flex-wrap:wrap;padding:12px 20px;background:rgba(18,18,17,.94);border-bottom:1px solid rgba(246,176,75,.25);font-size:14px}
+#bar button{font:600 14px Montserrat,sans-serif;color:#221a10;background:#f6b04b;border:0;border-radius:9px;padding:10px 18px;cursor:pointer}
+#bar button:hover{background:#ffc267}
+#bar button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+@media(max-width:600px){main{padding:16px 14px 48px}h2{font-size:25px}.lead{font-size:18px}img{border-radius:10px}}
+</style></head>
+<body>
+<div id="bar"><button id="copy" type="button">Copy for the forum</button><span id="said" role="status">Then paste it into the file page's description.</span></div>
+<main>
+<section>
+<p class="c"><img src="../docs/2.0-pictures/banner.jpg" alt="LumenGrid: street lights to the horizon"></p>
+<p class="c lead">Street lights for every city in X-Plane 12, from up close to the horizon.</p>
+<p class="c"><strong>New in 2.0</strong> · far cities made of real streets, lights that stay put when you move the camera, and a new settings window</p>
+<blockquote><p><strong>100% vibe coded by Claude.</strong> Every single line was written and optimized by Claude (Anthropic), from plain-English requests and screenshots. No human wrote the code. I flew it night after night, pointed at what looked wrong, and said <em>"fix it"</em>. - saantiqz</p></blockquote>
+</section>
+<section>
+<p class="c"><img src="../docs/2.0-pictures/horizon.jpg" alt="Street lights to the horizon: an airliner over a lit city at night"></p>
+<h2>Why</h2>
 <p>At night, X-Plane only lights the streets right around you. Look out the window on approach and the city just… stops. A small glowing patch, then darkness.</p>
 <p><strong>LumenGrid lights the rest.</strong> It follows the real roads in the scenery you already have and fills every city with street lights, all the way to the horizon. Up close, X-Plane's own lamps stay, glow and all. LumenGrid quietly takes over where they fade.</p>
-<hr>
-<h2>💡 Features</h2>
+<p class="c"><img src="../docs/2.0-pictures/off-and-on.jpg" alt="The same city, with LumenGrid off and on"></p>
+</section>
+<section>
+<p class="c"><img src="../docs/2.0-pictures/freeways.jpg" alt="Follow a freeway across the city"></p>
+<h2>Real streets, real traffic</h2>
 <ul>
 <li><strong>To the horizon</strong> · every city, worldwide, no extra downloads</li>
+<li><strong>Real streets</strong> · every far light is a lamp on a real road, and you can follow highways without a break</li>
 <li><strong>Seamless</strong> · X-Plane's own lamps stay up close, LumenGrid takes over further out</li>
 <li><strong>Highway traffic</strong> · streams of headlights and red tail lights on motorways and main roads</li>
-<li><strong>Towns come alive</strong> · suburbs and villages light up even on roads X-Plane leaves dark, with house light in between; the countryside stays dark</li>
-<li><strong>Dark countryside</strong> · in Europe, the USA and Canada, motorways and roads between towns stay dark, so you see lit towns and black countryside; interchanges stay lit (changeable)</li>
 <li><strong>Car parks and junctions</strong> · roadside floodlights, 40 m high masts at motorway junctions, corner lamps where main roads meet</li>
+</ul>
+</section>
+<section>
+<p class="c"><img src="../docs/2.0-pictures/colours.jpg" alt="White LED and orange sodium street lights"></p>
+<h2>The right colours</h2>
+<ul>
+<li><strong>Set for each country</strong> · the real orange sodium / white LED mix of each country and big city, from published data</li>
+<li><strong>Or choose your own</strong> · one slider from all sodium to all LED</li>
 <li><strong>Old towns</strong> · warm heritage lanterns in about 40 historic centres (Paris, Rome, Prague, Amsterdam, Boston...)</li>
 <li><strong>Japan</strong> · its typical dim, close-spaced security lights on small streets</li>
-<li><strong>Real colours</strong> · the orange sodium / white LED mix of each country and big city, from published data, plus a slider from all sodium to all LED</li>
-<li><strong>Alive at night</strong> · lamps warm up at dusk; late at night traffic thins out, whole districts switch off or dim where towns really do that (big cities stay lit), a few lamps flicker or are burned out</li>
-<li><strong>Your settings</strong> · sliders for brightness and dot size, distance, traffic, house lights and car parks; changes apply on their own</li>
-<li><strong>Presets</strong> · built-in ones (VR, all sodium, all LED...), save your own, share them as a file or by copy and paste</li>
-<li><strong>Info icons</strong> · hover the (i) next to any setting for a plain explanation</li>
-<li><strong>Fade near the ground</strong> · optional, so runway lights stand out on final</li>
-<li><strong>Ready when you are</strong> · lamps load during the loading screen and far areas are prepared ahead, nothing pops in</li>
-<li><strong>Light on performance</strong> · lamps that fall on the same pixels are drawn once, heavy work runs on background threads, nothing drawn by day, a lamp cache that loads areas again about 10x faster, a Quality setting, and an optional FPS guard that pulls the distance in when your FPS drops</li>
-<li><strong>Plays nice</strong> · ground lights only, works with Bay's, YALP, ToLiss Photon and friends</li>
+</ul>
+</section>
+<section>
+<p class="c"><img src="../docs/2.0-pictures/window-seat.jpg" alt="Take the window seat: city lights to the horizon"></p>
+<h2>Alive at night</h2>
+<ul>
+<li><strong>Towns come alive</strong> · suburbs and villages light up even on roads X-Plane leaves dark, with house light in between</li>
+<li><strong>Dark countryside</strong> · in Europe, the USA and Canada, motorways and roads between towns stay dark, as they really are; interchanges stay lit (changeable)</li>
+<li><strong>Dusk</strong> · lamps warm up a few at a time</li>
+<li><strong>Late at night</strong> · traffic thins out, and whole districts switch off or dim where towns really do that; big cities stay lit</li>
+<li><strong>Little flaws</strong> · a few lamps flicker or are burned out</li>
+</ul>
+</section>
+<section>
+<p class="c"><img src="../docs/2.0-pictures/cockpit.jpg" alt="Night approaches worth looking at: the city from the cockpit"></p>
+<h2>Made for flying</h2>
+<ul>
+<li><strong>Runways stay clear</strong> · no street lights on airport ground, and an optional fade near the ground so runway lights stand out on final</li>
+<li><strong>Lights stay put</strong> · moving an outside camera no longer reloads the city</li>
+<li><strong>Easier on your PC</strong> · lamps that fall on the same pixels are drawn once, heavy work runs in the background, and nothing is drawn by day</li>
+<li><strong>FPS guard</strong> · optional: pulls the distance in when your FPS drops</li>
+<li><strong>Loads ahead</strong> · lamps load during the loading screen, and areas you have flown before load about 10x faster</li>
+<li><strong>Plays nice</strong> · works with Bay's, YALP, ToLiss Photon and friends</li>
 <li><strong>Hands off</strong> · never touches X-Plane's files, the registry or Windows</li>
 </ul>
-<hr>
-<h2>🛠️ Install</h2>
+</section>
+<section>
+<p class="c"><img src="../docs/2.0-pictures/settings.jpg" alt="The new settings window"></p>
+<h2>A new settings window</h2>
+<ul>
+<li><strong>Seven pages</strong> · brightness, colour, performance, regions, night and more, each with a plain explanation</li>
+<li><strong>Four quality levels</strong> · from Low to Ultra</li>
+<li><strong>Presets</strong> · built-in ones (VR, all sodium, all LED...), or save and share your own</li>
+<li><strong>Live progress</strong> · see how many areas are loaded and how many lights are shown</li>
+</ul>
+<p>Find it under <strong>Plugins → LumenGrid → Settings and presets</strong>. You can also bind <code>lumengrid/toggle</code>, <code>lumengrid/settings</code> or <code>lumengrid/fade_low_toggle</code> to a key or button in Settings → Keyboard.</p>
+<p><strong>Sharing presets:</strong> a saved preset is a file in <code>LumenGrid/presets/</code>. To import one, drop it in that folder and press Rescan, or use Copy / Paste settings to share it as text.</p>
+</section>
+<section>
+<h2>Install</h2>
 <ol>
 <li>Download the zip for your system: <code>LumenGrid-2.0.zip</code> (Windows), <code>LumenGrid-2.0-mac.zip</code> or <code>LumenGrid-2.0-linux.zip</code></li>
-<li>Copy the <code>LumenGrid</code> folder into <code>X-Plane 12/Resources/plugins/</code> (updating? copy it over the old one, on a Mac choose Merge; your settings and presets are kept)</li>
+<li>Copy the <code>LumenGrid</code> folder into <code>X-Plane 12/Resources/plugins/</code></li>
 <li>Start X-Plane</li>
-<li>Wait for night ✈️</li>
+<li>Wait for night</li>
 </ol>
-<p>Find it under <strong>Plugins → LumenGrid</strong>: lamps on/off, <strong>Settings and presets</strong>, bug report, check for updates, About.<br>Bind <code>lumengrid/toggle</code>, <code>lumengrid/settings</code> or <code>lumengrid/fade_low_toggle</code> to a key or button in Settings → Keyboard.<br><em>The first load in a new area takes a moment longer. If Windows says "Not responding", just wait.</em><br><strong>Mac:</strong> if macOS blocks the plugin, run <code>xattr -dr com.apple.quarantine "X-Plane 12/Resources/plugins/LumenGrid"</code> in Terminal.</p>
-<p><strong>⏳ Give it time to load.</strong> Lights are built in the background, nearest first. After a settings change, brightness updates in a few seconds. Changing traffic, houses or roads places the lamps again, which can take up to a minute over a big city. The sim stays usable meanwhile.</p>
-<p><strong>Sharing presets:</strong> "Save current as preset" makes a file in <code>LumenGrid\presets\</code> you can share. To import one, drop the file in that folder and press Rescan, or use Copy / Paste settings to share them as text.</p>
-<hr>
-<h2>📋 Requirements</h2>
-<p><strong>X-Plane 12</strong> · <strong>Windows 10/11 64-bit</strong>, <strong>macOS 12+</strong> (Apple Silicon and Intel) or <strong>Linux 64-bit</strong> · nothing else to install</p>
-<hr>
-<h2>🔍 Good to know</h2>
+<p><strong>Updating?</strong> Copy it over the old folder. Your settings and presets stay. On a Mac, choose Merge: Replace deletes them.</p>
+<p><strong>Mac:</strong> if macOS blocks the plugin, run <code>xattr -dr com.apple.quarantine &quot;X-Plane 12/Resources/plugins/LumenGrid&quot;</code> in Terminal.</p>
+<p><strong>Give it time to load.</strong> Lights are built in the background, nearest first, and the first load in a new area takes longer. If Windows says "Not responding", just wait. Changing traffic, houses or roads places the lamps again, which can take up to a minute over a big city.</p>
+<p><strong>You need:</strong> X-Plane 12 on Windows 10/11, macOS 12 or newer (Apple Silicon and Intel) or Linux, 64-bit. Nothing else to install.</p>
+</section>
+<section>
+<h2>Recommended: Bay's Lighting Mod v2</h2>
+<p>LumenGrid adds the street lights; <strong>Bay's Lighting Mod v2</strong> sets how every light in X-Plane looks. Together they give the most realistic night I've tested. It's a separate add-on by its own author. <strong>Optional:</strong> YALP (paid add-on) for extra glow around the lights.</p>
+<p>The pictures show LumenGrid with both, so it may look different on your PC. LumenGrid also works on its own and with other lighting mods.</p>
+</section>
+<section>
+<h2>Good to know</h2>
 <ul>
+<li><strong>Mac, Linux and VR</strong> are not tested in the sim yet. Please report how they run.</li>
 <li>X-Plane places lamps with some randomness, so far lights follow the right roads, not every exact pole.</li>
 <li>At cruise you see hundreds of kilometres of lamps, which costs more frame time than on approach.</li>
 <li>Colours follow regional averages, so a single street may differ from real life.</li>
-<li>No sky glow or light on clouds, ground lights only.</li>
-<li>The lamp cache lives in <code>LumenGrid/cache</code> and uses up to 1.5 GB of disk (oldest areas removed first). Delete the folder any time; it rebuilds itself.</li>
-<li>The update check only asks GitHub for the latest version number. Nothing about you is sent, and it can be turned off in Settings.</li>
-<li>Mac, Linux and VR are not tested in the sim yet. Please report how they run.</li>
+<li>Ground lights only: no sky glow or light on clouds.</li>
+<li>The lamp cache lives in <code>LumenGrid/cache</code> and uses up to 1.5 GB of disk. Delete the folder any time; it rebuilds itself.</li>
+<li>The update check only asks GitHub for the latest version number. Nothing about you is sent, and you can turn it off.</li>
 </ul>
-<hr>
-<h2>🐞 Problems?</h2>
-<p>Post below with your <code>Log.txt</code> (in the X-Plane 12 folder) and where you were flying.</p>
-<hr>
-<p style="text-align:center"><strong>Free &amp; open source · GPL v3</strong><br>🔗 <a href="https://github.com/saaantiqz/LumenGrid">github.com/saaantiqz/LumenGrid</a></p>
-<p style="text-align:center"><em>Built and optimized by Claude (Anthropic) · Tested by saantiqz</em><br><sub>X-Plane by Laminar Research. Contains no X-Plane files.</sub></p>
+<p><strong>Problems?</strong> Post below with your <code>Log.txt</code> (in the X-Plane 12 folder) and where you were flying.</p>
+</section>
+<section>
+<p class="c"><img src="../docs/2.0-pictures/free.jpg" alt="Free and open source, never changes X-Plane files"></p>
+<p class="c"><strong>Free and open source · GPL v3</strong><br><a href="https://github.com/saaantiqz/LumenGrid">github.com/saaantiqz/LumenGrid</a></p>
+<p class="c small">Built and optimized by Claude (Anthropic) · Tested by saantiqz<br>X-Plane by Laminar Research. Contains no X-Plane files.</p>
+</section>
+</main>
+<script>
+// Copies the text without this page's dark colours (they would be unreadable in the forum's editor), with the pictures from GitHub.
+const RAW="https://raw.githubusercontent.com/saaantiqz/LumenGrid/main/docs/2.0-pictures/";
+function clean(node){
+  const box=document.createElement("div"); box.append(node);
+  box.querySelectorAll("section,main").forEach(e=>e.replaceWith(...e.childNodes));
+  box.querySelectorAll("*").forEach(e=>{
+    const centred=e.classList.contains("c");
+    for(const a of [...e.attributes]) if(!["href","src","alt"].includes(a.name)) e.removeAttribute(a.name);
+    if(centred) e.style.textAlign="center";
+    if(e.tagName==="IMG") e.src=RAW+e.getAttribute("src").split("/").pop();
+  });
+  return box.innerHTML.trim();
+}
+const main=document.querySelector("main"), said=document.getElementById("said");
+let all=false;
+document.addEventListener("copy",e=>{
+  const s=getSelection();
+  if(!all&&(!s.rangeCount||s.isCollapsed)) return;
+  let part;
+  if(all) part=main.cloneNode(true); else { part=document.createDocumentFragment(); part.append(s.getRangeAt(0).cloneContents()); part.querySelector&&part.querySelector("#bar")?.remove(); part.querySelectorAll("script,style").forEach(x=>x.remove()); }
+  e.clipboardData.setData("text/html",clean(part));
+  e.clipboardData.setData("text/plain",all?main.innerText:s.toString());
+  e.preventDefault();
+});
+document.getElementById("copy").addEventListener("click",()=>{
+  all=true; let ok=false;
+  try{ ok=document.execCommand("copy"); }catch(x){}
+  all=false;
+  said.textContent=ok?"Copied. Paste it into the forum editor.":"That did not work. Press Ctrl+A, then Ctrl+C.";
+});
+</script>
 </body></html>

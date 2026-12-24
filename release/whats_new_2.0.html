@@ -1,7 +1,47 @@
-<!DOCTYPE html><html><head><meta charset="utf-8"><title>LumenGrid 2.0 - What's new</title></head>
-<body style="font-family:sans-serif;max-width:900px;margin:40px auto">
-<h2>LumenGrid 2.0</h2>
-<p><strong>🌃 Far cities, done again from scratch</strong></p>
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LumenGrid 2.0 - What's new</title>
+<style>
+@font-face{font-family:Montserrat;font-weight:400;src:url(../assets/fonts/Montserrat-Regular.ttf)}
+@font-face{font-family:Montserrat;font-weight:500;src:url(../assets/fonts/Montserrat-Medium.ttf)}
+@font-face{font-family:Montserrat;font-weight:600;src:url(../assets/fonts/Montserrat-SemiBold.ttf)}
+@font-face{font-family:Montserrat;font-weight:700;src:url(../assets/fonts/Montserrat-Bold.ttf)}
+*{box-sizing:border-box}
+html{background:#191918}
+body{margin:0;color:#d9cdbf;font:500 16px/1.65 Montserrat,"Segoe UI",sans-serif;background:radial-gradient(1100px 620px at 50% 330px,rgba(150,92,30,.42),transparent 70%),radial-gradient(1000px 700px at 50% 100%,rgba(150,92,30,.38),transparent 70%),#191918}
+main{max-width:980px;margin:0 auto;padding:24px 24px 72px}
+img{display:block;width:100%;height:auto;border-radius:16px;margin:0 0 28px;box-shadow:0 0 0 1px rgba(246,176,75,.22),0 18px 50px rgba(0,0,0,.45)}
+h2{margin:0 0 14px;font-size:30px;line-height:1.2;font-weight:600;letter-spacing:-.01em;background:linear-gradient(90deg,#f3efe9,#f0cf98 420px);-webkit-background-clip:text;background-clip:text;color:transparent}
+section{margin:0 0 56px}
+p{margin:0 0 14px}
+.c{text-align:center}
+.lead{font-size:21px;line-height:1.5;color:#efd9bd;margin:4px 0 28px}
+ul,ol{margin:0 0 14px;padding:0;list-style:none}
+li{position:relative;margin:0;padding:11px 0 11px 26px;border-top:1px solid rgba(240,207,152,.12)}
+li:first-child{border-top:0}
+ul>li:before{content:"";position:absolute;left:4px;top:20px;width:8px;height:8px;border-radius:50%;background:#f6b04b}
+ol{counter-reset:n}ol>li{counter-increment:n}ol>li:before{content:counter(n);position:absolute;left:2px;color:#f6b04b;font-weight:700}
+strong{color:#f6eee3;font-weight:600}
+a{color:#f6b04b}
+code{font:14px/1.5 Consolas,Menlo,monospace;color:#f3d9b0;background:rgba(0,0,0,.35);border-radius:6px;padding:2px 6px;overflow-wrap:anywhere}
+blockquote{margin:0 0 16px;padding:18px 22px;border-radius:14px;background:rgba(255,255,255,.045);border:1px solid rgba(246,176,75,.25)}
+blockquote p:last-child{margin:0}
+.small{font-size:13.5px;color:#a99c8d}
+#bar{position:sticky;top:0;z-index:2;display:flex;gap:16px;align-items:center;justify-content:center;flex-wrap:wrap;padding:12px 20px;background:rgba(18,18,17,.94);border-bottom:1px solid rgba(246,176,75,.25);font-size:14px}
+#bar button{font:600 14px Montserrat,sans-serif;color:#221a10;background:#f6b04b;border:0;border-radius:9px;padding:10px 18px;cursor:pointer}
+#bar button:hover{background:#ffc267}
+#bar button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+@media(max-width:600px){main{padding:16px 14px 48px}h2{font-size:25px}.lead{font-size:18px}img{border-radius:10px}}
+</style></head>
+<body>
+<div id="bar"><button id="copy" type="button">Copy for the forum</button><span id="said" role="status">Then paste it into the What's new box.</span></div>
+<main>
+<section>
+<p class="c"><img src="../docs/2.0-pictures/banner.jpg" alt="LumenGrid: street lights to the horizon"></p>
+<p class="c lead">What's new in LumenGrid 2.0</p>
+</section>
+<section>
+<p class="c"><img src="../docs/2.0-pictures/freeways.jpg" alt="Follow a freeway across the city"></p>
+<h2>Far cities, done again from scratch</h2>
 <ul>
 <li><strong>Real streets to the horizon</strong> · every far light is a real lamp on a real street, with dark gaps in between. No more grids, wavy columns or big dots</li>
 <li><strong>Highways</strong> · you can follow them without a break, and main roads are brighter than small streets</li>
@@ -10,19 +50,26 @@
 <li><strong>Hills</strong> · lamps stand on the ground instead of floating or hiding in the slope</li>
 <li><strong>Softer loading</strong> · new lights come in lamp by lamp, not in whole squares</li>
 </ul>
-<p><strong>🎛️ New settings window</strong></p>
+</section>
+<section>
+<p class="c"><img src="../docs/2.0-pictures/settings.jpg" alt="The new settings window"></p>
+<h2>New settings window</h2>
 <ul>
 <li><strong>New look</strong> · a modern dark window with seven pages and a warm street-lamp glow</li>
 <li><strong>Easier to use</strong> · click a value to type it, double-click a slider for its default, resize the window</li>
 <li><strong>Presets</strong> · one click away on the left, and you see when you changed something</li>
 </ul>
-<p><strong>⚡ Less work for X-Plane</strong></p>
+</section>
+<section>
+<h2>Less work for X-Plane</h2>
 <ul>
 <li><strong>Fewer lights to draw</strong> · lamps that fall on the same pixels are drawn once, and lights behind hills not at all</li>
 <li><strong>Quality setting</strong> · now sets how many far streets are drawn. Medium and Low are clearly lighter and still show real streets</li>
 <li><strong>Fewer short freezes</strong> · the work is spread over more frames</li>
 </ul>
-<p><strong>🔧 Fixed</strong></p>
+</section>
+<section>
+<h2>Fixed</h2>
 <ul>
 <li><strong>"Lit" and "Dark" swapped</strong> · for motorways and roads between towns, since 1.1.1. If you use one of them, check it on the Regions page</li>
 <li><strong>Bug report</strong> · the file could include a line of text from another add-on. Now it only takes LumenGrid's own lines and hides email addresses. If you posted a report made with 1.2, have a quick look through it</li>
@@ -35,7 +82,45 @@
 <li><strong>Dimmer at high altitude</strong> · no longer dims the lights while you're parked at a high airport</li>
 <li><strong>Lamps off</strong> · changing settings no longer takes 2 minutes to finish</li>
 </ul>
+</section>
+<section>
+<h2>Updating</h2>
+<p>Copy the new <code>LumenGrid</code> folder over the old one. Your settings and presets stay. On a Mac, choose Merge: Replace deletes them.</p>
 <p><strong>Give it time to load:</strong> the saved lights are rebuilt once, so the first flight over each area loads slower.</p>
-<p><strong>Updating?</strong> Copy the new <code>LumenGrid</code> folder over the old one. Your settings and presets stay. On a Mac, choose Merge: Replace deletes them.</p>
-<p><strong>Mac, Linux and VR:</strong> not tested in the sim yet, please report how they run. If macOS blocks the plugin, run <code>xattr -dr com.apple.quarantine "X-Plane 12/Resources/plugins/LumenGrid"</code> in Terminal.</p>
+<p><strong>Mac, Linux and VR</strong> are not tested in the sim yet, please report how they run.</p>
+<p><strong>Mac:</strong> if macOS blocks the plugin, run <code>xattr -dr com.apple.quarantine &quot;X-Plane 12/Resources/plugins/LumenGrid&quot;</code> in Terminal.</p>
+</section>
+</main>
+<script>
+// Copies the text without this page's dark colours (they would be unreadable in the forum's editor), with the pictures from GitHub.
+const RAW="https://raw.githubusercontent.com/saaantiqz/LumenGrid/main/docs/2.0-pictures/";
+function clean(node){
+  const box=document.createElement("div"); box.append(node);
+  box.querySelectorAll("section,main").forEach(e=>e.replaceWith(...e.childNodes));
+  box.querySelectorAll("*").forEach(e=>{
+    const centred=e.classList.contains("c");
+    for(const a of [...e.attributes]) if(!["href","src","alt"].includes(a.name)) e.removeAttribute(a.name);
+    if(centred) e.style.textAlign="center";
+    if(e.tagName==="IMG") e.src=RAW+e.getAttribute("src").split("/").pop();
+  });
+  return box.innerHTML.trim();
+}
+const main=document.querySelector("main"), said=document.getElementById("said");
+let all=false;
+document.addEventListener("copy",e=>{
+  const s=getSelection();
+  if(!all&&(!s.rangeCount||s.isCollapsed)) return;
+  let part;
+  if(all) part=main.cloneNode(true); else { part=document.createDocumentFragment(); part.append(s.getRangeAt(0).cloneContents()); part.querySelector&&part.querySelector("#bar")?.remove(); part.querySelectorAll("script,style").forEach(x=>x.remove()); }
+  e.clipboardData.setData("text/html",clean(part));
+  e.clipboardData.setData("text/plain",all?main.innerText:s.toString());
+  e.preventDefault();
+});
+document.getElementById("copy").addEventListener("click",()=>{
+  all=true; let ok=false;
+  try{ ok=document.execCommand("copy"); }catch(x){}
+  all=false;
+  said.textContent=ok?"Copied. Paste it into the forum editor.":"That did not work. Press Ctrl+A, then Ctrl+C.";
+});
+</script>
 </body></html>
