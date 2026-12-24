@@ -540,7 +540,10 @@ int main(int argc, char** argv) {
                     else if (w == "ANIM_hide") { Hide h; is >> h.a >> h.b >> h.ref; stack.back().push_back(h); }
                     else if (w == "LIGHT_PARAM") {
                         Lamp l; float y, r, g, b;
-                        is >> name >> l.x >> y >> l.z >> r >> g >> b >> l.cd;
+                        std::string cd;  // "9000cd": Apple's C++ library takes the c and the d for hex digits when it reads a float, and gives 0
+                        is >> name >> l.x >> y >> l.z >> r >> g >> b >> cd;
+                        l.cd = std::strtof(cd.c_str(), nullptr);
+                        CHECK(is && l.cd > 0);
                         for (auto& s : stack) l.hide.insert(l.hide.end(), s.begin(), s.end());
                         lamps.push_back(l);
                     }
@@ -586,10 +589,15 @@ int main(int argc, char** argv) {
                 }
                 return (double)far_on / n;
             };
-            CHECK(share(quarter[0], -7000, 7000) == 0 && share(quarter[1], -7000, 7000) > 0.95);
-            CHECK(std::fabs(share(quarter[2], -7000, 7000) - 0.5) < 0.08);
+            const int failed = g_fail;
+            const double none = share(quarter[0], -7000, 7000), full = share(quarter[1], -7000, 7000), half = share(quarter[2], -7000, 7000);
+            CHECK(none == 0 && full > 0.95);
+            CHECK(std::fabs(half - 0.5) < 0.08);
             const double w = share(quarter[3], -6400, -5400), m = share(quarter[3], -500, 500), e = share(quarter[3], 5400, 6400);  // west 0, east 1
             CHECK(w < 0.12 && e > 0.85 && std::fabs(m - 0.5) < 0.12);
+            if (g_fail != failed || std::getenv("LG_VALUES"))
+                std::printf("share in the far strength: quarter[0] %.4f (0), quarter[1] %.4f (over 0.95), quarter[2] %.4f (0.42 to 0.58), w %.4f (under 0.12), e %.4f (over 0.85), m %.4f (0.38 to 0.62); the first lamp in the file reads %.0f cd\n",
+                            none, full, half, w, e, m, lamps.empty() ? -1.0f : lamps[0].cd);
         }
         // Each quality step draws more than the one below.
         size_t n[4];
