@@ -176,3 +176,37 @@ Difference of the pictures 3.8 to 4.9 levels, where a quarter of a pixel gives 3
 (a quarter of a pixel: 4.3); Ultra 4.0 before, 1.1 now. Guard: `flight_e` fails with the first version's rules.
 Not measured yet: the time per frame of this version in X-Plane. In the user's flight even 73,000 to 92,000 lights left 35 to 72 ms of CPU, so most of that
 is X-Plane and other plugins.
+
+## Fixed lights around an outside view (after the second flight, 2026-12-23)
+**What was wrong** [M, the user's log]. The camera still made the plugin work: 33,261 files written and 31,656 loaded in about 5 minutes for 700 to 1,150
+pieces, and 295,000 to 415,000 lights held with a calm camera became up to 723,000 while it moved. Four causes, all of them the camera's place: a lean file
+for each place it rested at, the circle around the aircraft growing in three steps, pieces split and joined by their distance to the camera, and lamps
+behind hills taken away and brought back.
+
+**Now**, with an outside view:
+- One set of lights around the aircraft, made for every place within 12 km beside it and up to 14 km high. No lean files, no hill rule.
+- Piece sizes and the drawing distance follow the aircraft, not the camera. Only a camera that comes closer than about 4 km to the ground and moves slower
+  than 150 m/s gets the fine pieces near it.
+- Pieces the camera may see from near and far hold both glow strengths; X-Plane skips the one that is hidden (about 8 ns instead of 54).
+- New files: when the aircraft has flown on (a fifth of the circle), when the camera is more than 18 km beside it, higher than before in this look
+  outside (farther tiles), or zoomed in by more than 1.6 times. The cockpit keeps its lean files; it gets them back 3 minutes after the last look from outside.
+- Lamps closer together than this many pixels from everywhere in the circle are one light: High and Ultra 2.4, Medium 2.8, Low 3.4.
+
+| Los Angeles from 5,600 m, camera swinging at 400 to 5,000 m/s, 1.5 to 14 km high [C] | before | now |
+|---|---|---|
+| High: files loaded in 19 s of swings | 2,500 | 81 (far tiles, once), then 0 |
+| High: lights held | 454,972 to 630,715 | 425,012 to 425,245 |
+| High: lights on screen, calm | 246,141 | 244,142 |
+| Low, 50 km: lights held | 145,974 to 212,916 | 236,233, always |
+| Low, 50 km: lights on screen, calm | 87,577 | 139,357 |
+| Ultra: lights on screen, calm (locked look 645,596) | 287,642 | 278,022 |
+| High: aircraft flying at 200 m/s, seen from outside: files a second | 126 | 68 |
+| High: memory of the test program after the swings | 780 MB | 319 MB |
+
+What it costs: a calm outside view on Low has more lights than before, because nothing is made for its place alone. The pictures against the locked look:
+total light -3.3 to -0.7 % on High and Ultra, single pixels 7.0 to 8.4 levels where a quarter of a pixel gives 3.9 to 4.3. At 4 x zoom Ultra and High have
+slightly grainier streets far away, Medium and Low clearly so (Low: far motorways are dotted). Guard: `flight_e` fails if a swing writes a file or changes
+the lights held by 1 %.
+
+Measured in the user's flight before this change [M]: LumenGrid off 32 to 37 ms of CPU; on, with 302,000 lights and a calm camera, 48 to 51 ms, of which the
+plugin itself 0.3 ms. The time per frame with fixed lights is not measured in X-Plane yet.

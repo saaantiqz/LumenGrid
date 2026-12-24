@@ -9,11 +9,11 @@
 - Lamps on hills stand exactly on the ground. Before, some hung several metres in the air or were hidden in the slope.
 - Main roads and highways are brighter than small streets far away, as in real life.
 - Lights no longer change in whole squares while you fly: the new ones come in lamp by lamp.
-- Moving an outside camera no longer makes the city load again piece by piece: the lights around your aircraft are made for the whole round the camera can fly, so they stay as they are.
+- With an outside view the lights are fixed: moving the camera loads nothing again. New lights only load as your aircraft flies on, when you zoom in far, or when the camera goes very high, very low or far away from it.
 - The Quality setting now sets how many far streets are drawn.
 
 **Same picture, much less work for X-Plane**
-- Lights that fall on the same pixel of your screen are drawn once, by one real lamp. Over Los Angeles that is 64 to 79 % fewer lights on screen on Ultra than earlier 2.0 test versions, with the same look (with a calm camera; 30 to 54 % while it swings); it follows your screen size and zoom.
+- Lights that fall on the same pixels of your screen are drawn once, by one real lamp. Over Los Angeles that is about 57 % fewer lights on screen on Ultra than earlier 2.0 test versions, and the number stays the same while the camera moves; it follows your screen size and zoom.
 - Moving an outside camera costs hardly more than keeping it still, and the city keeps its look when you stop.
 - With a drawing distance set by hand, streets at its edge no longer switch off as soon as the camera moves back a little.
 - Lights behind hills are not drawn. On the ground at an airport, lamps you cannot see are left out one by one.
