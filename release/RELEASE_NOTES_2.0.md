@@ -9,7 +9,7 @@
 
 | System | File |
 |---|---|
-| **Windows** | `LumenGrid-2.0.zip` |
+| **Windows** | `LumenGrid-2.0-windows.zip` |
 | **Mac** (Apple Silicon and Intel) | `LumenGrid-2.0-mac.zip` |
 | **Linux** | `LumenGrid-2.0-linux.zip` |
 
@@ -85,5 +85,8 @@ xattr -dr com.apple.quarantine "X-Plane 12/Resources/plugins/LumenGrid"
 
 > [!TIP]
 > **Recommended:** use it with Bay's Lighting Mod v2 (a separate add-on by its own author). **Optional:** YALP (paid add-on) for extra glow around the lights. The pictures show LumenGrid with both, so it may look different on your PC.
+
+> [!NOTE]
+> **LumenGrid is on Discord.** Get help, share your night screenshots and hear about new versions first. [Join the server](https://discord.gg/2kNsJ7TdMa)
 
 <p align="center">Built and optimized by Claude (Anthropic) · Tested by saantiqz<br>GPL v3 · X-Plane by Laminar Research. Contains no X-Plane files.</p>
