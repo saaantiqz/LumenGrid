@@ -210,3 +210,23 @@ the lights held by 1 %.
 
 Measured in the user's flight before this change [M]: LumenGrid off 32 to 37 ms of CPU; on, with 302,000 lights and a calm camera, 48 to 51 ms, of which the
 plugin itself 0.3 ms. The time per frame with fixed lights is not measured in X-Plane yet.
+
+### After the third flight (2026-12-23, 19:03)
+**Measured in X-Plane** [M]: once the city had settled, 327,295 lights held all the time while the camera swung, files written went to 0. Main thread 38 to 51 ms in
+most steady views (one 56 ms), the plugin itself 0.3 to 0.7 ms.
+
+**One flaw** [M]: a camera more than 18 km from the aircraft took the fixed area along every few seconds, and the small pieces of the areas it had left stayed
+for 60 s: 4,879 pieces instead of 1,602, 52 to 72 ms, and one freeze of 576 ms inside X-Plane while they went. Now the area waits until the camera is slower
+than 150 m/s (or up to 54 km away), and only pieces split for a close camera stay 60 s, the others 8 s.
+
+| High, camera 32 km out and back [C] | before | now |
+|---|---|---|
+| Pieces, at the end | 3,652 | 1,465 |
+| Lights held | 701,867 | 425,248 |
+| Files loaded a second on the way back | 160 | 0 |
+
+Other cities, High, 5,000 m, against the locked look [C]: Paris 238,536 lights on screen instead of 368,862, Chicago 187,841 instead of 317,626; total light
+-1.2 and -0.7 %. The same swing a second time loads nothing over Chicago, 1 file a second over New York and 10 over Paris, where far areas were still
+loading for the first time.
+
+Tried and dropped: fewer hidden copies (1 to 3 % fewer, not worth a wrong glow). Guard: `flight_g`.
