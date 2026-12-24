@@ -240,6 +240,7 @@ struct Cell {
     double lx = 0, ly = 0, lz = 0, near_m = 1e12;
     double edge_m = 1e12;    // the distance compared with how far lights are drawn: with an outside view that from the aircraft
     double tree_m = 1e12;    // the distance that decides how big the pieces are here (tree_near)
+    bool split_cam = false;  // its pieces are shown because the camera is close, not the aircraft
     float far_spot = 0;      // SpotView::spot of the far file
     XPLMDrawInfoDouble_t pose{};
     double stamp = 0;    // when it was last within reach (unloading)
@@ -1500,6 +1501,7 @@ constexpr double kBeenS = 60.0, kRoundFromM = 400.0, kRoundM = 12000.0;
 constexpr double kRoamM = 18000.0;  // how far the camera may go to the side before the round goes with it
 constexpr float kRoundCoarse = 1.35f;  // lamps a little further apart in it (still about a pixel), or it would take a third more of them
 XPLMDataRef dr_agl = nullptr, dr_elev = nullptr;  // aircraft: height above the ground, above sea level
+extern double g_rush_t;
 Vec3 g_middle;              // of the round (earth frame): the aircraft, or a place near a camera that left it
 bool g_middle_own = false;  // the second
 constexpr double kOutsideS = 180.0;  // a look from the cockpit in between does not end it
@@ -1552,7 +1554,9 @@ void tick_been(double now, const Vec3& craft, double craft_alt) {
     auto beside = [&](const Vec3& p) { const Vec3 d = c - p; const double h = d.dot(u); return std::sqrt(std::max(0.0, d.dot(d) - h * h)); };
     const double from_craft = beside(craft);
     if (from_craft < (own ? 0.8 : 1.0) * kRoamM) { own = false; middle = craft; }
-    else if (!own || beside(middle) > 0.6 * kRoamM) { own = true; middle = craft + (from - u * from.dot(u)); }
+    // While it is fast nothing follows it, or the city would be made again every few seconds, for places it has left by then
+    // (user's flight, 2026-12-23: 4,879 pieces at once instead of 1,602). Very far out it must, or there would be no lights.
+    else if ((!own || beside(middle) > 0.6 * kRoamM) && (now - g_rush_t > 2.5e6 || beside(middle) > std::clamp(0.5 * g_vis_radius, kRoamM, 3 * kRoamM))) { own = true; middle = craft + (from - u * from.dot(u)); }
     const double agl = dr_agl ? XPLMGetDataf(dr_agl) : 0.0;
     static bool aloft = false;
     if (agl > 1200) aloft = true; else if (agl < 800) aloft = false;
@@ -2303,7 +2307,7 @@ void deactivate(Node& n) {
 constexpr double kStaggerM = 25000.0;  // tiles further than this are walked every 4th frame
 constexpr double kWalkM = 15.0;          // so are nearer ones with nothing to do, until the camera has moved this far
 constexpr double kWalkBudgetUs = 1500.0;   // the walk itself
-constexpr double kJoinS = 8.0, kJoinOutS = 60.0;  // with an outside view
+constexpr double kJoinS = 8.0, kJoinOutS = 60.0;  // split because an outside camera was close: it may well come back
 // May this piece change now? What the camera sees goes first, and what shows nothing yet: while some of it had to wait in the
 // last frame, the rest waits. (After a jump of the camera, hundreds of pieces behind it used up what X-Plane can take.)
 bool take_switch(const Cell& c, int n = 1) {
@@ -2367,8 +2371,8 @@ void walk(Node& n, double cx, double cy, double cz, bool force = false) {
     bool want_sub = wants_sub(n, c);
     // Joined again only after a while: an outside view that swings would have pieces split and joined all the time, and
     // every new instance costs X-Plane about 0.12 ms.
-    if (want_sub) c.split_t = g_walk_t;
-    else if (n.sub && !g_sync_load && g_walk_t - c.split_t < (fixed_lights() ? kJoinOutS : kJoinS) * 1e6) want_sub = true;
+    if (want_sub) { c.split_t = g_walk_t; c.split_cam = c.tree_m < c.edge_m; }
+    else if (n.sub && !g_sync_load && g_walk_t - c.split_t < (fixed_lights() && c.split_cam ? kJoinOutS : kJoinS) * 1e6) want_sub = true;
     if (c.tree_m < split * 1.3 || n.sub || want_sub)
         for (Node& k : n.kids()) visit(k, cx, cy, cz);  // prefetch the next level
     bool switched = false;

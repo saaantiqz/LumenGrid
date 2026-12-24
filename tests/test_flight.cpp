@@ -214,7 +214,7 @@ int main(int argc, char** argv) {
     fake::cfg.lat0 = real ? 33.94 : 50.5; fake::cfg.lon0 = real ? -118.40 : 8.5;
     fake::cfg.load_frames = 1;  // as in the sim: a user's log shows up to 21 files a frame at 12 FPS (254 a second)
     fake::cfg.loads_a_frame = 21;
-    fake::cfg.read_objects = only && std::strpbrk(only, "def");
+    fake::cfg.read_objects = only && std::strpbrk(only, "defg");
     fake::begin();
     fake::load_asked = film::loaded;
     auto cam = [](double x, double y, double z) {
@@ -262,7 +262,7 @@ int main(int argc, char** argv) {
 
     // The guard: the limits are a quarter above what it takes now (in brackets), so a change that brings lights, copies, files
     // or work back fails here.
-    if (only && std::strpbrk(only, "def")) {
+    if (only && std::strpbrk(only, "defg")) {
         double x = 0, high = 2500, side = 0;
         size_t w0 = 0, p0 = 0, c0 = 0, n0 = 0, news = 0, news_max = 0;
         double ms = 0;
@@ -301,8 +301,8 @@ int main(int argc, char** argv) {
         check(d.seen < 82000 && d.shown < 460000, "lights on screen, and in all (66,000, 368,000)");
         check(d.copies < 500, "hidden copies of lamps (0)");
         check(d.pieces < 1015 && d.blocks < 4100, "instances and animation blocks (812, 3,260)");
-        const bool swings = std::strchr(only, 'e'), town_ahead = std::strchr(only, 'f');
-        if (town_ahead) {
+        const bool swings = std::strchr(only, 'e'), town_ahead = std::strchr(only, 'f'), away = std::strchr(only, 'g');
+        if (town_ahead || away) {
         } else if (!swings) {
         start(); fly(5, 0); say("camera still", 5);
         check(g_writes_done == w0 && calls() == c0 && fake::placements == p0, "camera still: no file, no object, nothing moved");
@@ -334,7 +334,18 @@ int main(int argc, char** argv) {
             check(held < held0 * 1.01 && least > held0 * 0.99, "a swinging camera: the same lights are held");
             check(peak < (most > 1000 ? 115000 : 91000) && held < 640000, "a swinging camera: hardly more lights on screen than one at rest, and in all (92,000 and 73,000; 510,000)");
         }
-        if (!swings && !town_ahead) {
+        if (away) {  // 30 km away from the aircraft and back: the fixed lights stay where they are (4,879 pieces instead of 1,602 in a user's flight)
+            for (const bool again : {false, true}) {  // the first time the city goes to the outside view, and the pieces out there get the glow for close by as well
+            rest();
+            const size_t f0 = g_writes_done, n = g_live.size();
+            size_t most = 0;
+            for (double t = 0; t < 3.1416 / 0.25; t += kFrame) { side = 30000 * std::sin(t * 0.25); fly(kFrame, 0); most = std::max(most, g_live.size()); }
+            side = 0;
+            std::printf("camera goes 30 km away and back: %zu files written, %zu pieces at rest, at most %zu\n", g_writes_done - f0, n, most);
+            if (again) check(g_writes_done - f0 < 5 && most < n * 1.1, "a camera far away and back: nothing is written the second time (0), no second set of pieces");
+            }
+        }
+        if (!swings && !town_ahead && !away) {
         fly(8, 130);
         size_t why0[5];
         std::copy(g_why, g_why + 5, why0);
@@ -379,7 +390,7 @@ int main(int argc, char** argv) {
         {"hills, parked, then away", 14, 1, [](double t) { const double s = std::max(0.0, t - 9); return Pose{2000 * s, 45 + 150 * s, 0, 74}; }, 45},
     };
     std::vector<Part> parts;
-    if (only) { for (const char* k = only; *k; ++k) if (const int i = *k >= 'a' ? *k - 'a' + 10 : *k - '0'; !std::strchr("def", *k) && i >= 0 && i < (int)std::size(all)) parts.push_back(all[i]); }  // (a: the 11th)
+    if (only) { for (const char* k = only; *k; ++k) if (const int i = *k >= 'a' ? *k - 'a' + 10 : *k - '0'; !std::strchr("defg", *k) && i >= 0 && i < (int)std::size(all)) parts.push_back(all[i]); }  // (a: the 11th)
     else parts.assign(std::begin(all), std::end(all));
     std::printf("lights off their real place: most, in metres and in pixels one frame later, share over 0.5 px (average / worst frame); glow wrong by 1.2 x, 1.35 x, 1.7 x: share of lights (average / worst frame);\njump: worst frame at 1.35 x in the first %.1f s, not in the others\n", kSettle);
     std::printf("%-28s | %7s %6s %11s | %11s %11s %11s %5s | %6s %6s %8s %7s | %s\n", "part", "metres", "px", "late", "1.2 x", "1.35 x", "1.7 x", "jump", "ms avg", "ms max", "places/f", "files/s", "lights");

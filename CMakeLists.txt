@@ -175,7 +175,7 @@ endif()
 # The whole plugin flown over a made-up town with a camera as fast as an outside view (or over a real city: see the file).
 add_executable(test_flight tests/test_flight.cpp src/common/log.cpp src/common/platform.cpp)
 target_link_libraries(test_flight PRIVATE fake_xp)
-foreach(half 0123567 98 01234 01a7 01b7 c d e f)  # split to run side by side; the parts keep their order (8 and 9: over hills, a and b: X-Plane loads scenery, d, e, f: the guard, what may be drawn and done at most: in flight, while the camera swings, low towards a town)
+foreach(half 0123567 98 01234 01a7 01b7 c d e f g)  # split to run side by side; the parts keep their order (8 and 9: over hills, a and b: X-Plane loads scenery, d to g: the guard, what may be drawn and done at most: in flight, while the camera swings, low towards a town, camera 30 km away)
   add_test(NAME flight_${half} COMMAND test_flight "${CMAKE_BINARY_DIR}/test_tmp/flight_${half}")
   set_tests_properties(flight_${half} PROPERTIES TIMEOUT 120 PROCESSORS 2 ENVIRONMENT "LG_PARTS=${half}")
 endforeach()
