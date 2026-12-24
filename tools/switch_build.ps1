@@ -10,7 +10,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (Get-Process -Name 'X-Plane*' -ErrorAction SilentlyContinue) { throw 'X-Plane is running: close it first.' }
-$from = Join-Path $Saved @{ keep = 'look-2.0-keep'; new = 'look-2.0-fast'; before = 'look-2.0-fast2' }[$Build]
+$from = Join-Path $Saved (@{ keep = 'look-2.0-keep'; new = 'look-2.0-fast'; before = 'look-2.0-fast2' }[$Build])
 $to = Join-Path $XPlaneRoot 'Resources\plugins\LumenGrid\win_x64'
 foreach ($name in 'LumenGrid.xpl', 'LumenGrid.pdb') { Copy-Item (Join-Path $from $name) (Join-Path $to $name) -Force }
 $same = (Get-FileHash (Join-Path $from 'LumenGrid.xpl')).Hash -eq (Get-FileHash (Join-Path $to 'LumenGrid.xpl')).Hash
