@@ -1,7 +1,7 @@
 # Puts one of the saved Windows builds into X-Plane, with X-Plane closed:
 #   tools\switch_build.ps1 keep   the locked look (tag look-2.0-keep)
 #   tools\switch_build.ps1 new    the same look with fewer lights, fixed around an outside view
-#   tools\switch_build.ps1 before the one before that (tag look-2.0-fast2)
+#   tools\switch_build.ps1 before the one before that (tag look-2.0-fixed)
 # Settings, presets and any other file stay as they are. The saved lights are built again after a switch.
 param(
     [Parameter(Mandatory)][ValidateSet('keep', 'new', 'before')][string]$Build,
