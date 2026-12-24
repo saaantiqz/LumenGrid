@@ -301,6 +301,9 @@ int main(int argc, char** argv) {
         check(d.seen < 82000 && d.shown < 460000, "lights on screen, and in all (66,000, 368,000)");
         check(d.copies < 500, "hidden copies of lamps (0)");
         check(d.pieces < 1015 && d.blocks < 4100, "instances and animation blocks (812, 3,260)");
+        constexpr double kOut = 1500;  // beside the aircraft: an outside view
+        // How much of the far light shown is made for the camera's own place.
+        auto own_light = [] { size_t own = 0, all = 0; for (int ci : g_live) { const Cell& c = g_cells[ci]; if (!is_far(c.cur)) continue; all += c.held_n; own += c.cur == kLeanBand ? c.held_n : 0; } return 100.0 * own / std::max<size_t>(1, all); };
         const bool swings = std::strchr(only, 'e'), town_ahead = std::strchr(only, 'f'), away = std::strchr(only, 'g');
         if (town_ahead || away) {
         } else if (!swings) {
@@ -314,33 +317,54 @@ int main(int argc, char** argv) {
             const double w = 0.5, reach = most / w;
             // The first swing takes the city to the outside view, once. After it the lights are fixed.
             if (most > 1000) {
-                for (double t = 0; t < 3.1416 / w; t += kFrame) { side = reach * std::sin(t * w); fly(kFrame, 0); }
-                side = 0;
+                for (double t = 0; t < 3.1416 / w; t += kFrame) { side = kOut + reach * std::sin(t * w); fly(kFrame, 0); }
+                side = kOut;
                 rest();
             }
             const size_t f0 = g_writes_done, l0 = fake::calls.load, i0 = fake::calls.create, held0 = held_lights();
             size_t least = held0;
             for (double t = 0; t < 3.1416 / w; t += kFrame) {
-                side = reach * std::sin(t * w);
+                side = kOut + reach * std::sin(t * w);
                 fly(kFrame, 0);
                 if (((int)(t / kFrame) & 15) == 0) { peak = std::max(peak, drawn_now(x, high, side, -8, fov).seen); held = std::max(held, held_lights()); least = std::min(least, held_lights()); }
             }
-            side = 0;
+            side = kOut;
             const size_t files = g_writes_done - f0, loads = fake::calls.load - l0, made = fake::calls.create - i0;
             rest();
-            const size_t after = drawn_now(x, high, 0, -8, fov).seen;
+            const size_t after = drawn_now(x, high, side, -8, fov).seen;
             std::printf("camera swings at %.0f m/s: at most %zu lights on screen, %zu to %zu held, %zu files written, %zu loaded, %zu objects made; %zu when it is still again\n", most, peak, least, held, files, loads, made, after);
             check(files == 0 && loads < 40 && made < 40, "a swinging camera: the lights are fixed, nothing is written or loaded again (0)");
             check(held < held0 * 1.01 && least > held0 * 0.99, "a swinging camera: the same lights are held");
             check(peak < (most > 1000 ? 115000 : 91000) && held < 640000, "a swinging camera: hardly more lights on screen than one at rest, and in all (92,000 and 73,000; 510,000)");
+        }
+        if (swings) {  // back into the cockpit, and out again
+            // Low, where the city is seen flat and what is too much piles up to a band.
+            high = 400;
+            fake::set("sim/flightmodel/position/local_y", high); fake::set("sim/flightmodel/position/y_agl", high);
+            rest();
+            const double out0 = own_light();
+            const size_t held_out = drawn_now(x, high, 0, -2, fov).seen;
+            side = 0; fly(8, 0);
+            const double in = own_light();
+            rest();
+            const size_t held_in = drawn_now(x, high, 0, -2, fov).seen;
+            size_t foreign = 0;
+            for (int ci : g_live) { const Cell& c = g_cells[ci]; foreign += c.cur == kLeanBand && c.lean->now.places > 0; }
+            auto again = [] { return g_why[0] + g_why[1] + g_why[2] + g_why[3]; };  // (files of the finest pieces near the camera do not count)
+            const size_t f0 = again();
+            side = kOut; fly(4, 0);
+            std::printf("light made for the camera's place: outside %.0f %%, 8 s after going back to the cockpit %.0f %%, outside again %.0f %% (%zu far files written again); lights in the cockpit's view: %zu before, %zu then\n", out0, in, own_light(), again() - f0, held_out, held_in);
+            check(out0 < 1 && in > 25, "the cockpit does not keep the lights of the outside view (a white band at the horizon)");
+            check(foreign == 0 && held_in < held_out, "in the cockpit only the lights seen from there, not the streets seen from high above");
+            check(own_light() < 5 && again() - f0 < 20, "out again: the fixed lights are still there");
         }
         if (away) {  // 30 km away from the aircraft and back: the fixed lights stay where they are (4,879 pieces instead of 1,602 in a user's flight)
             for (const bool again : {false, true}) {  // the first time the city goes to the outside view, and the pieces out there get the glow for close by as well
             rest();
             const size_t f0 = g_writes_done, n = g_live.size();
             size_t most = 0;
-            for (double t = 0; t < 3.1416 / 0.25; t += kFrame) { side = 30000 * std::sin(t * 0.25); fly(kFrame, 0); most = std::max(most, g_live.size()); }
-            side = 0;
+            for (double t = 0; t < 3.1416 / 0.25; t += kFrame) { side = kOut + 30000 * std::sin(t * 0.25); fly(kFrame, 0); most = std::max(most, g_live.size()); }
+            side = kOut;
             std::printf("camera goes 30 km away and back: %zu files written, %zu pieces at rest, at most %zu\n", g_writes_done - f0, n, most);
             if (again) check(g_writes_done - f0 < 5 && most < n * 1.1, "a camera far away and back: nothing is written the second time (0), no second set of pieces");
             }

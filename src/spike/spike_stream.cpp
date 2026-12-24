@@ -198,6 +198,7 @@ struct FarShown : FarFile {
 // A piece's lean file (docs/07-optimization.md): lamps that share a spot on the screen are one light, and each has only the
 // strength it needs. Good for cameras near the line between two places; for others the piece shows its far file.
 struct LeanFile {
+    int places = 0;         // other camera places it has lamps for: none in the cockpit
     Vec3 from, to;         // earth frame
     float beside = 0, above = 0;  // metres the camera may be off that line, to the side and in height
     float spot = 0;        // spike::SpotView::spot
@@ -1504,6 +1505,10 @@ XPLMDataRef dr_agl = nullptr, dr_elev = nullptr;  // aircraft: height above the 
 extern double g_rush_t;
 Vec3 g_middle;              // of the round (earth frame): the aircraft, or a place near a camera that left it
 bool g_middle_own = false;  // the second
+// The camera is back at the aircraft. The lights for all around it are too bright from there: they hold the streets one sees from
+// high above, and seen flat those pile up to a white band at the horizon (user's picture, 2026-12-23: 40 of 255 levels too bright).
+// So the view gets its own files again, and the ones for outside stay ready.
+bool g_at_craft = true;
 constexpr double kOutsideS = 180.0;  // a look from the cockpit in between does not end it
 struct Been {
     Vec3 at[spike::FarView::kMaxAlso];
@@ -1560,6 +1565,9 @@ void tick_been(double now, const Vec3& craft, double craft_alt) {
     const double agl = dr_agl ? XPLMGetDataf(dr_agl) : 0.0;
     static bool aloft = false;
     if (agl > 1200) aloft = true; else if (agl < 800) aloft = false;
+    static double away_t = -1e18;
+    if (away > kRoundFromM) away_t = now;
+    g_at_craft = now - away_t > 1.5e6;
     if (r > kRoundFromM) out_t = now;
     outside = now - out_t < kOutsideS * 1e6;
     if (outside || aloft) {
@@ -1946,7 +1954,7 @@ void lean_check(Cell& c) {
     if (l.ver == g_lean_ver && l.now.night == g_fx[1]) return;
     l.ver = g_lean_ver;
     l.ok = l.late = false;
-    if (!c.obj[kLeanBand] || l.now.night != g_fx[1] || (fixed_lights() && c.obj[kFarBand])) return;  // (seen from outside: the far files alone)
+    if (!c.obj[kLeanBand] || l.now.night != g_fx[1] || (fixed_lights() && !g_at_craft && c.obj[kFarBand])) return;  // (seen from outside: the far files alone)
     const LeanFile& f = l.now;
     // A file in use is good for longer than one to change over to.
     const bool swings = g_walk_t - g_stir_t < kHoldAfterS * 1e6;
@@ -1978,7 +1986,7 @@ bool in_view(const Cell& c, double spare) {
 double g_lean_seen_t = 0;  // when one in view was last asked for
 constexpr double kLeanRestS = 1.0;
 bool lean_wanted(const Cell& c, bool unseen_too = false) {
-    return !g_sync_load && !g_day_off && !fixed_lights() && c.want == kFarBand && c.obj[kFarBand] &&
+    return !g_sync_load && !g_day_off && (!fixed_lights() || g_at_craft) && c.want == kFarBand && c.obj[kFarBand] &&
            g_stir * kLeanUseS < kTakeNew * kHoldBeside * (c.near_m + c.radius) &&
            g_walk_t - g_zoom_t > 0.4e6 && ((unseen_too && g_walk_t - g_lean_seen_t > kLeanRestS * 1e6) || in_view(c, 0.3));
 }
@@ -2001,6 +2009,7 @@ void lean_job(Cell& c, Job& j) {
     f = LeanFile{};
     const double d = c.near_m + c.radius;
     f.beside = (float)(kLeanBeside * d);
+    f.places = j.view.n_also;
     Vec3 e, n, u;
     geo::enu_axes(c.lat, c.lon, e, n, u);
     const Vec3 O = geo::to_ecef(c.lat, c.lon, c.h);
@@ -2138,7 +2147,7 @@ void ensure(int ci, int b) {
             c.been = g_been_first + (uint32_t)g_been.size() - 1;
             c.seen[0] = (float)j.view.x; c.seen[1] = (float)j.view.y; c.seen[2] = (float)j.view.z;
         } else if (b == kLeanBand) {
-            j.view = full_view(c);
+            j.view = g_at_craft ? far_view(c) : full_view(c);  // in the cockpit only what is seen from there
             j.view.states = spike::glow_states(c.near_m, c.near_m + 2 * c.radius, g_ground_mid);
             cell_box(c, j.box);
             lean_job(c, j);
