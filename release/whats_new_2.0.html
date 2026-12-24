@@ -1,0 +1,41 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>LumenGrid 2.0 - What's new</title></head>
+<body style="font-family:sans-serif;max-width:900px;margin:40px auto">
+<h2>LumenGrid 2.0</h2>
+<p><strong>🌃 Far cities, done again from scratch</strong></p>
+<ul>
+<li><strong>Real streets to the horizon</strong> · every far light is a real lamp on a real street, with dark gaps in between. No more grids, wavy columns or big dots</li>
+<li><strong>Highways</strong> · you can follow them without a break, and main roads are brighter than small streets</li>
+<li><strong>Glow over the whole city</strong> · it no longer stops at a line about 14 km away</li>
+<li><strong>Lights stay put</strong> · moving an outside camera no longer reloads the city</li>
+<li><strong>Hills</strong> · lamps stand on the ground instead of floating or hiding in the slope</li>
+<li><strong>Softer loading</strong> · new lights come in lamp by lamp, not in whole squares</li>
+</ul>
+<p><strong>🎛️ New settings window</strong></p>
+<ul>
+<li><strong>New look</strong> · a modern dark window with seven pages and a warm street-lamp glow</li>
+<li><strong>Easier to use</strong> · click a value to type it, double-click a slider for its default, resize the window</li>
+<li><strong>Presets</strong> · one click away on the left, and you see when you changed something</li>
+</ul>
+<p><strong>⚡ Less work for X-Plane</strong></p>
+<ul>
+<li><strong>Fewer lights to draw</strong> · lamps that fall on the same pixels are drawn once, and lights behind hills not at all</li>
+<li><strong>Quality setting</strong> · now sets how many far streets are drawn. Medium and Low are clearly lighter and still show real streets</li>
+<li><strong>Fewer short freezes</strong> · the work is spread over more frames</li>
+</ul>
+<p><strong>🔧 Fixed</strong></p>
+<ul>
+<li><strong>"Lit" and "Dark" swapped</strong> · for motorways and roads between towns, since 1.1.1. If you use one of them, check it on the Regions page</li>
+<li><strong>Bug report</strong> · the file could include a line of text from another add-on. Now it only takes LumenGrid's own lines and hides email addresses. If you posted a report made with 1.2, have a quick look through it</li>
+<li><strong>Far lights at the wrong height</strong> · with some scenery (like simHeaven around Cologne and Frankfurt) they were placed at sea level instead of on the ground</li>
+<li><strong>Lights on airports</strong> · 15 default airports (Frankfurt, Denver, Orange County...) were missing part of their "no street lights" area</li>
+<li><strong>FPS guard</strong> · the distance could get stuck short if you use an FPS cap or vsync. Now it grows back</li>
+<li><strong>Short freezes</strong> · when big areas loaded</li>
+<li><strong>Daylight</strong> · some lights were never really taken down by day</li>
+<li><strong>Constant reloading</strong> · light files at the edge of the distance were loaded over and over</li>
+<li><strong>Dimmer at high altitude</strong> · no longer dims the lights while you're parked at a high airport</li>
+<li><strong>Lamps off</strong> · changing settings no longer takes 2 minutes to finish</li>
+</ul>
+<p><strong>Give it time to load:</strong> the saved lights are rebuilt once, so the first flight over each area loads slower.</p>
+<p><strong>Updating?</strong> Copy the new <code>LumenGrid</code> folder over the old one. Your settings and presets stay. On a Mac, choose Merge: Replace deletes them.</p>
+<p><strong>Mac, Linux and VR:</strong> not tested in the sim yet, please report how they run. If macOS blocks the plugin, run <code>xattr -dr com.apple.quarantine "X-Plane 12/Resources/plugins/LumenGrid"</code> in Terminal.</p>
+</body></html>

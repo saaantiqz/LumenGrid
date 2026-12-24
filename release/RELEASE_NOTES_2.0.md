@@ -1,4 +1,17 @@
-# LumenGrid 2.0
+> [!WARNING]
+> **100% vibe coded by Claude.** Every line was written and optimized by Claude (Anthropic) from plain-English requests and screenshots.
+
+> [!TIP]
+> **Recommended:** use it with Bay's Lighting Mod v2 (a separate add-on by its own author). **Optional:** YALP (paid add-on) for extra glow around the lights.
+
+## LumenGrid 2.0
+
+**Downloads**
+- `LumenGrid-2.0.zip`: Windows
+- `LumenGrid-2.0-mac.zip`: Mac (Apple Silicon and Intel). If macOS blocks it, run `xattr -dr com.apple.quarantine "X-Plane 12/Resources/plugins/LumenGrid"` in Terminal.
+- `LumenGrid-2.0-linux.zip`: Linux
+
+2.0 was flown on Windows. The Mac and Linux versions, and VR, haven't been tested in the sim yet, so please report how they run.
 
 **Far cities, done again from scratch**
 - Every far light is now a real lamp on a real street. You see streets as lines with dark gaps between them, all the way out: small streets blend together first, then main roads, then highways.
@@ -12,8 +25,8 @@
 - With an outside view the lights are fixed: moving the camera loads nothing again. New lights only load as your aircraft flies on, when you zoom in far, or when the camera goes very high, very low or far away from it.
 - The Quality setting now sets how many far streets are drawn.
 
-**Same picture, much less work for X-Plane**
-- Lights that fall on the same pixels of your screen are drawn once, by one real lamp. Over Los Angeles that is about 57 % fewer lights on screen on Ultra than earlier 2.0 test versions, and the number stays the same while the camera moves; it follows your screen size and zoom.
+**Less work for X-Plane**
+- Lights that fall on the same pixels of your screen are drawn once, by one real lamp. The number stays the same while the camera moves, and follows your screen size and zoom.
 - Moving an outside camera costs hardly more than keeping it still, and the city keeps its look when you stop.
 - With a drawing distance set by hand, streets at its edge no longer switch off as soon as the camera moves back a little.
 - Lights behind hills are not drawn. On the ground at an airport, lamps you cannot see are left out one by one.
@@ -21,8 +34,6 @@
 - Fewer small freezes: nothing is changed while X-Plane loads scenery, and the work is spread over more frames.
 - With the camera still, LumenGrid writes no files and changes nothing. By day it costs next to nothing.
 - Uses less memory; saved lights of older versions are cleaned up.
-
-The saved lights are rebuilt once, so the first flight over each area loads slower. Settings and presets stay.
 
 **New settings window**
 - A modern dark window with seven pages, LumenGrid's own icon, the Montserrat font and a warm street-lamp glow. About, the update notice and the messages on the screen match it.
@@ -34,6 +45,20 @@ The saved lights are rebuilt once, so the first flight over each area loads slow
 
 **Fixed**
 - "Lit" and "Dark" for motorways and roads between towns were swapped in the settings window since 1.1.1: "Lit" made them dark. If you use one of them, check it on the Regions page. "Auto" was right.
+- **Bug report**: the file could include a line of text from another add-on. It now only takes LumenGrid's own lines, X-Plane's lines about it and your system info, and hides email addresses and your user folder. If you posted a report made with 1.2, have a quick look through it.
+- **Lights at the wrong height far away**: with some scenery (simHeaven landmarks, for example around Cologne, Düsseldorf and Frankfurt) far lights were placed at sea level instead of on the ground.
+- **Lights on airports**: 15 of X-Plane's default airports (Frankfurt, Denver, Baghdad, Orange County...) were missing part of their "no street lights here" area.
+- **FPS guard**: with an FPS cap or vsync, the distance could get stuck short after a few FPS drops. It now grows back step by step.
+- **Short freezes** when big areas loaded.
+- **Daylight**: some lights were never really taken down by day. Now they all are.
+- **Constant reloading**: light files just past the drawn distance were loaded and dropped over and over for the whole flight.
+- **Lights showing up in the wrong place**: a file that finished loading late could end up on another area (rare).
+- **Dimmer at high altitude**: no longer dims the lights while you're parked at a high airport.
+- **Lamps OFF**: changing settings with the lamps off no longer takes 2 minutes to finish.
 
 **Kept**
 - All settings, presets, shared preset files and commands from older versions.
+
+**Install:** copy the new `LumenGrid` folder over the old one in `X-Plane 12/Resources/plugins/`. Your settings and presets stay. On a Mac, choose Merge: Replace deletes them. The saved lights are rebuilt once, so the first flight over each area loads slower.
+
+Built and optimized by Claude (Anthropic), tested by saantiqz.
