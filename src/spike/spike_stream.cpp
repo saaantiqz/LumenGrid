@@ -238,6 +238,9 @@ struct Cell {
     XPLMInstanceRef inst = nullptr;
     bool pos_ok = false, pose_ok = false;
     double lx = 0, ly = 0, lz = 0, near_m = 1e12;
+    double edge_m = 1e12;    // the distance compared with how far lights are drawn: with an outside view that from the aircraft
+    double tree_m = 1e12;    // the distance that decides how big the pieces are here (tree_near)
+    float far_spot = 0;      // SpotView::spot of the far file
     XPLMDrawInfoDouble_t pose{};
     double stamp = 0;    // when it was last within reach (unloading)
     uint32_t ver_all = 0, ver_flick = 0;  // which dusk/night and flicker values its instance has been given
@@ -1453,11 +1456,19 @@ void check_origin() {
     }
 }
 
+bool fixed_lights(), passing_by();
+double g_craft_x = 0, g_craft_y = 0, g_craft_z = 0;  // the aircraft, or the middle of the round if the camera has left it (local)
 // Nearest distance from the camera to anything in the cell (centre distance minus its radius).
 double cell_near(Cell& c, double cx, double cy, double cz) {
     if (!c.pos_ok) { XPLMWorldToLocal(c.lat, c.lon, c.h, &c.lx, &c.ly, &c.lz); c.pos_ok = true; }
     double dx = c.lx - cx, dy = c.ly - cy, dz = c.lz - cz;
     c.near_m = std::max(0.0, std::sqrt(dx * dx + dy * dy + dz * dz) - c.radius);
+    c.tree_m = c.edge_m = c.near_m;
+    if (fixed_lights()) {  // the pieces are those of a camera at the aircraft; smaller only where the camera comes down close to them
+        const double ax = c.lx - g_craft_x, ay = c.ly - g_craft_y, az = c.lz - g_craft_z;
+        c.edge_m = std::max(0.0, std::sqrt(ax * ax + ay * ay + az * az) - c.radius);
+        c.tree_m = std::min(passing_by() ? 1e12 : std::max(c.near_m, 5 * c.near_m - 15000), c.edge_m);
+    }
     return c.near_m;
 }
 
@@ -1485,9 +1496,13 @@ int want_band(const Cell& c) {
 // alone, not on where the camera is in it: pieces of any size and age fit each other, and nothing changes while it swings.
 // The smallest round is there already in flight, before anyone looks from outside. A camera that left the aircraft
 // altogether: the places it has been. In the cockpit near the ground: only the camera, as it is.
-constexpr double kBeenS = 60.0, kRoundFromM = 400.0, kRoundM[] = {3500.0, 7500.0, 15500.0};
-constexpr float kRoundCoarse[] = {1.25f, 1.35f, 1.45f};  // lamps a little further apart in it (still about a pixel), or it would take a third more of them
+constexpr double kBeenS = 60.0, kRoundFromM = 400.0, kRoundM = 12000.0;
+constexpr double kRoamM = 18000.0;  // how far the camera may go to the side before the round goes with it
+constexpr float kRoundCoarse = 1.35f;  // lamps a little further apart in it (still about a pixel), or it would take a third more of them
 XPLMDataRef dr_agl = nullptr, dr_elev = nullptr;  // aircraft: height above the ground, above sea level
+Vec3 g_middle;              // of the round (earth frame): the aircraft, or a place near a camera that left it
+bool g_middle_own = false;  // the second
+constexpr double kOutsideS = 180.0;  // a look from the cockpit in between does not end it
 struct Been {
     Vec3 at[spike::FarView::kMaxAlso];
     int n = 0;
@@ -1513,7 +1528,7 @@ void tick_been(double now, const Vec3& craft, double craft_alt) {
     else { g_trail.back().t = now; g_trail.back().r = std::min(g_trail.back().r, away); }  // it rests: this place stays the newest
     if (now - g_trail.front().t > kBeenS * 1e6) g_trail.erase(g_trail.begin(), std::find_if(g_trail.begin(), g_trail.end(), [&](const Trail& t) { return now - t.t <= kBeenS * 1e6; }));
     // With a round, the lamps of a piece do not hang on where the camera is in it, only their strength far out does.
-    if (far_from(c, ver_at, g_been.back().round ? std::max(300.0, 0.1 * g_cam_alt) : 300.0)) { ver_at = c; ++g_view_ver; }
+    if (!(g_been.back().round && g_been.back().outside) && far_from(c, ver_at, g_been.back().round ? std::max(300.0, 0.1 * g_cam_alt) : 300.0)) { ver_at = c; ++g_view_ver; }
     Vec3 e, n, u;
     geo::enu_axes(g_cam_lat, g_cam_lon, e, n, u);
     double top[6];
@@ -1529,24 +1544,33 @@ void tick_been(double now, const Vec3& craft, double craft_alt) {
     for (const Trail& t : g_trail) r = std::max(r, t.r);
     Been b;
     double same = std::max(200.0, 0.12 * std::max(0.0, g_cam_alt));  // closer to the camera or another one: tells nothing new
-    const double* round = std::lower_bound(std::begin(kRoundM), std::end(kRoundM), r);
+    // The middle of the round is the aircraft. A camera that leaves it takes the round along, in long steps.
+    Vec3& middle = g_middle;
+    static bool outside = false;
+    bool& own = g_middle_own;
+    static double out_t = -1e18;
+    auto beside = [&](const Vec3& p) { const Vec3 d = c - p; const double h = d.dot(u); return std::sqrt(std::max(0.0, d.dot(d) - h * h)); };
+    const double from_craft = beside(craft);
+    if (from_craft < (own ? 0.8 : 1.0) * kRoamM) { own = false; middle = craft; }
+    else if (!own || beside(middle) > 0.6 * kRoamM) { own = true; middle = craft + (from - u * from.dot(u)); }
     const double agl = dr_agl ? XPLMGetDataf(dr_agl) : 0.0;
     static bool aloft = false;
     if (agl > 1200) aloft = true; else if (agl < 800) aloft = false;
-    const bool outside = r > kRoundFromM;
-    if ((outside || aloft) && round != std::end(kRoundM)) {
-        r = *round;
+    if (r > kRoundFromM) out_t = now;
+    outside = now - out_t < kOutsideS * 1e6;
+    if (outside || aloft) {
+        r = kRoundM;
         same = 0.2 * r;  // the aircraft flies on: a new round now and then
         geo::enu_axes(g_cam_lat, g_cam_lon, e, n, u);
         b.round = true;
-        b.coarse = kRoundCoarse[round - kRoundM];
+        b.coarse = kRoundCoarse;
         b.outside = outside;
         const double up = std::min(r, std::max(500.0, 14000.0 - craft_alt)), side = std::max(0.34 * r - agl, -0.34 * r);  // above the aircraft
-        b.mid = craft + u * (0.5 * (up + side));
-        b.at[b.n++] = craft + u * up;
-        b.at[b.n++] = craft;  // and from close by: all the lamps right around it
-        for (const Vec3& to : {e, e * -1.0, n, n * -1.0}) b.at[b.n++] = craft + to * (0.94 * r) + u * side;
-    } else if (outside)
+        b.mid = middle + u * (0.5 * (up + side));
+        b.at[b.n++] = middle + u * up;
+        b.at[b.n++] = middle;  // and from close by: all the lamps right around it
+        for (const Vec3& to : {e, e * -1.0, n, n * -1.0}) b.at[b.n++] = middle + to * (0.94 * r) + u * side;
+    } else if (r > kRoundFromM)
         for (int j = 0; j < 6; ++j) {
             const Vec3& p = g_trail[best[j]].at;
             bool fresh = far_from(p, c, same);
@@ -1572,6 +1596,37 @@ void tick_been(double now, const Vec3& craft, double craft_alt) {
     g_been.push_back(b);
     ++g_view_ver;
     if (g_been.size() > 20000) { g_been.pop_front(); ++g_been_first; }
+}
+// The lights are fixed: seen from outside, nothing about a piece hangs on where the camera is (user: "make the lights fixed from
+// ALL positions"; one flight wrote 33,000 files for 1,000 pieces, nearly all because the camera had moved).
+bool fixed_lights() { return g_been.back().round && g_been.back().outside; }
+float g_spot = 0.0006f;                // spike::SpotView::spot for the view as it is now
+double g_zoom_t = -1e18;               // when the zoom last changed
+bool g_zoom_new = false;
+// How close together lamps may look in a far file before they become one, for the view as it is now.
+float far_spot_now() { return g_spot * (g_been.back().round ? g_qspec.fixed : g_qspec.swing) / g_qspec.spot; }
+// The picture is zoomed in or out so much that the far file has clearly too few lamps, or far too many.
+float zoomed(const Cell& c) {  // 0: no
+    const float k = c.far_spot > 0 && g_walk_t - g_zoom_t > 1e6 ? far_spot_now() / c.far_spot : 1;
+    return k < 1 / 1.6f || k > 2 ? k : 0;
+}
+// Nearest and farthest the camera may be from a piece.
+void reach_of(const Cell& c, double& lo, double& hi) {
+    lo = c.near_m; hi = c.near_m + 2 * c.radius;
+    const Been& b = g_been.back();
+    if (!b.round) return;
+    const Vec3 O = geo::to_ecef(c.lat, c.lon, c.h);
+    const double d = (O - b.at[1]).len();  // from the middle
+    lo = std::min(lo, std::max(0.0, d - kRoamM - c.radius));
+    hi = std::max(hi, d + kRoamM + c.radius);
+}
+uint8_t far_states(const Cell& c) {
+    double lo, hi;
+    reach_of(c, lo, hi);
+    uint8_t s = spike::glow_states(lo, hi, g_ground_mid);
+    // Far out only the second strength, unless it changes much between a low camera and one high above the round.
+    if (s == spike::kGlowFar && g_been.back().round && spike::glow_far(lo + kRoamM, (float)std::min(1.0, 14000 / (lo + kRoamM))) > 1.25) s = kBothStates;
+    return s;
 }
 void add_been(const Cell& c, spike::FarView& v, const Been& b) {
     if (b.n == 0) return;
@@ -1642,14 +1697,14 @@ constexpr float kHoldGlow = 1.6f, kTakeNew = 0.6f;  // kTakeNew: share of all th
 constexpr double kLeanUseS = 2.0;      // not worth it for a camera that is away sooner: the far files do for all of a swing
 constexpr double kHoldAfterS = 6.0;
 constexpr float kLeanOff = 1.6f;       // in flight: this many times as far beside its places as a new one may be
+constexpr double kRush = 150.0;        // m/s: faster than this a camera is gone again before finer pieces near it are of use
+double g_rush_t = -1e18;
 double g_stir_t = -1e18;               // when the camera last moved by itself
 constexpr float kLeanLight = 1.15f;    // a change of the glow within them that needs both strengths
 constexpr double kLeanPerS = 250;      // files asked for in a second: as many as X-Plane loaded in a user's flight (254)
 Vec3 g_way, g_cam_up, g_cam_fwd;       // velocity of the camera, m/s; up and the way it looks (earth frame)
 double g_stir = 0;                     // how fast it moved lately by itself, neither at rest nor carried by the aircraft
 double g_view_half = 1;                // half the view, corner to corner, radians
-float g_spot = 0.0006f;                // spike::SpotView::spot for the view as it is now
-double g_zoom_t = -1e18;               // when the zoom last changed
 uint32_t g_lean_ver = 1;               // goes up when the camera moved or zoomed: lean files are looked at again
 double g_lean_budget = 0;              // lean files that may be asked for this frame
 double g_cam_dt = 0;                   // seconds since the last frame
@@ -1666,6 +1721,7 @@ void tick_camera(double now, const Vec3& craft) {
     if (f.len() < 2000) g_fly = g_fly + (f - g_fly) * k;
     g_stir = std::max(std::min({v.len(), (v - f).len(), (v - g_fly).len(), 2000.0}), g_stir * std::exp(-dt / 0.6));
     if (g_stir > 20) g_stir_t = now;
+    if (g_stir > kRush) g_rush_t = now;
     g_cam_up = g_cam_ecef * (1 / std::max(1.0, g_cam_ecef.len()));
     // A headset has finer pixels than its window says; a Mac may report half of its real ones.
     const double fov = std::clamp(dr_fov ? (double)XPLMGetDataf(dr_fov) : 72.5, 2.0, 150.0) * geo::kDeg;
@@ -1678,7 +1734,8 @@ void tick_camera(double now, const Vec3& craft) {
     const float spot_px = g_qspec.spot;
     float spot = (float)(spot_px * 2 * std::tan(fov / 2) / (std::max(w, 1280) * kReal));
     if (dr_vr && XPLMGetDatai(dr_vr)) spot = std::min(spot, spot_px * 0.00045f);
-    if (std::fabs(spot / g_spot - 1) > 0.01f) { g_zoom_t = now; ++g_lean_ver; }
+    if (std::fabs(spot / g_spot - 1) > 0.01f) { g_zoom_t = now; ++g_lean_ver; g_zoom_new = true; }
+    else if (g_zoom_new && now - g_zoom_t > 1.1e6) { g_zoom_new = false; ++g_view_ver; }  // (zoomed)
     g_spot = spot;
     g_view_half = std::atan(std::tan(fov / 2) * std::hypot(1.0, w > 0 && h > 0 ? (double)h / w : 1.0));
     XPLMCameraPosition_t cp{};
@@ -1715,6 +1772,7 @@ void sky_result(Cell& c, uint8_t hid) {
 }
 bool behind_hill(int ci) {
     Cell& c = g_cells[ci];
+    if (fixed_lights()) { c.hill = c.cur < 0 && c.hill == kBehind ? kBack : kInSight; return false; }
     c.sky_t = g_walk_t;
     if (!c.sky) {
         if (!g_sky || g_sync_load || g_sky_new <= 0) return false;
@@ -1884,7 +1942,7 @@ void lean_check(Cell& c) {
     if (l.ver == g_lean_ver && l.now.night == g_fx[1]) return;
     l.ver = g_lean_ver;
     l.ok = l.late = false;
-    if (!c.obj[kLeanBand] || l.now.night != g_fx[1]) return;
+    if (!c.obj[kLeanBand] || l.now.night != g_fx[1] || (fixed_lights() && c.obj[kFarBand])) return;  // (seen from outside: the far files alone)
     const LeanFile& f = l.now;
     // A file in use is good for longer than one to change over to.
     const bool swings = g_walk_t - g_stir_t < kHoldAfterS * 1e6;
@@ -1916,10 +1974,12 @@ bool in_view(const Cell& c, double spare) {
 double g_lean_seen_t = 0;  // when one in view was last asked for
 constexpr double kLeanRestS = 1.0;
 bool lean_wanted(const Cell& c, bool unseen_too = false) {
-    return !g_sync_load && !g_day_off && c.want == kFarBand && c.obj[kFarBand] &&
+    return !g_sync_load && !g_day_off && !fixed_lights() && c.want == kFarBand && c.obj[kFarBand] &&
            g_stir * kLeanUseS < kTakeNew * kHoldBeside * (c.near_m + c.radius) &&
            g_walk_t - g_zoom_t > 0.4e6 && ((unseen_too && g_walk_t - g_lean_seen_t > kLeanRestS * 1e6) || in_view(c, 0.3));
 }
+// An outside camera that swings: what it flies past stays as it is. The finest pieces are for one that stays or goes slowly.
+bool passing_by() { return fixed_lights() && g_walk_t - g_rush_t < 2.5e6; }
 void ensure(int ci, int b);
 void lean_ask(int ci) {
     Cell& c = g_cells[ci];
@@ -2063,11 +2123,12 @@ void ensure(int ci, int b) {
                 j.view = flown_on(j.view, c.flown);
             }
             // Lamps that share a spot from everywhere the camera may be are one light here too.
-            j.spots.spot = g_spot * g_qspec.swing / g_qspec.spot;
+            j.spots.spot = far_spot_now();
+            c.far_spot = j.spots.spot;
             if (!j.view.round) j.spots.eye[j.spots.n++] = {(float)j.view.x, (float)j.view.y, (float)j.view.z};
             for (int i = 0; i < j.view.n_also; ++i) j.spots.eye[j.spots.n++] = j.view.also[i];
             FarFile& f = c.far_file;
-            j.view.states = f.states = spike::glow_states(c.near_m, c.near_m + 2 * c.radius, g_ground_mid);
+            j.view.states = f.states = far_states(c);
             cell_box(c, j.box);
             for (int i = 0; i < 4; ++i) spike::glow_range(j.view, j.box[i & 1], j.box[2 + (i >> 1)], &f.near_t[i], &f.far_t[i]);
             c.been = g_been_first + (uint32_t)g_been.size() - 1;
@@ -2136,12 +2197,17 @@ void far_check(int ci, bool now_due = false) {
     Cell& c = g_cells[ci];
     if (c.want != kFarBand || c.fstate[kFarBand] != 2 || !c.obj[kFarBand] || c.stale[kFarBand] || c.loading[kFarBand] || (c.inst && c.fade_step != 255) || c.ghosts) return;
     if (!now_due) {
-        if (g_been.back().round && c.been == g_been_first + g_been.size() - 1 && c.far_file.states != spike::kGlowFar) return;  // written for just this
+        const float zoom = fixed_lights() ? zoomed(c) : 0;
+        if (zoom > 1 && g_less_budget <= 0) return;
+        if (zoom > 1) --g_less_budget;
+        if (zoom) ++g_why[zoom > 1 ? 2 : 0];
+        else if (g_been.back().round && c.been == g_been_first + g_been.size() - 1 && (fixed_lights() || c.far_file.states != spike::kGlowFar)) return;  // written for just this
         const spike::FarView now = full_view(c);
-        const spike::ViewChange ch = spike::view_change(written_view(c, now), now);
+        const spike::ViewChange ch = zoom ? spike::ViewChange{} : spike::view_change(written_view(c, now), now);
         // In reserve in the cockpit: nobody sees it, and the camera cannot get far before it is written again.
         const float most = c.cur == kLeanBand && !g_been.back().outside ? kReserveMore : spike::kViewMore;
-        if (ch.more < most && ch.light < spike::kViewLight) {
+        if (zoom) {
+        } else if (ch.more < most && ch.light < spike::kViewLight) {
             if (ch.less < spike::kViewLess || g_less_budget <= 0 || g_stir < 20) return;  // (else a lean file is shown, or nobody sees it)
             --g_less_budget;
             ++g_why[2];
@@ -2150,6 +2216,7 @@ void far_check(int ci, bool now_due = false) {
             ++g_why[ch.more >= most ? 0 : 1];
         }
     } else {
+        if (fixed_lights() && c.been == g_been_first + g_been.size() - 1) return;  // it has all there is
         if (c.cur == kFarBand && lean_wanted(c)) { lean_ask(ci); return; }
         ++g_why[3];
     }
@@ -2181,12 +2248,12 @@ bool up_to_date(int ci) {
 }
 
 // A big piece much closer than it is ever shown from: its small pieces are, so it needs no file of its own.
-bool too_close(const Node& n, const Cell& c) { return !n.kids().empty() && c.near_m < 0.7 * kSplitK * c.size_m; }
+bool too_close(const Node& n, const Cell& c) { return !n.kids().empty() && c.tree_m < 0.7 * kSplitK * c.size_m; }
 // Past the drawn distance? With a distance set by hand its edge runs through the city, and it moves with the camera: what is on
 // screen stays until it is well past it, or a swing of an outside view switches streets off and on.
 constexpr double kEdgeHold = 1.2;
 double drawn_to(bool shown) { return shown && g_range_km > 0 && g_guard.limit_km <= 0 ? g_vis_radius * kEdgeHold : g_vis_radius; }
-bool too_far(const Node& n, const Cell& c) { return c.near_m > drawn_to(c.cur >= 0 || n.sub); }
+bool too_far(const Node& n, const Cell& c) { return c.edge_m > drawn_to(c.cur >= 0 || n.sub); }
 void visit(Node& n, double cx, double cy, double cz) {
     Cell& c = piece(n);
     const int ci = n.cell;
@@ -2202,6 +2269,11 @@ void visit(Node& n, double cx, double cy, double cz) {
         return;
     }
     c.want = want_band(c);
+    if (passing_by()) {
+        if (c.want < kFarBand) c.want = c.cur >= 0 && c.cur < kFarBand && c.obj[c.cur] ? c.cur : kFarBand;
+        if (!n.sub || c.obj[c.want]) ensure(ci, c.want);  // (kept, for when its pieces are joined again)
+        return;
+    }
     // At once if the glow is wrong: it hangs on the camera's height, which can change fast. Else what is shown is looked at
     // by tick_views, and the rest every 16th walk of its tile (far tiles are walked every 4th frame, so frame/4 keeps every
     // cell in turn).
@@ -2231,7 +2303,7 @@ void deactivate(Node& n) {
 constexpr double kStaggerM = 25000.0;  // tiles further than this are walked every 4th frame
 constexpr double kWalkM = 15.0;          // so are nearer ones with nothing to do, until the camera has moved this far
 constexpr double kWalkBudgetUs = 1500.0;   // the walk itself
-constexpr double kJoinS = 8.0;
+constexpr double kJoinS = 8.0, kJoinOutS = 60.0;  // with an outside view
 // May this piece change now? What the camera sees goes first, and what shows nothing yet: while some of it had to wait in the
 // last frame, the rest waits. (After a jump of the camera, hundreds of pieces behind it used up what X-Plane can take.)
 bool take_switch(const Cell& c, int n = 1) {
@@ -2253,8 +2325,8 @@ bool wants_sub(const Node& n, const Cell& c) {
     const double split = kSplitK * c.size_m;
     // A big piece reaching past the drawn distance would show all of its lights, up to its whole size beyond it
     // (1.1.1: lights ~100 km past a 50 km setting at altitude). It splits, so the pieces past the edge show nothing.
-    const bool edge = !too_far(n, c) && c.near_m + 1.5 * c.size_m > g_vis_radius && c.size_m > 0.04 * g_vis_radius;
-    return edge || (n.sub ? c.near_m < split * (1 + kHyst) : c.near_m < split * (1 - kHyst));
+    const bool edge = !too_far(n, c) && c.edge_m + 1.5 * c.size_m > g_vis_radius && c.size_m > 0.04 * g_vis_radius;
+    return edge || (n.sub ? c.tree_m < split * (1 + kHyst) : c.tree_m < split * (1 - kHyst));
 }
 
 // Can this piece take over from the one it is a quarter of? One that is too close for a file of its own passes that on to its
@@ -2296,8 +2368,8 @@ void walk(Node& n, double cx, double cy, double cz, bool force = false) {
     // Joined again only after a while: an outside view that swings would have pieces split and joined all the time, and
     // every new instance costs X-Plane about 0.12 ms.
     if (want_sub) c.split_t = g_walk_t;
-    else if (n.sub && !g_sync_load && g_walk_t - c.split_t < kJoinS * 1e6) want_sub = true;
-    if (c.near_m < split * 1.3 || n.sub || want_sub)
+    else if (n.sub && !g_sync_load && g_walk_t - c.split_t < (fixed_lights() ? kJoinOutS : kJoinS) * 1e6) want_sub = true;
+    if (c.tree_m < split * 1.3 || n.sub || want_sub)
         for (Node& k : n.kids()) visit(k, cx, cy, cz);  // prefetch the next level
     bool switched = false;
     if (want_sub && !n.sub && c.cur < 0 && !n.kids_live) {
@@ -2399,7 +2471,7 @@ void tick_views() {
         --g_views_left;
         const int less = g_less_budget;
         far_check(ci);
-        if (less > 0 || g_less_budget > 0 || g_stir < 20) c.checked = g_view_ver;
+        if (less > 0 || g_less_budget > 0 || (g_stir < 20 && !(fixed_lights() && zoomed(c) > 1))) c.checked = g_view_ver;
     }
 }
 
@@ -2517,7 +2589,7 @@ void select_lamps() {
                 c.stale[b] = false;
                 continue;
             }
-            if (reach && c.near_m < kKeepNearM) continue;
+            if (reach && std::min(c.near_m, c.edge_m) < kKeepNearM) continue;  // near the camera, or the aircraft it comes back to
             if (!spike::keep_band(b, c.want, c.prep, reach, c.level == 0)) { xp_unload(c.obj[b]); c.obj[b] = nullptr; ++g_unloads; }
         }
     }
@@ -2587,7 +2659,8 @@ void reap_cells() {
 double g_ahead_lat = 0, g_ahead_lon = 0;  // where the aircraft will be in kAheadS (read-ahead centre)
 bool g_ahead_ok = false;
 double g_preload_cap_m = 0;  // > 0 while preloading: only tiles this close
-double tile_near(int lat, int lon) { return tile_near_from(g_cam_lat, g_cam_lon, lat, lon); }
+double g_from_lat = 0, g_from_lon = 0;  // from here: the camera, or with an outside view the aircraft
+double tile_near(int lat, int lon) { return tile_near_from(g_from_lat, g_from_lon, lat, lon); }
 // Distance used to pick and keep tiles: from the camera, or from the read-ahead point (counted a bit further).
 double tile_need(int lat, int lon) {
     double d = tile_near(lat, lon);
@@ -2655,10 +2728,14 @@ void retire_tile(Tile& t, std::vector<int>* keep_shown = nullptr);
 
 void update_tiles() {
     if (!g_zones_resolved && g_airports_ready) resolve_zones();
+    static double high = 0;  // with an outside view the distance only grows
+    high = fixed_lights() ? std::max(high, g_high_alt) : g_high_alt;
+    g_from_lat = g_cam_lat; g_from_lon = g_cam_lon;
+    if (fixed_lights()) { double alt; geo::from_ecef(g_middle, g_from_lat, g_from_lon, alt); }
     // Horizon distance from the camera height, plus 30 km so lamps just below the horizon still show; or the
     // user's distance. Tiles are read a fixed margin further (and ahead along the track), so the far blocks are
     // ready before they come into view, without reading hundreds of km of scenery nobody sees.
-    Radii rr = radii_for(std::max(g_cam_alt, g_high_alt), eff_range_km());  // (not in and out with every swing of an outside view)
+    Radii rr = radii_for(std::max(g_cam_alt, high), eff_range_km());  // (not in and out with every swing of an outside view)
     const double keep_m = rr.load + 60000.0;  // tiles are unloaded only well past the full loading distance
     if (g_preload_cap_m > 0) { rr.vis = std::min(rr.vis, g_preload_cap_m); rr.load = std::min(rr.load, g_preload_cap_m); }
     if (std::fabs(rr.vis - g_vis_radius) > 5000.0 || std::fabs(rr.load - g_radius) > 5000.0)
@@ -2667,11 +2744,11 @@ void update_tiles() {
     g_vis_radius = rr.vis;
     g_radius = rr.load;
     // Poles: tiles stop at 89 N / -90 S; near them every longitude is close, so the whole ring is scanned.
-    double coslat = std::max(0.02, std::cos(std::min(89.0, std::fabs(g_cam_lat)) * geo::kDeg));
+    double coslat = std::max(0.02, std::cos(std::min(89.0, std::fabs(g_from_lat)) * geo::kDeg));
     double reach = g_radius + (g_ahead_ok ? kAheadMaxM : 0.0);
     double dlat = reach / 110574.0, dlon = std::min(180.0, reach / (111320.0 * coslat));
-    for (int la = (int)std::floor(g_cam_lat - dlat); la <= (int)std::floor(g_cam_lat + dlat); ++la)
-        for (int lo = (int)std::floor(g_cam_lon - dlon); lo <= (int)std::floor(g_cam_lon + dlon); ++lo) {
+    for (int la = (int)std::floor(g_from_lat - dlat); la <= (int)std::floor(g_from_lat + dlat); ++la)
+        for (int lo = (int)std::floor(g_from_lon - dlon); lo <= (int)std::floor(g_from_lon + dlon); ++lo) {
             if (la < -90 || la > 89) continue;
             int lon = ((lo + 180) % 360 + 360) % 360 - 180;
             double d = tile_need(la, lon);
@@ -3669,6 +3746,12 @@ float loop_cb(float, float, int, void*) {
         double cla, clo, cal;
         XPLMLocalToWorld(px, py, pz, &cla, &clo, &cal);
         tick_been(t_start, geo::to_ecef(cla, clo, cal), cal);
+        g_craft_x = px; g_craft_y = py; g_craft_z = pz;
+        if (g_middle_own) {
+            double mla, mlo, mal;
+            geo::from_ecef(g_middle, mla, mlo, mal);
+            XPLMWorldToLocal(mla, mlo, mal, &g_craft_x, &g_craft_y, &g_craft_z);
+        }
         tick_camera(t_start, geo::to_ecef(cla, clo, cal));
         tick_sky(t_start);
         tick_cut(t_start);

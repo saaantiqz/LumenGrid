@@ -159,13 +159,14 @@ inline bool keep_band(int band, int want, int prep, bool in_reach, bool root) {
 // little coarser at 4 x zoom. Lights on screen over Los Angeles (view 1), Ultra to Low: 151,000, 135,000, 88,000, 59,000.
 // swing: the same for the files shown while the camera swings, seen from everywhere it may be. High and Ultra: over Los Angeles
 // 1.2 pixels change the picture as much as a camera that moves a quarter of a pixel.
-struct QualitySpec { float alpha, rows, spot, swing; };
+// fixed: the same for the lights around an outside view, which are the same ones from everywhere within 12 km.
+struct QualitySpec { float alpha, rows, spot, swing, fixed; };
 inline QualitySpec quality_spec(int q) {
     switch (std::clamp(q, 0, 3)) {
-        case 0: return {0.0018f, 3.0f, 1.6f, 1.8f};   // Low
-        case 1: return {0.0013f, 2.8f, 1.2f, 1.5f};   // Medium
-        case 2: return {0.0010f, 2.5f, 0.8f, 1.2f};   // High (default)
-        default: return {0.0008f, 1.8f, 0.8f, 1.2f};  // Ultra
+        case 0: return {0.0018f, 3.0f, 1.6f, 1.8f, 3.4f};   // Low
+        case 1: return {0.0013f, 2.8f, 1.2f, 1.5f, 2.8f};   // Medium
+        case 2: return {0.0010f, 2.5f, 0.8f, 1.2f, 2.4f};   // High (default)
+        default: return {0.0008f, 1.8f, 0.8f, 1.2f, 2.4f};  // Ultra
     }
 }
 const char* quality_name(int q);

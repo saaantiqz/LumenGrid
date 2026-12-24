@@ -290,7 +290,7 @@ int main(int argc, char** argv) {
         fake::set("sim/graphics/view/view_pitch", -8); fake::set("sim/graphics/view/field_of_view_deg", fov = 74);
         auto rest = [&] {  // until there is nothing left to do for 3 s
             size_t seen = calls();
-            for (double quiet = now(), t1 = now(); now() - quiet < 1.5 && now() - t1 < 30;) {
+            for (double quiet = now(), t1 = now(); now() - quiet < 3 && now() - t1 < 30;) {
                 fly(kFrame, 0);
                 if (calls() != seen || !stream_idle()) { seen = calls(); quiet = now(); }
             }
@@ -308,21 +308,30 @@ int main(int argc, char** argv) {
         check(g_writes_done == w0 && calls() == c0 && fake::placements == p0, "camera still: no file, no object, nothing moved");
         check(news < 4 * (size_t)frames, "camera still: no memory taken (0; a log line or a look at the ground now and then)");
         // An outside view that swings: it went back to every lamp, 288,000 lights became 480,000 and the city looked different
-        // (user's flight, 2026-12-23). Once at 1,200 m/s to the side and back, once slowly.
-        } else for (const double most : {1200.0, 300.0}) {
+        // (user's flight, 2026-12-23). Once at 1,200 m/s to the side and back, once slower.
+        } else for (const double most : {1200.0, 500.0}) {
             size_t peak = 0, held = 0;
             const double w = 0.5, reach = most / w;
-            const size_t f0 = g_writes_done;
+            // The first swing takes the city to the outside view, once. After it the lights are fixed.
+            if (most > 1000) {
+                for (double t = 0; t < 3.1416 / w; t += kFrame) { side = reach * std::sin(t * w); fly(kFrame, 0); }
+                side = 0;
+                rest();
+            }
+            const size_t f0 = g_writes_done, l0 = fake::calls.load, i0 = fake::calls.create, held0 = held_lights();
+            size_t least = held0;
             for (double t = 0; t < 3.1416 / w; t += kFrame) {
                 side = reach * std::sin(t * w);
                 fly(kFrame, 0);
-                if (((int)(t / kFrame) & 15) == 0) { peak = std::max(peak, drawn_now(x, high, side, -8, fov).seen); held = std::max(held, held_lights()); }
+                if (((int)(t / kFrame) & 15) == 0) { peak = std::max(peak, drawn_now(x, high, side, -8, fov).seen); held = std::max(held, held_lights()); least = std::min(least, held_lights()); }
             }
             side = 0;
-            const double files = (double)(g_writes_done - f0) * w / 3.1416;
+            const size_t files = g_writes_done - f0, loads = fake::calls.load - l0, made = fake::calls.create - i0;
             rest();
             const size_t after = drawn_now(x, high, 0, -8, fov).seen;
-            std::printf("camera swings at %.0f m/s: at most %zu lights on screen, %zu held, %.0f files/s; %zu when it is still again\n", most, peak, held, files, after);
+            std::printf("camera swings at %.0f m/s: at most %zu lights on screen, %zu to %zu held, %zu files written, %zu loaded, %zu objects made; %zu when it is still again\n", most, peak, least, held, files, loads, made, after);
+            check(files == 0 && loads < 40 && made < 40, "a swinging camera: the lights are fixed, nothing is written or loaded again (0)");
+            check(held < held0 * 1.01 && least > held0 * 0.99, "a swinging camera: the same lights are held");
             check(peak < (most > 1000 ? 115000 : 91000) && held < 640000, "a swinging camera: hardly more lights on screen than one at rest, and in all (92,000 and 73,000; 510,000)");
         }
         if (!swings && !town_ahead) {
@@ -385,6 +394,15 @@ int main(int argc, char** argv) {
         const size_t w0 = g_writes_done, p0 = fake::placements;
         const bool loading = p.name == all[10].name || p.name == all[11].name;
         const uint32_t stalls0 = g_hold.stalls;
+        // A take-off starts on the runway. The first part would else begin with a fall from 7,650 m in one frame, which is a new
+        // flight in X-Plane, with everything loaded before it is shown.
+        for (int i = &p == &parts[0] && p.climb ? -(int)(5 / kFrame) : 0; i < 0; ++i) {
+            fake::set("sim/flightmodel/position/local_y", p.craft);
+            fake::set("sim/flightmodel/position/y_agl", p.craft);
+            fake::set("sim/graphics/view/field_of_view_deg", p.at(0).fov);
+            cam(p.at(0).x, p.at(0).y + p.craft, p.at(0).z);
+            frame(kFrame);
+        }
         for (int i = 0; i < n; ++i) {
             if (i == n - (int)kFps) rest0 = g_writes_done;
             const bool busy = loading && i * kFrame < 6;
@@ -458,7 +476,7 @@ int main(int argc, char** argv) {
             const bool easy = !p.fast;  // the camera of a flight, or at rest: nothing to see at all
             if (p.name != all[12].name) check(stray < 12 && (!easy || calm < 2), "a lean file is only shown near the places it is for");
             if (p.name != all[12].name) check(behind < (easy ? 2 : 12), "outside the view too, a little later");
-            if (p.name == all[7].name) check(lean > 25, "a camera at rest gets lean files");
+            if (p.name == all[7].name) check(lean == 0, "outside the lights are fixed: no file for where the camera is");
             check(easy ? wrong[1] < 2 && wrong_max[1] < 8 : wrong[1] < 15 && wrong_max[2] < 8, "the glow follows the camera");
         }
     }
