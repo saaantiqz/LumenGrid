@@ -326,6 +326,7 @@ int main(int argc, char** argv) {
         const bool swings = std::strchr(only, 'e'), town_ahead = std::strchr(only, 'f'), away = std::strchr(only, 'g');
         if (town_ahead || away) {
         } else if (!swings) {
+        fly(kKeepS + 1, 0);  // objects nobody needs any more are kept for kKeepS, then unloaded once
         start(); fly(5, 0); say("camera still", 5);
         check(g_writes_done == w0 && calls() == c0 && fake::placements == p0, "camera still: no file, no object, nothing moved");
         check(news < 4 * (size_t)frames, "camera still: no memory taken (0; a log line or a look at the ground now and then)");

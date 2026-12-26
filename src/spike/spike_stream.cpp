@@ -111,7 +111,15 @@ constexpr float kXpLampLodM = 750.0f;
 constexpr double kHyst = 0.06;
 constexpr double kProbeM = 60000.0;                // tiles this close are measured with terrain probes
 constexpr int kElevN = 256;                        // DSF terrain grid per tile (~400 m)
-constexpr int kMaxInFlight = 6, kMaxInFlightSeen = 24;  // files X-Plane loads at once; the second for lights on screen or waited for
+// Objects are loaded on the main thread, never with XPLMLoadObjectAsync. X-Plane 12.4.5 looks up an object file's datarefs
+// through the XPLM, and on the way out the XPLM checks for a plugin that forgot XPLMEndWeatherUpdate(). It keeps which plugin
+// updates the weather for the whole process, but which plugins are running for each thread: seen from X-Plane's loader thread,
+// a weather plugin in the middle of a correct update has "forgotten" it. The XPLM then ends the update itself, which comes to
+// the same check again, without end: stack overflow (three crashes on 26 Dec 2026, WXPlane updating the weather). On the main
+// thread no other plugin can be in the middle of an update. A file takes well under a millisecond (4539 written and loaded in
+// 1.7 s, in the preload of such a flight).
+constexpr double kLoadUs = 1500.0, kLoadSeenUs = 5000.0;  // a frame's loads; the second while lights on screen wait for theirs
+constexpr int kHeldLoads = 4;                             // a frame while changes are held back: only for lights on screen
 // Dusk switch-on: photocells turn lamps on one by one around sunset. Published value = share of switch-on
 // groups that are on (0, 1/4, ..., 1); objects hide group k while it is <= (k + 0.5) / 4.
 constexpr const char* kDuskDataref = "lumengrid/dusk";
@@ -338,8 +346,9 @@ void hold_tick(double now, double dt) {
     if (g_hold.loading) g_hold.loading_s += dt;
 }
 struct XpStat { uint32_t n = 0, slow = 0; double us = 0, max = 0; };
-XpStat g_xps[4], g_xpf[4];  // create, destroy, position, unload: since the last status line / this frame
-const char* const kXpNames[4] = {"create", "destroy", "position", "unload"};
+constexpr int kXpCalls = 5;
+XpStat g_xps[kXpCalls], g_xpf[kXpCalls];  // create, destroy, position, unload, load: since the last status line / this frame
+const char* const kXpNames[kXpCalls] = {"create", "destroy", "position", "unload", "load"};
 void xp_note(int k, double t0) {
     const double us = qpc_us() - t0;
     for (XpStat* s : {&g_xps[k], &g_xpf[k]}) { ++s->n; s->us += us; s->max = std::max(s->max, us); if (us > kXpBlockUs) ++s->slow; }
@@ -362,6 +371,7 @@ XPLMInstanceRef xp_create(XPLMObjectRef o, const char** drefs) { const double t 
 void xp_destroy(XPLMInstanceRef i) { const double t = qpc_us(); XPLMDestroyInstance(i); xp_note(1, t); }
 void xp_pos(XPLMInstanceRef i, const XPLMDrawInfoDouble_t* p, const float* fx) { const double t = qpc_us(); XPLMInstanceSetPositionDouble(i, p, fx); xp_note(2, t); }
 void xp_unload(XPLMObjectRef o) { const double t = qpc_us(); XPLMUnloadObject(o); xp_note(3, t); }
+XPLMObjectRef xp_load(const char* path) { const double t = qpc_us(); XPLMObjectRef o = XPLMLoadObject(path); xp_note(4, t); return o; }
 // Switches this frame may make: what g_xp_limit_us buys at the recent cost, 1..48.
 int xp_switch_allowance() {
     if (g_xp_busy || g_hold.on || qpc_us() < g_hold.quiet_until) return 0;
@@ -1111,6 +1121,7 @@ size_t g_loads_done = 0, g_unloads = 0, g_writes_done = 0, g_swaps = 0, g_tiles_
 double g_probe_ms = 0;
 
 struct LoadRef { int cell; uint32_t gen; int band; uint16_t wg; double t_req; FarFile far_file; LeanFile lean; };
+LoadRef* g_loading = nullptr;  // the load going on right now (tests)
 // Fade-in steps (see tick_fades).
 constexpr int kFadeSteps = 4, kFadeSets = 48, kDissolveSets = 200;  // (X-Plane takes about 1 us for each)
 constexpr double kFadeS = 1.6;
@@ -2560,7 +2571,7 @@ void select_lamps() {
     step_time(S_WALK, t_walk - t_sel0);
     if (t_walk - t_sel0 > 50e3) {
         std::string calls;
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < kXpCalls; ++k) {
             char b[96];
             std::snprintf(b, sizeof b, "%s %s %u (max %.1f ms, %u slow)", k ? "," : "", kXpNames[k], g_xpf[k].n, g_xpf[k].max / 1000, g_xpf[k].slow);
             calls += b;
@@ -2571,12 +2582,18 @@ void select_lamps() {
     }
     std::sort(g_load_reqs.begin(), g_load_reqs.end(), [](const LoadReq& a, const LoadReq& b) { return a.prio < b.prio; });
     g_seen_waiting = 0;
+    int held_left = kHeldLoads;
     for (const LoadReq& r : g_load_reqs) {
-        if (g_loads_pending >= kMaxInFlightSeen) { g_seen_waiting = 1; break; }
-        if (!r.seen && g_loads_pending >= kMaxInFlight) continue;
-        if (g_sync_load && qpc_us() > g_sync_deadline) break;  // preload: never past its time limit, even mid-pass
         Cell& c = g_cells[r.cell];
         if ((c.obj[r.band] && !c.stale[r.band]) || c.loading[r.band]) continue;
+        if (g_sync_load) {
+            if (qpc_us() > g_sync_deadline) break;  // preload: never past its time limit, even mid-pass
+        } else {
+            const double now = qpc_us(), spent = now - t_walk;
+            if (now < g_hold.quiet_until || spent > kLoadSeenUs || held_left <= 0) { g_seen_waiting = 1; break; }
+            if (!r.seen && (g_hold.on || spent > kLoadUs)) continue;
+            if (g_hold.on) --held_left;
+        }
         c.loading[r.band] = true;
         ++g_loads_pending;
         char suffix[24];
@@ -2584,8 +2601,10 @@ void select_lamps() {
         std::string p = g_rel_gen + c.path + suffix;
         for (auto& ch : p)
             if (ch == '\\') ch = '/';
-        if (g_sync_load) loaded_cb(XPLMLoadObject(p.c_str()), new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us(), c.far_file, r.band == kLeanBand ? c.lean->file : LeanFile{}});
-        else XPLMLoadObjectAsync(p.c_str(), loaded_cb, new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us(), c.far_file, r.band == kLeanBand ? c.lean->file : LeanFile{}});
+        LoadRef* ref = g_loading = new LoadRef{r.cell, c.gen, r.band, c.wg[r.band], qpc_us(), c.far_file, r.band == kLeanBand ? c.lean->file : LeanFile{}};
+        const XPLMObjectRef o = g_sync_load ? XPLMLoadObject(p.c_str()) : xp_load(p.c_str());
+        g_loading = nullptr;
+        loaded_cb(o, ref);
     }
     double t_load = qpc_us();
     step_time(S_LOAD, t_load - t_walk);
@@ -3860,7 +3879,7 @@ float loop_cb(float, float, int, void*) {
             steps += t;
         }
         std::string calls;
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < kXpCalls; ++k) {
             char t[96];
             std::snprintf(t, sizeof t, "%s%s %u/%.0f/%.0f", k ? ", " : "", kXpNames[k], g_xps[k].n, g_xps[k].n ? g_xps[k].us / g_xps[k].n : 0.0, g_xps[k].max);
             calls += t;
