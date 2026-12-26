@@ -29,6 +29,8 @@ void no_glow(spike::FarView& v) {
     v.states = spike::kGlowNear;
 }
 void loaded(const void* obj, void* ref) {
+    if (!ref) ref = g_loading;  // loaded on the main thread: X-Plane gets no ref
+    if (!ref || g_sync_load) return;
     const LoadRef& r = *(const LoadRef*)ref;
     const Cell& c = g_cells[r.cell];
     File f;

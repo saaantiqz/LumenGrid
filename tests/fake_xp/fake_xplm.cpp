@@ -522,9 +522,14 @@ void XPLMInstanceSetPositionDouble(XPLMInstanceRef r, const XPLMDrawInfoDouble_t
     for (int k = 0; k < i.n && k < 8; ++k) i.p.value[k] = v[k];
     ++placements;
 }
-XPLMObjectRef XPLMLoadObject(const char* path) { return (XPLMObjectRef)read_obj(path); }
 void (*fake::load_asked)(const void*, void*) = nullptr;
+XPLMObjectRef XPLMLoadObject(const char* path) {
+    const XPLMObjectRef o = (XPLMObjectRef)read_obj(path);
+    if (fake::load_asked) fake::load_asked(o, nullptr);
+    return o;
+}
 void XPLMLoadObjectAsync(const char* path, XPLMObjectLoaded_f f, void* r) {
+    bad("an object loaded in the background: X-Plane 12.4.5 overflows its stack when a plugin updates the weather meanwhile");
     const XPLMObjectRef o = (XPLMObjectRef)read_obj(path);
     if (fake::load_asked) fake::load_asked(o, r);
     if (cfg.load_frames > 0) g_loads.push_back({f, r, g_cycle + cfg.load_frames, o}); else f(o, r);
