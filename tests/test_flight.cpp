@@ -12,8 +12,11 @@ namespace plat { double test_now_us(); }
 #include "../src/spike/spike_stream.cpp"
 #undef now_us
 
+#include <array>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <new>
 
 #include "fake_xp/fake_xplm.h"
@@ -30,7 +33,7 @@ void operator delete(void* p, size_t) noexcept { std::free(p); }
 namespace fs = std::filesystem;
 // Parts whose numbers must be the same on every computer, however fast or busy it is: a fixed clock, and the workers finish what
 // a frame asks for before the next one. The other parts fly in real time: whether the workers keep up is part of what they check.
-constexpr const char* kFixed = "e";
+constexpr const char* kFixed = "ehij";
 static bool t_fixed = false;
 static std::atomic<double> t_clock_us{1e9};
 // Nothing outside: no web, no clipboard, no windows of the system.
@@ -59,10 +62,13 @@ double shown_glow(const Cell& c, const FarShown& s, const float* value, double* 
     *want = 0;
     for (int i = 0; i < 4; ++i) {
         const Corner k = corner(v, b, i);
-        const double p = spike::glow_share(k.d, g_ground_mid), on = s.states == kBothStates ? value[3 + i] : s.states == spike::kGlowFar ? 1 : 0;
-        *want += spike::glow_near(k.d, k.down) * (1 - p) + spike::glow_far(k.d, k.down) * p;
-        if (c.cur == kLeanBand && !s.states) has += c.lean->now.lit[i];  // one strength: what it was written for
-        else has += s.near_t[i] * (1 - on) + s.far_t[i] * on;
+        const double p = spike::glow_share(k.d, g_ground_mid), on = s.states == kBothStates ? std::max(0.0f, value[3 + i]) : s.states == spike::kGlowFar ? 1 : 0;
+        // Seen flat: what is wanted then, and the lamps that are off. (A far file shows an eighth of what it holds at least: kThinLeast.)
+        const double lit = s.spare ? s.flat[i] * spike::part_on((int)std::lround(16 * value[7])) : s.thin ? spike::part_on((int)std::lround(-16 * std::min(0.0f, value[3 + i]))) : 1;
+        const double all = (spike::glow_near(k.d, k.down) * (1 - p) + spike::glow_far(k.d, k.down, g_ground_mid) * p) * spike::flat_share(k.d, k.down, g_wide);
+        *want += s.thin ? std::max(all, (double)kThinLeast * (s.states == kBothStates ? s.near_t[i] : 1)) : all;
+        if (c.cur == kLeanBand && !s.states) has += c.lean->now.lit[i] * lit;  // one strength: what it was written for
+        else has += (s.near_t[i] * (1 - on) + s.far_t[i] * on) * lit;
     }
     return has;
 }
@@ -92,6 +98,50 @@ Look look(double fov, const Vec3& next) {
         for (const Ghost& g : d.out)
             if (g_cells[g.cell].gen == g.gen && g.far_now.states) one(g_cells[g.cell], g.inst, g.pose, g.far_now, g.held * (kFadeSteps - d.step) / kFadeSteps);
     return o;
+}
+
+// The picture as X-Plane shows it, 1920 x 1080, by the strength measured on its dots (docs/07 and 08): what one sees change.
+struct Picture { std::vector<float> at; double light = 0; size_t seen = 0, shown = 0, copies = 0, blocks = 0; };
+Picture picture_now(double x, double y, double z, double heading, double pitch, double fov) {
+    struct Work { sim::Camera cam; Picture p; } w;
+    w.cam.x = x; w.cam.y = -z; w.cam.z = y; w.cam.hdg = heading; w.cam.pitch = pitch; w.cam.fov = fov;
+    w.cam.set();
+    w.p.at.assign(1920 * 1080, 0);
+    std::vector<fake::DrawnInstance> list;
+    fake::each_light([](const fake::LightCall& l, void* ref) {
+        Work& o = *(Work*)ref;
+        if (l.hidden_by) { ++o.p.copies; return; }
+        ++o.p.shown;
+        double sx, sy, dist;
+        if (l.cd <= 1 || !o.cam.project(l.x, -l.z, l.y, sx, sy, dist) || sx < 2 || sy < 2 || sx >= 1918 || sy >= 1078) return;
+        ++o.p.seen;
+        const double hz = dist / 60000, strong = 0.2 / std::pow(85.0, 0.72) * std::pow(l.cd / (dist * dist * 1e-6), 0.72) * std::exp(-hz * hz);
+        const int px = (int)sx, py = (int)sy;
+        const double fx = sx - px - 0.5, fy = sy - py - 0.5;
+        for (int b = -1; b <= 1; ++b) for (int a = -1; a <= 1; ++a) o.p.at[(size_t)(py + b) * 1920 + px + a] += (float)(strong * std::exp(-((b - fy) * (b - fy) / 0.95 + (a - fx) * (a - fx) / 1.25)));
+    }, &w, &list);
+    for (const auto& i : list) w.p.blocks += i.blocks;
+    for (float& v : w.p.at) { v = 255 * std::pow(1 - std::exp(-v - 0.0012f), 1 / 2.2f); w.p.light += v; }
+    w.p.light /= w.p.at.size();
+    return w.p;
+}
+// Of two pictures: how much light changed, as a share of all of it (%), and how many squares of 24 x 24 pixels changed by more than 6 of 255 levels.
+struct Change { double light = 0; int squares = 0; };
+Change between(const Picture& a, const Picture& b) {
+    Change c;
+    double sum = 0, all = 0;
+    const float dark = 255 * std::pow(1 - std::exp(-0.0012f), 1 / 2.2f);
+    for (int by = 0; by < 45; ++by) for (int bx = 0; bx < 80; ++bx) {
+        double one = 0;
+        for (int y = by * 24; y < by * 24 + 24; ++y) for (int x = bx * 24; x < bx * 24 + 24; ++x) {
+            const size_t i = (size_t)y * 1920 + x;
+            one += a.at[i] - b.at[i]; all += b.at[i] - dark;
+        }
+        sum += std::fabs(one);
+        c.squares += std::fabs(one) / 576 > 6;
+    }
+    c.light = 100 * sum / std::max(all, 1.0);
+    return c;
 }
 
 int fails = 0;
@@ -129,7 +179,7 @@ std::shared_ptr<const spike::HillTile> ridges() {
 }
 size_t hidden_by_hills() {
     size_t n = 0;
-    for (size_t i = 0; i < g_cells.size(); ++i) { const Cell& c = g_cells[(int)i]; if (c.alive && !c.dying && c.hill == kBehind && c.cur < 0 && c.want >= 0 && c.stamp > g_walk_t - 1e6) n += c.lights[c.want]; }
+    for (size_t i = 0; i < g_cells.size(); ++i) { const Cell& c = g_cells[(int)i]; if (c.alive && !c.dying && c.hill == kBehind && c.cur < 0 && c.want >= 0 && stamp_of(c) > g_walk_t - 1e6) n += c.lights[c.want]; }
     return n;
 }
 // Lights of pieces that are not shown although no ground hides them from the camera as it is now, and all lights that should be shown.
@@ -170,6 +220,28 @@ Drawn drawn_now(double x, double y, double z, double pitch, double fov) {
     for (const auto& i : list) d.blocks += i.blocks;
     return d;
 }
+// What X-Plane's far limit leaves out: an object that lies as a whole more than `limit` straight ahead of the camera.
+struct Limit { size_t pieces = 0, lights = 0, cut = 0; };
+Limit beyond_limit(double x, double y, double z, double heading, double limit) {
+    struct Box { double lo[3] = {1e18, 1e18, 1e18}, hi[3] = {-1e18, -1e18, -1e18}; size_t shown = 0; };
+    std::map<const void*, Box> all;
+    fake::each_light([](const fake::LightCall& l, void* ref) {
+        Box& b = (*(std::map<const void*, Box>*)ref)[l.inst];
+        const double p[3] = {l.x, l.y, l.z};
+        for (int k = 0; k < 3; ++k) { b.lo[k] = std::min(b.lo[k], p[k]); b.hi[k] = std::max(b.hi[k], p[k]); }
+        b.shown += !l.hidden_by && l.cd > 1;
+    }, &all);
+    const double fx = std::sin(heading * geo::kDeg), fz = -std::cos(heading * geo::kDeg);
+    Limit r;
+    for (const auto& [inst, b] : all) {
+        if (!b.shown) continue;
+        const double half = 0.5 * std::sqrt((b.hi[0] - b.lo[0]) * (b.hi[0] - b.lo[0]) + (b.hi[1] - b.lo[1]) * (b.hi[1] - b.lo[1]) + (b.hi[2] - b.lo[2]) * (b.hi[2] - b.lo[2]));
+        ++r.pieces; r.lights += b.shown;
+        r.cut += (0.5 * (b.lo[0] + b.hi[0]) - x) * fx + (0.5 * (b.lo[2] + b.hi[2]) - z) * fz - half > limit;
+    }
+    (void)y;
+    return r;
+}
 // The light the far pieces in view show, as a multiple of what they should show from here (2.0's look: far_lights for the view
 // as it is). In 2.0 testing a lean file written for a place further on was up to four times too dark, with every strength right.
 struct Shine { double all = 0, low = 1e9, high = 0; int pieces = 0, off = 0; };
@@ -180,10 +252,12 @@ Shine shine_now() {
     Shine s;
     double sum = 0, want_sum = 0;
     for (int ci : g_live) {
-        const Cell& c = g_cells[ci];
+        Cell& c = g_cells[ci];
+        catch_up(c);
         if (!c.inst || !is_far(c.cur) || c.hidden || c.fade_step != 255 || c.ghosts || c.lights[c.cur] < 40 || !in_view(c, 0)) continue;
         spike::FarView v = full_view(c);
         v.states = spike::glow_states(c.near_m, c.near_m + 2 * c.radius, g_ground_mid);
+        v.flat = 1; v.flat_at = {(float)v.x, (float)v.y, (float)v.z};
         std::vector<spike::LodLight> out;
         spike::far_lights(spike::piece_lights(*c.src), v, out);
         float b[4];
@@ -226,7 +300,7 @@ int main(int argc, char** argv) {
     fake::cfg.lat0 = real ? 33.94 : 50.5; fake::cfg.lon0 = real ? -118.40 : 8.5;
     fake::cfg.load_frames = 1;  // as in the sim: a user's log shows up to 21 files a frame at 12 FPS (254 a second)
     fake::cfg.loads_a_frame = 21;
-    fake::cfg.read_objects = only && std::strpbrk(only, "defg");
+    fake::cfg.read_objects = only && std::strpbrk(only, "defghijr");
     fake::begin();
     fake::load_asked = film::loaded;
     auto cam = [](double x, double y, double z) {
@@ -240,9 +314,19 @@ int main(int argc, char** argv) {
     double fov = 83;
     fake::set("sim/graphics/view/field_of_view_deg", fov);
     cam(0, ph, 0);
+    // Light files of the last flight, and of one whose files were not all deleted: gone once the workers have time for it.
+    for (const char* d : {"generated/t+50+008_1", "generated/t+50+009_2", "generated_old1/t+51+008_3"}) {
+        fs::create_directories(plug / d);
+        for (int i = 0; i < 40; ++i) std::ofstream(plug / d / ("q8_" + std::to_string(i) + "_2.obj")) << "I\n";
+    }
+    std::ofstream(plug / "generated/q8_1_1_2.obj") << "I\n";
+    std::ofstream(plug / "generated/notes.txt") << "mine";
+    fs::create_directories(plug / "generated_old_pictures"); std::ofstream(plug / "generated_old_pictures/one.txt") << "mine";
+    if (const char* from = std::getenv("LG_CACHE")) for (const auto& e : fs::directory_iterator(from)) fs::copy_file(e.path(), plug / "cache" / e.path().filename());
     char a[256], b[256], c[256];
     check(XPluginStart(a, b, c) == 1, "plugin starts");
     XPluginEnable();
+    check(!fs::exists(plug / "generated/t+50+008_1") && !fs::exists(plug / "generated/q8_1_1_2.obj"), "old light files are out of the way at once");
     for (int i = 0; i < 4000 && !g_scenery_ready; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     check(g_scenery_ready, "the scenery is read");
     if (!real) {
@@ -280,7 +364,7 @@ int main(int argc, char** argv) {
 
     // The guard: the limits are a quarter above what it takes now (in brackets), so a change that brings lights, copies, files
     // or work back fails here.
-    if (only && std::strpbrk(only, "defg")) {
+    if (only && std::strpbrk(only, "defgh")) {
         double x = 0, high = 2500, side = 0;
         size_t w0 = 0, p0 = 0, c0 = 0, n0 = 0, news = 0, news_max = 0;
         double ms = 0;
@@ -323,8 +407,8 @@ int main(int argc, char** argv) {
         constexpr double kOut = 1500;  // beside the aircraft: an outside view
         // How much of the far light shown is made for the camera's own place.
         auto own_light = [] { size_t own = 0, all = 0; for (int ci : g_live) { const Cell& c = g_cells[ci]; if (!is_far(c.cur)) continue; all += c.held_n; own += c.cur == kLeanBand ? c.held_n : 0; } return 100.0 * own / std::max<size_t>(1, all); };
-        const bool swings = std::strchr(only, 'e'), town_ahead = std::strchr(only, 'f'), away = std::strchr(only, 'g');
-        if (town_ahead || away) {
+        const bool swings = std::strchr(only, 'e'), town_ahead = std::strchr(only, 'f'), away = std::strchr(only, 'g'), apart = std::strchr(only, 'h');
+        if (town_ahead || away || apart) {
         } else if (!swings) {
         start(); fly(5, 0); say("camera still", 5);
         check(g_writes_done == w0 && calls() == c0 && fake::placements == p0, "camera still: no file, no object, nothing moved");
@@ -392,7 +476,32 @@ int main(int argc, char** argv) {
             if (again) check(g_writes_done - f0 < 5 && most < n * 1.1, "a camera far away and back: nothing is written the second time (0), no second set of pieces");
             }
         }
-        if (!swings && !town_ahead && !away) {
+        if (apart) {  // over 50 km away from the aircraft: until 2.0 that was taken for a camera in the parked aircraft, and the city went dark beyond it
+            fake::set("sim/flightmodel/position/local_y", 60); fake::set("sim/flightmodel/position/y_agl", 3);
+            high = 60; side = 0;
+            rest();
+            size_t held[2] = {}, lean[2] = {};
+            double off[2] = {};
+            for (int i = 0; i < 2; ++i) {
+                high = 11000; side = i ? 51500 : 47000;  // 52.6 and 48.2 km away
+                rest();
+                held[i] = held_lights();
+                for (int ci : g_live) lean[i] += g_cells[ci].cur == kLeanBand;
+                off[i] = std::hypot(g_cz - side, g_cy - high);
+            }
+            std::printf("camera 48 and 53 km from the aircraft: %zu and %zu lights held, %zu and %zu lean files, taken to be %.0f and %.0f m from where it is\n", held[0], held[1], lean[0], lean[1], off[0], off[1]);
+            check(held[0] > 1000 && held[1] > held[0] * 0.85 && held[1] < held[0] * 1.15, "50 km from the aircraft nothing changes: the same lights");
+            check(lean[0] == 0 && lean[1] == 0 && off[0] < 1 && off[1] < 1, "a camera far from the aircraft counts where it is");
+            // Right after a load X-Plane's camera can be on the other side of the world: that one does not count.
+            const double t = 1e15, was = g_pre_t;
+            g_pre_t = t;
+            check(!camera_trusted(6e6, t + 1e6) && !camera_trusted(60000, t + 1e6), "just loaded: a camera far away does not count yet");
+            check(camera_trusted(10, t + 2e6) && camera_trusted(60000, t + 3e6) && !camera_trusted(6e6, t + 3e6), "once it has been at the aircraft it counts, but not from another continent");
+            g_pre_t = t + 20e6;
+            check(!camera_trusted(60000, t + 21e6) && camera_trusted(60000, t + 31e6), "or after 10 s");
+            g_pre_t = was;
+        }
+        if (!swings && !town_ahead && !away && !apart) {
         fly(8, 130);
         size_t why0[5];
         std::copy(g_why, g_why + 5, why0);
@@ -417,6 +526,64 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (only && std::strchr(only, 'r')) {
+        // The slider of the replay: the aircraft jumps along its approach, the camera with it (user's video, 2026-12-29: after every
+        // jump whole blocks of lights towards the horizon got brighter and dimmer for seconds).
+        fake::set("sim/graphics/view/visibility_effective_m", 15234);
+        fake::set("sim/graphics/view/field_of_view_deg", fov = 110);
+        const double heading = 110, pitch = -14, from = real ? 1850 : -7000;
+        fake::set("sim/graphics/view/view_heading", heading); fake::set("sim/graphics/view/view_pitch", pitch);
+        double cx = 0, cy = 0, cz = 0;
+        auto put = [&](double along) {
+            const double x = from + along, up = 15 + std::max(0.0, along) * 0.0524, y = up + 35;
+            fake::set("sim/flightmodel/position/local_x", x); fake::set("sim/flightmodel/position/local_y", y); fake::set("sim/flightmodel/position/local_z", -600);
+            fake::set("sim/flightmodel/position/y_agl", up);
+            cx = x - 50; cy = y + 25; cz = -580;
+            cam(cx, cy, cz);
+        };
+        auto rest = [&] { const double t1 = now(); for (int quiet = 0; quiet < 12 && now() - t1 < 40;) { frame(kFrame); quiet = stream_idle() ? quiet + 1 : 0; } };
+        put(7000);
+        rest();
+        for (int i = 0; i < 30; ++i) frame(kFrame);
+        const size_t held0 = held_lights();
+        const Picture p0 = picture_now(cx, cy, cz, heading, pitch, fov);
+        std::printf("at rest: %zu lights held, %zu shown, %zu on screen, %zu animation blocks, mean light %.2f\n", held0, p0.shown, p0.seen, p0.blocks, p0.light);
+        struct Jump { const char* what; std::vector<double> way; };
+        std::vector<Jump> jumps = {{"400 m", {6600}}, {"1 km", {5600}}, {"2.6 km", {3000}}, {"over the runway", {1000, -350, -650, 650, 4000}}, {"4 km", {8000}}, {"300 m", {7700}}, {"2 km back", {5700}}};
+        if (real) jumps = {{"1 km", {6000}}, {"2.6 km", {3400}}, {"4 km", {7400}}, {"2 km back", {5400}}};
+        Jump drag{"dragged 1.8 km", {}};  // slowly: 50 m in every frame
+        for (int i = 1; i <= 36; ++i) drag.way.push_back(jumps.back().way.back() + i * 50);
+        jumps.push_back(drag);
+        if (const char* n = std::getenv("LG_JUMPS")) jumps.resize(std::min<size_t>(jumps.size(), std::atoi(n)));
+        std::printf("%-16s | light that is not yet as it stays (%%), and squares that still change, after so many frames\n", "jump");
+        double late_light = 0, held_most = 0;
+        int late_squares = 0;
+        size_t made = 0;
+        for (const Jump& j : jumps) {
+            const size_t w0 = g_writes_done, l0 = fake::calls.load, i0 = fake::calls.create;
+            std::vector<std::pair<int, Picture>> seen;
+            size_t most = 0;
+            double ms_max = 0;
+            for (double at : j.way) { put(at); frame(kFrame); most = std::max(most, held_lights()); }
+            for (int i = 1; i <= 60; ++i) {
+                if (i > 1) ms_max = std::max(ms_max, frame(kFrame));
+                most = std::max(most, held_lights());
+                for (int k : {1, 4, 8, 12, 18, 24, 36, 48, 60}) if (i == k) seen.push_back({i, picture_now(cx, cy, cz, heading, pitch, fov)});
+            }
+            std::printf("%-16s |", j.what);
+            for (const auto& [i, p] : seen) { const Change c = between(p, seen.back().second); std::printf(" %d: %.1f/%d", i, c.light, c.squares); }
+            std::printf(" | mean light %.2f, then %.2f | %zu files, %zu loads, %zu made, at most %zu held, %zu at the end, %zu on screen, %.1f ms\n", seen[0].second.light, seen.back().second.light, g_writes_done - w0, fake::calls.load - l0,
+                        fake::calls.create - i0, most, held_lights(), seen.back().second.seen, ms_max);
+            for (const auto& [i, p] : seen) if (i == 18 || i == 24 || i == 36) { late_light += between(p, seen.back().second).light; late_squares += between(p, seen.back().second).squares; }
+            held_most = std::max(held_most, (double)most / held_lights()); made += fake::calls.create - i0;
+            std::fflush(stdout);
+        }
+        const double light = late_light / (3 * jumps.size()), squares = (double)late_squares / (3 * jumps.size());
+        std::printf("1.5 to 3 s after a jump: %.2f %% of the light, %.1f squares not as they stay; at most %.2f x the lights held afterwards; %zu instances made\n", light, squares, held_most, made);
+        check(light < 4 && squares < 50, "the lights are as they stay soon after a jump of the aircraft (1.9 %, 23 squares; before it 10 %, 125)");
+        check(held_most < 1.55, "lights held meanwhile (1.40 times what is held afterwards; before it 1.66 to 1.74)");
+    }
+
     // Where the camera is, seconds into each part. The aircraft stays at 7,650 m above the middle.
     struct Pose { double x, y, z, fov; };
     struct Part { const char* name; double s; int fast; Pose (*at)(double); double craft = 7650, speed = 0, climb = 0; };  // craft: height of the aircraft; it flies east
@@ -437,7 +604,7 @@ int main(int argc, char** argv) {
         {"hills, parked, then away", 14, 1, [](double t) { const double s = std::max(0.0, t - 9); return Pose{2000 * s, 45 + 150 * s, 0, 74}; }, 45},
     };
     std::vector<Part> parts;
-    if (only) { for (const char* k = only; *k; ++k) if (const int i = *k >= 'a' ? *k - 'a' + 10 : *k - '0'; !std::strchr("defg", *k) && i >= 0 && i < (int)std::size(all)) parts.push_back(all[i]); }  // (a: the 11th)
+    if (only) { for (const char* k = only; *k; ++k) if (const int i = *k >= 'a' ? *k - 'a' + 10 : *k - '0'; !std::strchr("defghi", *k) && i >= 0 && i < (int)std::size(all)) parts.push_back(all[i]); }  // (a: the 11th)
     else parts.assign(std::begin(all), std::end(all));
     std::printf("lights off their real place: most, in metres and in pixels one frame later, share over 0.5 px (average / worst frame); glow wrong by 1.2 x, 1.35 x, 1.7 x: share of lights (average / worst frame);\njump: worst frame at 1.35 x in the first %.1f s, not in the others\n", kSettle);
     std::printf("%-28s | %7s %6s %11s | %11s %11s %11s %5s | %6s %6s %8s %7s | %s\n", "part", "metres", "px", "late", "1.2 x", "1.35 x", "1.7 x", "jump", "ms avg", "ms max", "places/f", "files/s", "lights");
@@ -548,8 +715,129 @@ int main(int argc, char** argv) {
         check(r.flips < 0.05 && r.change < 4, "the city stays as it is while the camera swings");
     }
     check(fake::errors == 0, "no X-Plane call is misused");
+    // X-Plane leaves out what lies as a whole beyond its far limit. From high up, looking at the town from far beyond it, and from
+    // every direction the camera turns to: every piece of it is drawn (user's video, 2026-12-27: boxes at the horizon).
+    struct { double visibility, away; const char* what; } const looks[] = {{100000, 170000, "clear, 170 km away"}, {100000, 215000, "the camera went on for 45 km"}, {25000, 170000, "in haze"}};
+    if (only && std::strchr(only, 'i')) for (const auto& look : looks) {
+        const double x = -look.away, y = 10668 - x * x / (2 * 6371000.0);  // on a round earth
+        fake::set("sim/graphics/view/visibility_effective_m", look.visibility);
+        fake::set("sim/flightmodel/position/local_x", x); fake::set("sim/flightmodel/position/local_y", y); fake::set("sim/flightmodel/position/y_agl", 10668);
+        cam(x, y + 5, 0);
+        const double limit = std::min(100000.0, 2 * look.visibility + 1500);
+        const double t1 = now();
+        for (int quiet = 0; quiet < 60 && now() - t1 < 40;) { frame(kFrame); quiet = stream_idle() ? quiet + 1 : 0; }
+        size_t cut = 0, pieces = 0, lights = 0;
+        for (double heading : {90.0, 70.0, 110.0, 45.0, 135.0}) {
+            const Limit l = beyond_limit(x, y + 5, 0, heading, limit);
+            cut = std::max(cut, l.cut); pieces = l.pieces; lights = l.lights;
+        }
+        std::printf("far limit, %s: %zu pieces, %zu lights, at most %zu pieces left out by X-Plane\n", look.what, pieces, lights, cut);
+        check(pieces >= 4 && lights > 900, "the town is there (4 pieces, 990 to 1,510 lights)");
+        check(cut == 0, "X-Plane draws every piece out to the horizon");
+    }
+    if (only && std::strchr(only, 'i')) {  // an outside view that leaves at 2 km/s: at no moment is one left out
+        size_t cut = 0, looked = 0;
+        fake::set("sim/graphics/view/visibility_effective_m", 100000);
+        for (double away = 120000; away < 230000; away += 2000 * kFrame, ++looked) {
+            const double x = -away, y = 10668 - x * x / (2 * 6371000.0);
+            cam(x, y, 0);
+            frame(kFrame);
+            if (away > 135000 && looked % 8 == 0) cut += beyond_limit(x, y, 0, 90, 100000).cut;
+        }
+        std::printf("far limit, a camera that leaves at 2 km/s: %zu pieces left out, added up over %zu looks\n", cut, looked / 8);
+        check(cut == 0, "nor while the camera moves");
+    }
+    if (only && std::strchr(only, 'j')) {
+        // Walks leave out what cannot have changed (rests). Every light of every frame is added up; the same flight with g_never_rest
+        // (LG_NEVER_REST) must give the same list (LG_SAME_AS: the one to compare with).
+        g_never_rest = std::getenv("LG_NEVER_REST") != nullptr;
+        std::vector<std::string> list;
+        size_t most = 0;
+        auto look = [&](const char* part) {
+            struct Sum { uint64_t h = 0; size_t n = 0; } sum;
+            fake::each_light([](const fake::LightCall& l, void* ref) {
+                if (l.hidden_by || l.cd <= 1) return;
+                const int64_t v[4] = {std::llround(l.x * 100), std::llround(l.y * 100), std::llround(l.z * 100), (int64_t)std::llround(l.cd * 100) << 24 | l.r << 16 | l.g << 8 | l.b};
+                uint64_t h = 1469598103934665603ull;
+                for (int64_t k : v) { h ^= (uint64_t)k; h *= 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
+                ((Sum*)ref)->h += h; ++((Sum*)ref)->n;
+            }, &sum);
+            char line[96];
+            std::snprintf(line, sizeof line, "%s %zu %016llx", part, sum.n, (unsigned long long)sum.h);
+            list.push_back(line);
+            most = std::max(most, sum.n);
+        };
+        double x = 0, y = 2500, z = 0, heading = 90;
+        auto go = [&](const char* part, double seconds, double vx, double vy, double vz, double turn, bool craft) {
+            for (double t = 0; t < seconds; t += kFrame) {
+                x += vx * kFrame; y += vy * kFrame; z += vz * kFrame; heading += turn * kFrame;
+                if (craft) {
+                    fake::set("sim/flightmodel/position/local_x", x); fake::set("sim/flightmodel/position/local_y", y); fake::set("sim/flightmodel/position/local_z", z);
+                    fake::set("sim/flightmodel/position/y_agl", y);
+                }
+                fake::set("sim/graphics/view/view_heading", heading);
+                cam(x, y, z);
+                frame(kFrame);
+                look(part);
+            }
+        };
+        fake::set("sim/graphics/view/view_pitch", -8);
+        go("still", 2, 0, 0, 0, 0, true);
+        go("turn", 2, 0, 0, 0, 120, true);
+        go("fly", 8, 250, 0, 0, 0, true);
+        go("turn-fly", 3, 250, 0, 40, 60, true);
+        go("climb", 4, 200, 400, 0, 0, true);
+        go("down", 3, -250, -800, 0, 0, true);
+        go("still-2", 1, 0, 0, 0, 0, true);
+        go("swing", 3, 1500, 200, 1500, 30, false);
+        go("swing-back", 3, -1500, -200, -1500, -30, false);
+        Settings s = g_set;
+        s.bright = 1.3f;
+        apply_settings(s);
+        go("brighter", 4, 0, 0, 0, 0, true);
+        s.quality = 1;
+        apply_settings(s);
+        go("medium", 4, 250, 0, 0, 0, true);
+        go("still-3", 2, 0, 0, 0, 0, true);
+        // A look through the zoom makes no files new; a view that stays another one does, once, and only the far ones.
+        auto near_files = [] { std::vector<uint16_t> v; for (const Cell& c : g_cells) for (int b = 0; b < kFarBand; ++b) v.push_back(c.wg[b]); return v; };
+        const float wide0 = g_wide;
+        const uint16_t gen = g_wgen;
+        fake::set("sim/graphics/view/field_of_view_deg", 40);
+        go("zoom", 5, 0, 0, 0, 0, true);
+        fake::set("sim/graphics/view/field_of_view_deg", fov);
+        go("zoom-back", 1, 0, 0, 0, 0, true);
+        check(g_wgen == gen && g_wide == wide0, "a look through the zoom makes no files new");
+        const auto near0 = near_files();
+        fake::set("sim/graphics/view/field_of_view_deg", 40);
+        go("narrow", kWideS + 3, 0, 0, 0, 0, true);
+        check(wide0 < 0.5f && g_wgen == gen + 1 && g_wide == 1, "one that stays narrower makes the far lights stronger, once");
+        check(near_files() == near0, "and only those");
+        g_never_rest = false;
+        std::ofstream f(root / "frames.txt");
+        for (const auto& l : list) f << l << "\n";
+        std::printf("%zu frames added up, at most %zu lights\n", list.size(), most);
+        check(list.size() > 400 && most > 300000, "the town is there all the way");
+        if (const char* other = std::getenv("LG_SAME_AS")) {
+            std::ifstream in(other);
+            std::string l;
+            size_t i = 0, bad = 0;
+            for (; std::getline(in, l); ++i) if (i >= list.size() || l != list[i]) { if (!bad++) std::printf("first difference in frame %zu: %s, not %s\n", i, i < list.size() ? list[i].c_str() : "-", l.c_str()); }
+            check(i == list.size() && !bad, "the same lights in every frame, whether walks leave out what cannot have changed or not");
+        }
+    }
+    // What other threads log waits for the main thread, and nothing of it is lost.
+    std::thread([] { lg::log("said by thread %d", 2); }).join();
+    check(fake::log_text.find("said by thread 2") == std::string::npos, "a line from another thread waits");
+    frame(kFrame);
+    check(fake::log_text.find("LumenGrid: said by thread 2\n") != std::string::npos && fake::log_text.find("airports: ") != std::string::npos, "and is in the log after the next frame");
+    std::thread([] { lg::log("said at the end"); }).join();
     XPluginDisable();
     XPluginStop();
+    check(fake::log_text.find("said at the end") != std::string::npos, "nothing is lost when the plugin stops");
+    check(fake::off_main.empty(), "X-Plane is only called from its main thread");
+    check(!fs::exists(plug / "generated_old1") && !fs::exists(plug / "generated_old2"), "the light files of earlier flights are deleted");
+    check(fs::exists(plug / "generated/notes.txt") && fs::exists(plug / "generated_old_pictures/one.txt"), "and nothing else is");
     std::ofstream(root / "log.txt") << fake::log_text;
     fs::remove_all(plug / "generated", ec);
     std::printf(fails ? "flight: %d FAILED\n" : "flight: all passed\n", fails);

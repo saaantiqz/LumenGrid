@@ -10,6 +10,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace lg::scen {
@@ -24,12 +25,18 @@ public:
     void load(const std::vector<std::string>& packs, const std::string& xp_root);
     // Absolute path of the file that X-Plane uses for virtual path `vpath` at lat/lon, or "".
     std::string resolve(const std::string& vpath, double lat, double lon) const;
-    size_t size() const { return entries_.size(); }
+    size_t size() const { return count_; }  // all of them, also those of kinds nobody here asks for (only counted)
 
 private:
     struct Region { enum { ALL, RECT, LEFT_TRAFFIC, RIGHT_TRAFFIC, UNKNOWN } kind = ALL; Rect r{}; };
-    struct Entry { std::string vpath, file; int pack; Region region; };
-    std::vector<Entry> entries_;  // in priority order
+    struct Entry { uint32_t text; uint32_t dir, region; int pack; uint32_t next; };  // next: with the same hash, or kNone
+    static constexpr uint32_t kNone = 0xffffffffu;
+    size_t count_ = 0;
+    std::vector<Entry> entries_;     // in priority order
+    std::string text_;               // of each entry: virtual path, 0, file within its pack, 0
+    std::vector<std::string> dirs_;  // the packs
+    std::vector<Region> regions_;
+    std::vector<uint32_t> first_;    // by hash of the virtual path (a power of two): the first entry
 };
 
 // Road chains from one source DSF, with the road-type table for each of its .net definitions.
@@ -50,6 +57,6 @@ std::string base_mesh_path(int lat_s, int lon_w, const std::vector<std::string>&
 // All road networks X-Plane would draw in tile (lat_s, lon_w). Chains inside an exclusion of a
 // higher-priority pack are removed. `net_cache` avoids re-parsing the same .net file.
 std::vector<TileNetworks> gather_tile_networks(int lat_s, int lon_w, const std::vector<std::string>& packs, const Library& lib,
-                                               std::vector<std::pair<std::string, std::shared_ptr<NetDef>>>& net_cache, TileReport& rep);
+                                               std::vector<std::pair<std::string, std::shared_ptr<NetDef>>>& net_cache, TileReport& rep, Unpacked* keep = nullptr);
 
 }  // namespace lg::scen

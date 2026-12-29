@@ -13,12 +13,16 @@ struct File {  // a light file X-Plane was asked to load
     spike::FarView view;
     int band, cell;
     double near_m;  // not drawn closer than this (to its middle)
-    struct Lamp { uint32_t id; float s; uint8_t group; };  // how bright it looks
+    float box[4];
+    int fine;       // LightFx::fine
+    struct Lamp { uint32_t id; float s; uint8_t group, corner, turn; };  // how bright it looks
     std::vector<Lamp> lamps;
 };
-struct Shown { int file; float dusk; };
+struct Shown { int file; float dusk, share[4], off; };
 struct Frame { Vec3 cam; double reach; std::vector<Shown> shown; };
 std::vector<File> files;
+// Is a lamp off because the city is seen flat?
+bool goes_off(const File::Lamp& l, const Shown& s) { return s.off * 8 > l.turn / 2 + 0.5f || spike::off_at(l.turn, s.share[l.corner], files[s.file].fine); }
 std::unordered_map<const void*, int> file_of;
 std::vector<Frame> frames;
 
@@ -35,7 +39,10 @@ void loaded(const void* obj, void* ref) {
     f.src = c.src; f.band = r.band; f.cell = r.cell;
     f.near_m = r.band <= 1 ? kXpLampLodM + c.radius : 0;
     f.view = r.band == kLeanBand ? full_view(c) : written_view(c, far_view(c));  // (a lean file: the same lamps, their light on fewer; test_spike_b)
+    f.fine = r.band == kLeanBand ? r.lean.glow.fine : r.far_file.fine;
     no_glow(f.view);
+    cell_box(c, f.box);
+    if (r.band == kLeanBand && r.lean.flat > 0) { f.view.flat = r.lean.flat; f.view.flat_at = in_frame(c, (r.lean.from + r.lean.to) * 0.5 - c.at); }
     file_of[obj] = (int)files.size();
     files.push_back(std::move(f));
 }
@@ -47,7 +54,7 @@ void shoot() {
         if (it == file_of.end()) return;
         const Vec3 m = geo::to_ecef(c.lat, c.lon, c.h) - g_cam_ecef;
         if (m.dot(m) < files[it->second].near_m * files[it->second].near_m) return;
-        f.shown.push_back({it->second, p.value[0]});
+        f.shown.push_back({it->second, p.value[0], {p.value[3], p.value[4], p.value[5], p.value[6]}, p.value[7]});
     };
     for (int ci : g_live) if (!g_cells[ci].hidden) one(g_cells[ci], g_cells[ci].inst);
     for (const Dissolve& d : g_dissolves)
@@ -110,7 +117,7 @@ void develop() {  // which lamps the files hold, by name
                 const int bi = block_grid.emplace((uint64_t)(int)std::floor((la + 90) * 64) << 32 | (uint32_t)(int)std::floor((lo + 180) * 64), (int)block_grid.size()).first->second;
                 lamps.push_back({at, f.src.get(), raw[i].in[k], bi});
             }
-            f.lamps.push_back({(uint32_t)id, seen(l.cd), (uint8_t)spike::dusk_group(l)});
+            f.lamps.push_back({(uint32_t)id, seen(l.cd), (uint8_t)spike::dusk_group(l), (uint8_t)spike::glow_corner(l, f.box), (uint8_t)spike::off_turn(l)});
             ++k;
         }
     }
@@ -132,7 +139,7 @@ Result watch(size_t from, size_t to, double fps) {
         for (const Shown& s : f.shown) {
             for (const auto& l : files[s.file].lamps) {
                 const float on = (l.group + 0.5f) / spike::kDuskGroups;
-                if (s.dusk <= on || s.dusk >= spike::kLeaving + on) continue;
+                if (s.dusk <= on || s.dusk >= spike::kLeaving + on || goes_off(l, s)) continue;
                 { has[i][l.id] += l.s; by[i][l.id] = s.file; }
             }
         }
@@ -143,7 +150,9 @@ Result watch(size_t from, size_t to, double fps) {
             const Vec3 d = f.cam - geo::to_ecef(src->lat, src->lon, src->h);
             spike::FarView v;
             v.x = d.dot(e); v.y = d.dot(u); v.z = -d.dot(n); v.n_also = 0;
-            v.alpha = g_qspec.alpha; v.rows = g_qspec.rows; v.power = g_far_power; no_glow(v);
+            v.alpha = g_qspec.alpha; v.rows = g_qspec.rows; v.power = g_far_power; v.wide = g_wide;
+            v.flat = 1; v.flat_at = {(float)v.x, (float)v.y, (float)v.z};
+            no_glow(v);
             in.clear();
             for (uint32_t q : ids) in.push_back(lamps[q].l);
             spike::far_lights(in, v, out);

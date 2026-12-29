@@ -13,6 +13,7 @@
 //   settle SECONDS                       run until nothing changes any more
 //   count NAME                           one line of numbers, and NAME.lights for look_cmp
 //   fly HDG SPEED SECONDS                aircraft and camera together, 20 frames a second
+//   go SECONDS LAT LON ALT HDG PITCH ROLL FOV  the camera glides there, the aircraft stays
 //   orbit RADIUS SPEED SECONDS LOW HIGH [FROM]  the camera around the aircraft, between two heights, from second FROM on
 #include <XPLMPlugin.h>
 
@@ -216,6 +217,21 @@ int main(int argc, char** argv) {
                 tell(); frame(0.05);
             }
             part("fly", s);
+        } else if (cmd == "go") {  // the camera glides to a new place, the aircraft stays: seconds, then as in "cam"
+            double t = 0;
+            Pose to = g_cam;
+            const Pose from = g_cam;
+            is >> t >> to.lat >> to.lon >> to.alt >> to.hdg >> to.pitch >> to.roll >> to.fov;
+            begin_part();
+            const int n = std::max(1, (int)(t * 20));
+            for (int i = 1; i <= n; ++i) {
+                const double k = (double)i / n, w = k * k * (3 - 2 * k);
+                g_cam.lat = from.lat + (to.lat - from.lat) * w; g_cam.lon = from.lon + (to.lon - from.lon) * w; g_cam.alt = from.alt + (to.alt - from.alt) * w;
+                g_cam.hdg = from.hdg + std::remainder(to.hdg - from.hdg, 360.0) * w; g_cam.pitch = from.pitch + (to.pitch - from.pitch) * w;
+                g_cam.roll = to.roll; g_cam.fov = to.fov;
+                tell(); frame(0.05);
+            }
+            part("go", t);
         } else if (cmd == "orbit") {
             double r = 0, v = 0, s = 0, lo = 0, hi = 0, from = 0;
             is >> r >> v >> s >> lo >> hi >> from;

@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -76,9 +77,27 @@ bool is_left_traffic(double lat, double lon) {
     return false;
 }
 
+namespace {
+uint32_t hash_of(const char* s) {
+    uint32_t h = 2166136261u;
+    for (; *s; ++s) h = (h ^ (uint8_t)*s) * 16777619u;
+    return h ^ h >> 15;
+}
+// Road networks (.net) and the models of their lamps are asked for; of these kinds there are tens of thousands that never are.
+bool never_asked(const char* vpath) {
+    const char* dot = std::strrchr(vpath, '.');
+    if (!dot || std::strlen(dot) != 4) return false;
+    char k[4] = {};
+    for (int i = 0; i < 3; ++i) k[i] = (char)std::tolower((unsigned char)dot[i + 1]);
+    for (const char* s : {"for", "pol", "fac", "ter", "lin", "str", "ags", "agb", "dcl", "voc", "bch"}) if (!std::strcmp(k, s)) return true;
+    return false;
+}
+}  // namespace
+
 void Library::load(const std::vector<std::string>& packs, const std::string& xp_root_in) {
-    entries_.clear();
-    std::vector<std::string> dirs = packs;
+    *this = {};
+    std::vector<std::string>& dirs = dirs_;
+    dirs = packs;
     std::string root = with_slash(xp_root_in);
     std::error_code ec;
     std::vector<std::string> defaults;
@@ -92,9 +111,38 @@ void Library::load(const std::vector<std::string>& packs, const std::string& xp_
         if (!f) continue;
         std::map<std::string, Region> defs;
         std::string defining;
-        Region cur;  // each library starts with REGION_ALL
+        regions_.push_back({});  // each library starts with REGION_ALL
         for (std::string line; std::getline(f, line);) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
+            // Nearly all lines: EXPORT <virtual path> <file>
+            char* p = &line[0];
+            auto word = [&]() -> char* {  // the next one, ended with a 0
+                while (*p == ' ' || *p == '\t') ++p;
+                char* w = p;
+                while (*p && *p != ' ' && *p != '\t') ++p;
+                if (*p) *p++ = 0;
+                return w;
+            };
+            while (*p == ' ' || *p == '\t') ++p;
+            if (!std::strncmp(p, "EXPORT", 6)) {
+                const char* k = word();
+                const bool ratio = !std::strcmp(k, "EXPORT_RATIO"), backup = !std::strcmp(k, "EXPORT_BACKUP");
+                if (!ratio && !backup && std::strcmp(k, "EXPORT") && std::strcmp(k, "EXPORT_EXCLUDE") && std::strcmp(k, "EXPORT_EXTEND")) continue;
+                if (ratio) word();
+                char* v = word();
+                while (*p == ' ' || *p == '\t') ++p;
+                char* end = &line[0] + line.size();
+                while (end > p && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+                if (!*v || !*p) continue;
+                ++count_;
+                if (never_asked(v)) continue;
+                for (char* c = v; *c; ++c) if (*c == '\\') *c = '/';
+                for (char* c = p; *c; ++c) if (*c == '\\') *c = '/';
+                entries_.push_back({(uint32_t)text_.size(), (uint32_t)pi, (uint32_t)regions_.size() - 1, backup ? pi + 100000 : pi, kNone});
+                text_.append(v).push_back('\0');
+                text_.append(p).push_back('\0');
+                continue;
+            }
             std::istringstream ls(line);
             std::string k;
             if (!(ls >> k) || k[0] == '#') continue;
@@ -116,36 +164,42 @@ void Library::load(const std::vector<std::string>& packs, const std::string& xp_
             } else if (k == "REGION") {
                 std::string name; ls >> name;
                 auto it = defs.find(name);
-                cur = it != defs.end() ? it->second : Region{Region::UNKNOWN, {}};
-            } else if (k == "EXPORT" || k == "EXPORT_EXCLUDE" || k == "EXPORT_EXTEND" || k == "EXPORT_BACKUP" || k == "EXPORT_RATIO") {
-                if (k == "EXPORT_RATIO") { double ratio; ls >> ratio; }
-                std::string v, rest;
-                ls >> v;
-                std::getline(ls, rest);
-                size_t a = rest.find_first_not_of(" \t");
-                if (v.empty() || a == std::string::npos) continue;
-                rest = rest.substr(a);
-                while (!rest.empty() && (rest.back() == ' ' || rest.back() == '\t')) rest.pop_back();
-                entries_.push_back({slashes(v), dirs[pi] + slashes(rest), k == "EXPORT_BACKUP" ? pi + 100000 : pi, cur});
+                regions_.push_back(it != defs.end() ? it->second : Region{Region::UNKNOWN, {}});
             }
         }
     }
     std::stable_sort(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) { return a.pack < b.pack; });
+    entries_.shrink_to_fit();
+    text_.shrink_to_fit();
+    size_t n = 1024;
+    while (n < entries_.size()) n *= 2;
+    first_.assign(n, kNone);
+    for (size_t i = entries_.size(); i-- > 0;) {
+        uint32_t& f = first_[hash_of(&text_[entries_[i].text]) & (n - 1)];
+        entries_[i].next = f;
+        f = (uint32_t)i;
+    }
 }
 
 std::string Library::resolve(const std::string& vpath_in, double lat, double lon) const {
-    std::string v = slashes(vpath_in);
-    for (const Entry& e : entries_) {
-        if (e.vpath != v) continue;
+    if (first_.empty()) return {};
+    const std::string vpath = slashes(vpath_in);
+    for (uint32_t i = first_[hash_of(vpath.c_str()) & (first_.size() - 1)]; i != kNone; i = entries_[i].next) {
+        const Entry& e = entries_[i];
+        const char* v = &text_[e.text];
+        if (vpath != v) continue;
+        const Region& region = regions_[e.region];
         bool ok = false;
-        switch (e.region.kind) {
+        switch (region.kind) {
             case Region::ALL: ok = true; break;
-            case Region::RECT: ok = e.region.r.contains(lon, lat); break;
+            case Region::RECT: ok = region.r.contains(lon, lat); break;
             case Region::LEFT_TRAFFIC: ok = is_left_traffic(lat, lon); break;
             case Region::RIGHT_TRAFFIC: ok = !is_left_traffic(lat, lon); break;
             case Region::UNKNOWN: ok = false; break;
         }
-        if (ok && exists(e.file)) return e.file;
+        if (!ok) continue;
+        const std::string file = dirs_[e.dir] + (v + std::strlen(v) + 1);
+        if (exists(file)) return file;
     }
     return {};
 }
@@ -166,7 +220,7 @@ std::string base_mesh_path(int lat_s, int lon_w, const std::vector<std::string>&
 }
 
 std::vector<TileNetworks> gather_tile_networks(int lat_s, int lon_w, const std::vector<std::string>& packs, const Library& lib,
-                                               std::vector<std::pair<std::string, std::shared_ptr<NetDef>>>& net_cache, TileReport& rep) {
+                                               std::vector<std::pair<std::string, std::shared_ptr<NetDef>>>& net_cache, TileReport& rep, Unpacked* keep) {
     char folder[16], name[16];
     int lat10 = (int)std::floor(lat_s / 10.0) * 10, lon10 = (int)std::floor(lon_w / 10.0) * 10;
     std::snprintf(folder, sizeof folder, "%+03d%+04d", lat10, lon10);
@@ -182,7 +236,10 @@ std::vector<TileNetworks> gather_tile_networks(int lat_s, int lon_w, const std::
         if (!exists(path)) continue;
         DsfNet head;
         std::string err;
-        if (!read_dsf_header_file(path, head, err)) {
+        TileNetworks tn;
+        const bool all = !have_base && read_dsf_file(path, tn.dsf, err, keep);  // used whatever its header says
+        if (all) { head.overlay = tn.dsf.overlay; head.exclude_net = tn.dsf.exclude_net; }
+        else if (!read_dsf_header_file(path, head, err)) {
             std::snprintf(buf, sizeof buf, "%s: unreadable (%s), skipped", path.c_str(), err.c_str());
             rep.lines.push_back(buf);
             continue;
@@ -191,9 +248,8 @@ std::vector<TileNetworks> gather_tile_networks(int lat_s, int lon_w, const std::
         if (!head.overlay) have_base = true;
 
         if (use) {
-            TileNetworks tn;
             tn.dsf_path = path;
-            if (!read_dsf_file(path, tn.dsf, err)) {
+            if (!all && !read_dsf_file(path, tn.dsf, err, keep)) {
                 std::snprintf(buf, sizeof buf, "%s: read error (%s), skipped", path.c_str(), err.c_str());
                 rep.lines.push_back(buf);
             } else if (!tn.dsf.chains.empty()) {

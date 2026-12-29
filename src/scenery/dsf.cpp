@@ -224,32 +224,83 @@ bool read_dsf_mem(const uint8_t* data, size_t size, DsfNet& out, std::string& er
     return true;
 }
 
+// Adds what is in the file from byte `from` on, up to max_bytes in `buf`.
+static void read_on(FILE* f, size_t from, std::vector<uint8_t>& buf, size_t max_bytes) {
+    std::fseek(f, 0, SEEK_END);
+    const long end = std::ftell(f);
+    std::fseek(f, (long)from, SEEK_SET);
+    buf.resize(from);
+    if (end >= 0) {
+        buf.resize(std::max(from, std::min((size_t)end, max_bytes)));
+        buf.resize(from + std::fread(buf.data() + from, 1, buf.size() - from, f));
+        return;
+    }
+    uint8_t tmp[1 << 16];  // no size to be had
+    size_t n;
+    while (buf.size() < max_bytes && (n = std::fread(tmp, 1, std::min(sizeof tmp, max_bytes - buf.size()), f)) > 0) buf.insert(buf.end(), tmp, tmp + n);
+}
 static bool slurp(const std::string& path, std::vector<uint8_t>& buf, size_t max_bytes) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
-    buf.clear();
-    uint8_t tmp[1 << 16];
-    size_t n;
-    while (buf.size() < max_bytes && (n = std::fread(tmp, 1, sizeof tmp, f)) > 0) buf.insert(buf.end(), tmp, tmp + n);
+    read_on(f, 0, buf, max_bytes);
     std::fclose(f);
     return true;
 }
+constexpr size_t kMostBytes = (size_t(1) << 31) - 1;
 
-// Whole file, unpacked if it is a 7-Zip archive (X-Plane's Global Scenery). `limit` > 0: only that many
-// unpacked bytes are needed.
-static bool load_dsf(const std::string& path, std::vector<uint8_t>& buf, std::string& err, size_t limit = 0) {
-    if (!slurp(path, buf, size_t(1) << 31)) { err = "cannot open " + path; return false; }
+// The file's bytes in `buf` (all, or its first ones), unpacked if it is a 7-Zip archive (X-Plane's Global Scenery). `limit` > 0: only
+// that many unpacked bytes are needed.
+static bool unpack(const std::string& path, std::vector<uint8_t>& buf, std::string& err, size_t limit = 0) {
     if (!is_7z(buf.data(), buf.size())) return true;
     std::vector<uint8_t> raw;
     if (!un7z(buf.data(), buf.size(), raw, err, limit)) { err = path + ": " + err; return false; }
     buf.swap(raw);
     return true;
 }
+static bool load_dsf(const std::string& path, std::vector<uint8_t>& buf, std::string& err, size_t limit = 0) {
+    if (!slurp(path, buf, kMostBytes)) { err = "cannot open " + path; return false; }
+    return unpack(path, buf, err, limit);
+}
 
-bool read_dsf_file(const std::string& path, DsfNet& out, std::string& err) {
+// Where the definitions end, if `buf`, the start of a file, has them all; `net`: with road types among them. 0: more has to be read.
+static size_t definitions(const std::vector<uint8_t>& buf, bool& net) {
+    if (buf.size() < 20 || std::memcmp(buf.data(), "XPLNEDSF", 8) != 0) return 0;
+    size_t at = 12;
+    for (;;) {
+        if (buf.size() < at + 8) return 0;
+        uint32_t id, len;
+        std::memcpy(&id, &buf[at], 4);
+        std::memcpy(&len, &buf[at + 4], 4);
+        if ((id != atom_id("HEAD") && id != atom_id("DEFN")) || len < 8 || len > buf.size() - at) return 0;
+        const uint8_t* body = &buf[at] + 8;
+        at += len;
+        if (id != atom_id("DEFN")) continue;
+        net = false;
+        for_atoms(body, buf.data() + at, [&](const Atom& d) { net |= d.id == atom_id("NETW") && d.end > d.body; });
+        return at;
+    }
+}
+
+bool read_dsf_file(const std::string& path, DsfNet& out, std::string& err, Unpacked* keep) {
     std::vector<uint8_t> buf;
-    if (!load_dsf(path, buf, err)) return false;
-    return read_dsf_mem(buf.data(), buf.size(), out, err);
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { err = "cannot open " + path; return false; }
+    // Most overlays hold no roads, but tens of megabytes of houses and trees: their start tells.
+    read_on(f, 0, buf, 1 << 18);
+    bool net = true;
+    if (const size_t defs = definitions(buf, net); defs && !net) {
+        std::fclose(f);
+        out = DsfNet{};
+        for_atoms(buf.data() + 12, buf.data() + defs, [&](const Atom& a) { if (a.id == atom_id("HEAD")) parse_head(a, out); });
+        return true;
+    }
+    read_on(f, buf.size(), buf, kMostBytes);
+    std::fclose(f);
+    const bool packed = is_7z(buf.data(), buf.size());
+    if (!unpack(path, buf, err)) return false;
+    const bool ok = read_dsf_mem(buf.data(), buf.size(), out, err);
+    if (packed && keep) { keep->path = path; keep->bytes = std::move(buf); }
+    return ok;
 }
 
 // ---- terrain elevation ---------------------------------------------------------------------------
@@ -616,9 +667,10 @@ bool read_dsf_elevation_file(const std::string& path, int lat_s, int lon_w, int 
 }
 
 bool read_dsf_terrain_file(const std::string& path, int lat_s, int lon_w, int n, ElevGrid& elev, int water_n, double deep_m, WaterMask& water,
-                           std::string& err, GroundMesh* mesh) {
+                           std::string& err, GroundMesh* mesh, Unpacked* keep) {
     std::vector<uint8_t> buf;
-    if (!load_dsf(path, buf, err)) return false;
+    if (keep && keep->path == path) { buf = std::move(keep->bytes); *keep = {}; }
+    else if (!load_dsf(path, buf, err)) return false;
     return read_dsf_terrain_mem(buf.data(), buf.size(), lat_s, lon_w, n, elev, water_n, deep_m, water, err, mesh);
 }
 

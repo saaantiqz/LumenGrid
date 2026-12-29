@@ -95,8 +95,13 @@ bool rural_roads_dark(double lat, double lon);
 // Road density per ~450 m cell over every road network of a tile (all scenery packs together), for the
 // built-up test. Waterways and power lines are not counted.
 struct BuiltMap {
-    std::unordered_map<uint64_t, float> km;
     float at(double lat, double lon) const;
+    void add(double lat, double lon, float km);
+private:
+    struct Square { uint64_t key = ~0ull; float km = 0; };
+    size_t find(uint64_t key) const;  // where it is, or belongs
+    std::vector<Square> squares_;     // a power of two, at most half full
+    size_t used_ = 0;
 };
 BuiltMap built_map(const std::vector<scen::TileNetworks>& nets);
 // `keep(lat, lon)` filters lamps (e.g. by radius). Appends to `out`. `head_of` gives the model's light

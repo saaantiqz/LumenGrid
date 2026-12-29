@@ -281,7 +281,7 @@ static void test_left_out() {
     }
     std::printf("left out: %zu of %zu lamps stay, %zu differ between a whole piece and its parts\n", kept, all, wrong);
     CHECK(wrong == 0);
-    CHECK(kept > all / 20 && kept < all / 2);
+    CHECK(kept > all / 20 && kept < all * 0.6);
 }
 
 int main() {

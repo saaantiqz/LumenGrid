@@ -74,6 +74,7 @@ struct PackedLights {
 };
 PackedLights pack_lights(const std::vector<LodLight>& in);
 std::vector<LodLight> unpack_lights(const PackedLights& p);
+void unpack_kinds(const PackedLights& p, std::vector<LodLight>& out);  // one light of each kind, no place yet
 // named_light: nullptr = photometric LIGHT_PARAM spot_params_bb_pm per light; otherwise LIGHT_NAMED <name> x y z
 // (fixed colour/intensity from X-Plane's lights.txt, used to compare per-light cost).
 bool write_lod_lights_obj(const std::string& path, const std::vector<LodLevel>& levels, const char* named_light = nullptr);
@@ -87,6 +88,18 @@ constexpr float kLeaving = 2.0f;
 int dusk_group(const LodLight& l);
 // Two strengths (LodLight::cd_far): the far one shows where the piece's glow value is above this, else the near one.
 float glow_on(const LodLight& l);
+// In which order lamps go off where fewer are wanted (LightFx::thin, off_dataref): 0 first .. 15.
+int off_turn(const LodLight& l);
+// How many turns can be off by the corners of a piece: steps about as large as each other to the eye. Its corner then has -(turns / 16).
+// By LightFx::fine: 0 takes the fewest blocks in the file, 1 half as many again, 2 (every turn by itself) twice as many.
+constexpr int kOffSteps[] = {0, 4, 8, 10, 12, 13, 14}, kOffStepsFine[] = {0, 2, 4, 6, 8, 9, 10, 11, 12, 13, 14};
+float part_on(int turns);  // the part of the lamps still on then (the groups are not quite equal: a lamp has only 256 random numbers)
+template <class F> void off_steps(int fine, F f) {
+    if (fine == 2) for (int t = 0; t <= 14; ++t) f(t);
+    else if (fine == 1) for (const int t : kOffStepsFine) f(t);
+    else for (const int t : kOffSteps) f(t);
+}
+bool off_at(int turn, float value, int fine);  // is a lamp off at this value of its corner?
 bool write_lod_lights_obj_dusk(const std::string& path, const std::vector<LodLevel>& levels, const char* dusk_dataref);
 
 // Night effects, all driven by per-instance datarefs (null = effect off):
@@ -118,7 +131,12 @@ struct LightFx {
     // first), say how far the change has come there. Each lamp follows one corner, the nearer the likelier, so from piece
     // to piece and across each of them the change is smooth.
     const char* glow_dataref[4] = {};
+    // Below 0 the same values switch lamps off, those of one strength too: see kOffSteps (and far_look.h, flat_share).
+    bool thin = false;
+    uint8_t fine = 0;
+    const char* off_dataref = nullptr;  // one value for the whole piece, 0..1: that part of its lamps is off, in eighths
     float box[4] = {-1, 1, -1, 1};  // west, east (x), north, south (z)
+    const float* reach = nullptr;   // x, y, z of one more light, too weak to see: X-Plane then takes the object to begin there
 };
 // Light classes (LodLight::cls): 0 street lamp, 1 traffic, 2 house light, 3 motorway lamp.
 constexpr uint8_t kClsStreet = 0, kClsTraffic = 1, kClsHouse = 2, kClsMotorway = 3;

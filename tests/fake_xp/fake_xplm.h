@@ -67,4 +67,5 @@ extern double read_ms;                                 // time the stand-in itse
 size_t objects_loaded(size_t* lights = nullptr);       // held now, and the lights in them
 extern std::string widget_texts;
 extern std::string log_text;
+extern std::string off_main;  // an X-Plane call made on another thread than the one that called begin(): its name (X-Plane is not made for that)
 }  // namespace fake

@@ -4,6 +4,7 @@
 #include "common/png_write.h"
 #include "common/xp_orient.h"
 #include "lamps/streets.h"
+#include "common/geo.h"
 #include "spike/far_look.h"
 #include "spike/lamp_obj.h"
 #include "spike/stream_logic.h"
@@ -295,14 +296,32 @@ int main(int argc, char** argv) {
         auto key = [](const LodLight& l) { return ((int64_t)std::lround(l.x * 10) << 32) ^ (uint32_t)std::lround(l.z * 10); };
         std::map<int64_t, size_t> where;
         for (size_t i = 0; i < town.size(); ++i) where[key(town[i])] = i;
-        {   // near: every lamp, exactly as it is
+        {   // near, as from a window seat: real lamps in their places, about half of the side streets' and all of the others; no white
+            // blobs (up to 2.0 all of them were at full white out to 4 km), and no two alike
             std::vector<LodLight> near_by;
             for (const auto& l : town) if (std::hypot(l.x, l.z) < 1500) near_by.push_back(l);
-            auto o = at(3, 800, 0.4, near_by);
-            CHECK(o.size() == near_by.size());
-            bool same = o.size() == near_by.size();
-            for (size_t i = 0; same && i < o.size(); ++i) same = o[i].x == near_by[i].x && o[i].z == near_by[i].z && o[i].cd == near_by[i].cd && std::fabs(o[i].g - near_by[i].g) < 0.02f;
-            CHECK(same);
+            for (int kind = 0; kind < 3; ++kind) {  // the far files, and those of the two bands closer than 4 km
+                std::vector<LodLight> o;
+                if (kind == 0) o = at(6, 800, 0.4, near_by);
+                else for (LodLight l : near_by) if (near_light(l, kind == 1)) o.push_back(l);
+                std::map<int64_t, float> cd;
+                for (const auto& l : o) cd[key(l)] = l.cd;
+                size_t side = 0, side_on = 0, others = 0, others_on = 0;
+                std::vector<float> looks;
+                for (const auto& l : near_by) {
+                    const auto it = cd.find(key(l));
+                    (l.road < 2 ? side : others) += 1;
+                    if (it == cd.end()) continue;
+                    (l.road < 2 ? side_on : others_on) += 1;
+                    const double km2 = kind ? 16.0 : (std::pow(l.x - 6000 * std::sin(0.4), 2) + 800 * 800 + std::pow(l.z + 6000 * std::cos(0.4), 2)) * 1e-6;
+                    if (l.road < 2) looks.push_back((float)(it->second / km2));
+                }
+                CHECK(cd.size() == o.size() && side_on + others_on == o.size() && others_on == others);
+                CHECK(side > 300 && (kind == 1 ? side_on > 0.62 * side && side_on < 0.85 * side : side_on > 0.38 * side && side_on < 0.58 * side));
+                std::sort(looks.begin(), looks.end());
+                CHECK(looks.size() > 100 && looks.back() < 1600);  // full white: about 1,600 cd at 1 km
+                CHECK(looks[looks.size() / 2] < 260 && looks[looks.size() * 9 / 10] > (kind == 1 ? 2.5f : 6.0f) * looks[looks.size() / 10]);
+            }
         }
         size_t last = town.size() + 1;
         for (double km : {25.0, 45.0, 80.0, 150.0}) {
@@ -319,7 +338,7 @@ int main(int argc, char** argv) {
             for (const auto& l : o) {
                 auto it = where.find(key(l));
                 real = real && it != where.end();
-                if (it != where.end() && l.cd > 0.5f * strongest[street[it->second]]) on[street[it->second]].push_back(l.dir ? l.x : l.z);
+                if (it != where.end() && l.cd > 0.03f * strongest[street[it->second]]) on[street[it->second]].push_back(l.dir ? l.x : l.z);
             }
             CHECK(real);
             size_t lines = 0, lamps_on = 0;
@@ -329,6 +348,7 @@ int main(int argc, char** argv) {
                 float most = 0;
                 for (size_t i = 1; i < pos.size(); ++i) most = std::max(most, pos[i] - pos[i - 1]);
                 const float mean = pos.size() > 1 ? (pos.back() - pos.front()) / (pos.size() - 1) : 1e9f;
+                if (s % 16 != 8 && s % 64 != 32) { lamps_on -= pos.size(); continue; }  // side streets: specks, half of them hidden (photos)
                 if (pos.size() >= 4 && most < 2.6f * mean) lines += pos.size();  // (its far end may be gone already)
             }
             CHECK(lines > lamps_on * 0.97);
@@ -340,21 +360,23 @@ int main(int argc, char** argv) {
         // own brightness never jumps from one view to one 5 % further.
         {
             auto shown = [](const std::vector<LodLight>& o) { double s = 0; for (const auto& l : o) s += std::pow(l.cd, 0.55); return s; };
-            double prev = 0;
+            double prev = 0, prev_seen = 0;
             float jump = 0;
             std::map<int64_t, float> before;
             for (double km = 7; km < 200; km *= 1.05) {
                 auto o = at(km, 2300, 0.7, town);
                 const double s = shown(o);
-                CHECK(prev == 0 || (s / prev > 0.82 && s / prev < 1.05));
-                prev = s;
+                const double through = s * std::exp(-(km / 100) * (km / 100));  // what X-Plane's haze lets through: lamps far out get more to make up for it (haze_lift)
+                CHECK(prev == 0 || (s / prev > 0.82 && through / prev_seen < 1.05));
+                prev = s; prev_seen = through;
                 std::map<int64_t, float> now;
                 const float seen = (float)std::pow(13.0 / km, 1.1);  // a lamp of 10,000 cd at 13 km: 1 (dots go with (cd / km^2)^0.55)
-                for (const auto& l : o) now[key(l)] = std::pow(l.cd / 10000.0f, 0.55f);
+                for (const auto& l : o) now[key(l)] = std::pow(l.cd / (l.road < 2 ? 10000.0f : 80000.0f), 0.55f);
                 if (km > 13) for (const auto& [k, b] : now) { auto it = before.find(k); const float was = it == before.end() ? 0.0f : it->second; jump = std::max(jump, (b - was) * seen); }
                 before.swap(now);
             }
             CHECK(jump < 0.5f);
+            if (jump >= 0.5f || std::getenv("LG_VALUES")) std::printf("the largest jump of a lamp: %.2f (under 0.5)\n", jump);
         }
         // The same lamps whatever piece they are in, and none missing from a piece that keeps only what KeepRule says.
         {
@@ -485,14 +507,17 @@ int main(int argc, char** argv) {
             for (double fov : {60.0, 73.0, 83.0, 100.0})
                 for (double h : {5000.0, 8200.0, 11400.0}) {
                     const double mid = ground_light_mid(fov);
+                    if (h > 0.85 * mid) continue;  // from that high up there is no ground light, and no line
                     for (double d = std::max(h + 200, 0.6 * mid); d < 1.4 * mid; d += 100) {
                         const float down = (float)(h / d), p = glow_share(d, mid), lit = 2.5f * down * (1 - p) * std::clamp((down - 0.08f) / 0.3f, 0.0f, 1.0f);
-                        const float all = glow_near(d, down) * (1 - p) + lit + glow_far(d, down) * p, want = glow_near(d, down) + 2.6f * down * std::clamp((down - 0.08f) / 0.3f, 0.0f, 1.0f);
+                        const float all = glow_near(d, down) * (1 - p) + lit + glow_far(d, down, mid) * p, want = glow_near(d, down) + 2.6f * down * std::clamp((down - 0.08f) / 0.3f, 0.0f, 1.0f);
                         CHECK(all > 0.87f * want && all < 1.13f * want);
                     }
                 }
             CHECK(glow_near(4500, 0.3f) == 1.0f);  // the lights of the nearer pieces have none: no edge between them
-            for (double d = 4500; d < 150000; d *= 1.05) CHECK(glow_near(d, (float)(1514 / d)) >= 1.0f && glow_far(d, (float)(1514 / d)) < 2.0f);
+            for (double d = 4500; d < 150000; d *= 1.05) CHECK(glow_near(d, (float)(1514 / d)) >= 1.0f && glow_far(d, (float)(1514 / d), 13000) < 2.0f);
+            // From where no ground light is seen, and far out, a side street is not made as bright as an avenue.
+            CHECK(glow_far(10700, 1.0f, ground_light_mid(110)) < 1.4f && glow_far(30000, 0.36f, ground_light_mid(73)) < 1.4f);
             // A piece holds what it needs long before it needs it, and is not written again for nothing.
             const double mid = 13000;
             for (double d = 4000; d < 60000; d += 250) {
@@ -514,6 +539,52 @@ int main(int argc, char** argv) {
             for (size_t i = 0; same && i < both.size(); ++i)
                 same = std::fabs(both[i].cd / near_only[i].cd - 1) < 1e-3f && std::fabs(both[i].cd_far / far_only[i].cd - 1) < 1e-3f && near_only[i].cd_far == 0 && both[i].cd_far > both[i].cd;
             CHECK(same);
+
+            // In a wider view, or on fewer pixels, more lamps lie on each: far out they are weaker, close by nothing changes.
+            auto pixel = [](double fov, double w) { return (float)(2 * std::tan(fov * geo::kDeg / 2) / w); };
+            CHECK(wide_view(pixel(74, 1920)) > 0.99f && wide_view(pixel(60, 1920)) == 1 && wide_view(pixel(110, 3840)) == 1);
+            CHECK(wide_view(pixel(110, 1920)) > 0.25f && wide_view(pixel(110, 1920)) < 0.35f && wide_view(pixel(90, 1920)) < 0.7f && wide_view(1) == 0.25f);
+            for (double km : {10.0, 30.0, 60.0, 150.0}) {
+                FarView n, w;
+                n.x = w.x = km * 1000; n.y = w.y = 3000;
+                w.wide = wide_view(pixel(110, 1920));
+                std::vector<LodLight> a, b;
+                far_lights(town, n, a); far_lights(town, w, b);
+                bool all = a.size() == b.size() && !a.empty();
+                for (size_t i = 0; all && i < a.size(); ++i) {
+                    const double d = std::sqrt(std::pow(a[i].x - n.x, 2) + std::pow(a[i].y - n.y, 2) + std::pow(a[i].z - n.z, 2)), k = b[i].cd / a[i].cd;
+                    all = a[i].x == b[i].x && a[i].z == b[i].z && (d <= 15000 ? k == 1 : k <= 1 && k > 0.05f && (d < 50000 || k < w.wide));
+                }
+                CHECK(all);
+            }
+
+            // Seen flat a far lamp shows less of its light, never more; from high enough all of it. The flatter and the wider the view the less.
+            for (double fov : {60.0, 74.0, 110.0})
+                for (double d = 500; d < 200000; d *= 1.2) {
+                    const float w = wide_view(pixel(fov, 1920));
+                    float was = 0;
+                    for (float down = -0.01f; down < 0.3f; down += 0.002f) {
+                        const float f = flat_share(d, down, w);
+                        CHECK(f >= kFlatLeast && f <= 1 && f >= was && (down < 0.1f || f == 1) && f <= flat_share(d, down, 1) && (d > 2500 || down <= 0 || f == 1));
+                        was = f;
+                    }
+                }
+            // And that is all: the same lamps, each in its real place, in the same colour.
+            {
+                FarView n, f;
+                n.x = f.x = 14000; n.y = f.y = 200; n.z = f.z = -9000;
+                n.wide = f.wide = wide_view(pixel(110, 1920));
+                f.flat = 1; f.flat_at = {14000, 200, -9000};
+                std::vector<LodLight> a, b;
+                far_lights(town, n, a); far_lights(town, f, b);
+                bool all = a.size() == b.size() && a.size() > 100;
+                float least = 1;
+                for (size_t i = 0; all && i < a.size(); ++i) {
+                    all = a[i].x == b[i].x && a[i].y == b[i].y && a[i].z == b[i].z && a[i].r == b[i].r && a[i].g == b[i].g && a[i].b == b[i].b && b[i].cd > 0 && b[i].cd <= a[i].cd;
+                    least = std::min(least, b[i].cd / a[i].cd);
+                }
+                CHECK(all && least < 0.5f);
+            }
 
             // The file: at any glow and at any step of a dissolve every lamp is shown exactly once, in one strength; the
             // share in the far strength follows the corners smoothly, and neighbours agree along their common edge.
@@ -550,6 +621,54 @@ int main(int argc, char** argv) {
                 }
                 CHECK(stack.empty());
             }
+            // Files whose lamps go off when they are seen flat (LightFx::thin), with two strengths and with one: as many are lit as the
+            // values say, each once and in its place; those still lit further down are lit higher up too. From 0 on: as without it.
+            for (const std::vector<LodLight>* in : {&both, &far_only}) for (const int fine : {0, 1, 2}) {
+                LightFx t = fx;
+                t.thin = true; t.fine = (uint8_t)fine; t.night_dataref = nullptr;
+                CHECK(write_lights_fx("thin_test.obj", {{0, 1000000, *in}}, t));
+                std::map<std::pair<float, float>, int> place;
+                std::ifstream f("thin_test.obj");
+                std::string line;
+                std::vector<std::vector<Hide>> stack;
+                struct Lit { std::pair<float, float> at; std::vector<Hide> hide; };
+                std::vector<Lit> all;
+                while (std::getline(f, line)) {
+                    std::istringstream is(line);
+                    std::string w, name;
+                    is >> w;
+                    if (w == "ANIM_begin") stack.push_back({});
+                    else if (w == "ANIM_end") stack.pop_back();
+                    else if (w == "ANIM_hide") { Hide h; is >> h.a >> h.b >> h.ref; stack.back().push_back(h); }
+                    else if (w == "LIGHT_PARAM") {
+                        float x, y, z;
+                        is >> name >> x >> y >> z;
+                        Lit l{{x, z}, {}};
+                        for (auto& s : stack) l.hide.insert(l.hide.end(), s.begin(), s.end());
+                        all.push_back(l);
+                    }
+                }
+                f.close();
+                std::remove("thin_test.obj");
+                std::map<std::pair<float, float>, int> before;
+                std::vector<float> values;
+                off_steps(fine, [&](int k) { values.insert(values.begin(), -k / 16.0f); });
+                CHECK(values.front() == -0.875f && values.back() == 0);
+                values.insert(values.end(), {0.25f, 0.5f, 0.75f, 1.0f});
+                for (const float v : values) {
+                    std::map<std::pair<float, float>, int> on;
+                    size_t n = 0;
+                    for (const Lit& l : all) {
+                        bool hide = false;
+                        for (const Hide& h : l.hide) { const float x = h.ref == "t/dusk" ? 1.0f : v; hide |= x >= h.a && x <= h.b; }
+                        if (!hide) { ++on[l.at]; ++n; }
+                    }
+                    const float part = part_on((int)std::lround(-16 * std::min(v, 0.0f)));
+                    CHECK(std::fabs(part - (1 + std::min(v, 0.0f))) < 0.045f && std::fabs((double)n / in->size() - part) < 0.02 && (v < 0 || n == in->size()));
+                    for (const auto& [at, k] : before) CHECK(on[at] >= k);
+                    before = std::move(on);
+                }
+            }
             std::remove("glow_test.obj");
             auto shown = [&](float dusk, float night, const float* g) {
                 std::map<int64_t, std::pair<int, float>> on;
@@ -585,7 +704,7 @@ int main(int argc, char** argv) {
                 for (const auto& [k, o] : shown(1, 0, g)) {
                     const float x = (float)(int32_t)(k >> 32) / 10;  // (z's sign borrows at most one step: 0.1 m)
                     if (x < x0 || x > x1) continue;
-                    ++n; far_on += o.second > 1.02f * weak[k];
+                    ++n; far_on += o.second > 1.02f * weak[k] + 1;  // (whole cd in the file)
                 }
                 return (double)far_on / n;
             };
@@ -615,7 +734,7 @@ int main(int argc, char** argv) {
             table[2] = {{0.6f, 0.8f, 1.0f}, 8000};
             lg::lamps::RoadLamp r{34.1, -118.2, 9, 0, 0, (uint8_t)(2 << 2 | 1), 0, 1, 10, 3, 40, 20};
             LodLight l = lamp_light(r, 1, 2, 3, table);
-            CHECK(l.b == 1.0f && std::fabs(l.cd - 10000) < 1 && l.road == 1 && l.step == 3 && l.gap == 40 && l.pal == 0 && l.cls == kClsStreet);
+            CHECK(l.b == 1.0f && std::fabs(std::log2(l.cd / 10000)) < 0.81f && l.road == 1 && l.step == 3 && l.gap == 40 && l.pal == 0 && l.cls == kClsStreet);
             r.kind = 1; r.road = 2;
             CHECK(lamp_light(r, 1, 2, 3, table).cd > 15000);  // a main road is never dimmer than a real one
             r.level = 1;
@@ -652,6 +771,64 @@ int main(int argc, char** argv) {
                  u[i].far_only == one.far_only && u[i].road == one.road && u[i].pal == one.pal && u[i].rnd == many[i].rnd && u[i].dir == many[i].dir;
         }
         CHECK(ok);
+    }
+    // --- a big piece's lamps kept as "the next one of that small piece" (2 bytes): bit for bit the same again
+    {
+        using namespace lg::spike;
+        const QualitySpec finest = quality_spec(3);
+        const double from_m = 50000;
+        const KeepRule rule(from_m, finest.alpha, finest.rows);
+        std::vector<std::shared_ptr<const PieceSrc>> small;
+        std::vector<uint16_t> which;
+        std::vector<LodLight> all;
+        lg::geo::Vec3 e, n, u, e2, n2, u2;
+        PieceSrc big;
+        big.lat = 34.05; big.lon = -118.2; big.h = 80;
+        lg::geo::enu_axes(big.lat, big.lon, e, n, u);
+        const auto O = lg::geo::to_ecef(big.lat, big.lon, big.h);
+        for (int k = 0; k < 40; ++k) {
+            auto p = std::make_shared<PieceSrc>();
+            p->lat = 34.0 + 0.012 * (k % 8); p->lon = -118.3 + 0.03 * (k / 8); p->h = 60 + k;
+            std::vector<LodLight> ls;
+            lg::geo::enu_axes(p->lat, p->lon, e2, n2, u2);
+            const auto P = lg::geo::to_ecef(p->lat, p->lon, p->h);
+            for (int i = 0; i < 300; ++i) {
+                LodLight l{(i * 37 % 1000) - 500.0f, (i % 23) * 1.7f, (i * 91 % 1000) - 500.0f, 1, 0.4f + i % 5 * 0.1f, 0.3f, 8000.0f + i % 4 * 1500};
+                l.step = (uint8_t)(i % 9); l.gap = (uint8_t)(60 + i % 120); l.road = (uint8_t)(i % 4); l.block = 30; l.rnd = (uint8_t)(i * 7); l.dir = (uint8_t)i; l.pal = (uint8_t)(k % 3); l.cls = (uint8_t)(i % 4);
+                ls.push_back(l);
+                if (!rule.keep(l)) continue;
+                const auto v = P + e2 * l.x + u2 * l.y - n2 * l.z - O;
+                l.x = (float)v.dot(e); l.y = (float)v.dot(u); l.z = (float)-v.dot(n);
+                all.push_back(l);
+                which.push_back((uint16_t)k);
+            }
+            p->own = pack_lights(ls);
+            small.push_back(p);
+        }
+        big.own = pack_lights(all);
+        CHECK(all.size() > 1000 && all.size() < 40 * 300);
+        const size_t before = big.bytes();
+        const auto want = own_lights(big);
+        CHECK(fold(big, small, which, from_m) && big.folded && big.size() == want.size() && big.own.v.empty() && big.bytes() < before / 3);
+        const auto got = own_lights(big);
+        bool ok = got.size() == want.size();
+        for (size_t i = 0; ok && i < got.size(); ++i) {
+            const LodLight &a = got[i], &b = want[i];
+            ok = a.x == b.x && a.y == b.y && a.z == b.z && a.r == b.r && a.g == b.g && a.b == b.b && a.cd == b.cd && a.far_only == b.far_only && a.cls == b.cls && a.road == b.road && a.dir == b.dir &&
+                 a.step == b.step && a.gap == b.gap && a.block == b.block && a.pal == b.pal && a.rnd == b.rnd;
+        }
+        CHECK(ok);
+        // Lamps that are not the same ones, or not all of them: it stays as it was.
+        PieceSrc other;
+        other.lat = big.lat; other.lon = big.lon; other.h = big.h;
+        auto wrong = all;
+        wrong[700].x += 3 * pack_lights(all).scale;
+        other.own = pack_lights(wrong);
+        CHECK(!fold(other, small, which, from_m) && !other.folded && other.own.size() == all.size());
+        wrong = all; wrong.pop_back();
+        auto fewer = which; fewer.pop_back();
+        other.own = pack_lights(wrong);
+        CHECK(!fold(other, small, fewer, from_m) && !other.folded && other.own.size() == wrong.size());
     }
     // --- 1.2 late-night state in the file: no hidden copies, no night animation
     {

@@ -4,7 +4,6 @@
 
 #include <cstdio>
 #include <cstring>
-#include <thread>
 
 #ifdef _WIN32
 // ================================================================================================== Windows
@@ -16,7 +15,6 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "winhttp.lib")
 
-#include <atomic>
 
 namespace plat {
 
@@ -93,21 +91,23 @@ void lower_thread_priority() { SetThreadPriority(GetCurrentThread(), THREAD_PRIO
 // Main-thread CPU time from its cycle count; cycles per second measured once against the clock.
 namespace {
 HANDLE g_main = nullptr;
-std::atomic<double> g_tsc_hz{0};
+double g_tsc_hz = 0, g_tsc_t0 = 0;
+unsigned long long g_tsc_c0 = 0;
 }  // namespace
 void main_cpu_init() {
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main, 0, FALSE, DUPLICATE_SAME_ACCESS);
-    std::thread([] {
-        lower_thread_priority();
-        double q0 = now_us();
-        unsigned long long c0 = __rdtsc();
-        Sleep(200);
-        g_tsc_hz = (double)(__rdtsc() - c0) / ((now_us() - q0) / 1e6);
-    }).detach();
+    g_tsc_hz = 0;
+    g_tsc_t0 = now_us();
+    g_tsc_c0 = __rdtsc();
 }
 double main_cpu_us() {
-    double hz = g_tsc_hz.load();
-    if (!g_main || hz <= 0) return -1;
+    if (!g_main) return -1;
+    if (g_tsc_hz <= 0) {
+        const double s = (now_us() - g_tsc_t0) / 1e6;
+        if (s < 0.2) return -1;
+        g_tsc_hz = (double)(__rdtsc() - g_tsc_c0) / s;
+    }
+    const double hz = g_tsc_hz;
     ULONG64 cyc = 0;
     QueryThreadCycleTime(g_main, &cyc);
     return (double)cyc / hz * 1e6;
@@ -337,11 +337,12 @@ void open_external(const std::string& what) {
 #else
     const char* tool = "xdg-open";
 #endif
-    std::string arg = what;
-    char* argv[] = {(char*)tool, (char*)arg.c_str(), nullptr};
+    // The shell starts it and ends at once: nothing to wait for here (some browsers only end when they are closed), and no
+    // thread of ours that could still be running when the plugin goes.
+    char* argv[] = {(char*)"sh", (char*)"-c", (char*)"\"$0\" \"$1\" >/dev/null 2>&1 &", (char*)tool, (char*)what.c_str(), nullptr};
     pid_t pid = 0;
-    if (posix_spawnp(&pid, tool, nullptr, nullptr, argv, environ) == 0)
-        std::thread([pid] { int st; waitpid(pid, &st, 0); }).detach();  // reap it, without waiting here
+    int st = 0;
+    if (posix_spawn(&pid, "/bin/sh", nullptr, nullptr, argv, environ) == 0) waitpid(pid, &st, 0);
 }
 
 // The system's curl command (on every Mac; on nearly every Linux): no library to link or ship.

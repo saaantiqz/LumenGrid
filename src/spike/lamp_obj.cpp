@@ -5,8 +5,10 @@
 #include "common/png_write.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <tuple>
 #include <unordered_map>
@@ -121,6 +123,26 @@ int dusk_group(const LodLight& l) { return (int)(pos_hash(l, 0x1234u) % kDuskGro
 // By switch-on group, so a dissolve and the glow need no more blocks than the glow alone. The values a piece gets are
 // quarters: never equal to one of these.
 float glow_on(const LodLight& l) { static const float on[kDuskGroups] = {0.375f, 0.875f, 0.125f, 0.625f}; return on[dusk_group(l)]; }
+int off_turn(const LodLight& l) { return (int)(glow_on(l) * 4) * 4 + (int)(pos_hash(l, 14501u) & 3); }  // (of 60,000 numbers tried the one with the most even groups)
+float part_on(int turns) {
+    static const auto on = [] {
+        std::array<float, 17> n{};
+        LodLight l{};
+        l.step = 0;
+        for (int r = 0; r < 256; ++r) { l.rnd = (uint8_t)r; for (int k = off_turn(l); k >= 0; --k) n[k] += 1 / 256.0f; }
+        return n;
+    }();
+    return on[std::clamp(turns, 0, 16)];
+}
+// Those that go off together, by their turn: which block of the dusk group, and from which value on (0: never).
+static const struct { uint8_t block; float from; } kOffAt[3][16] = {
+    {{0, 0.125f}, {0, 0.125f}, {0, 0.125f}, {0, 0.125f}, {0, 0.375f}, {0, 0.375f}, {0, 0.375f}, {0, 0.375f},
+     {0, 0.5625f}, {0, 0.5625f}, {1, 0.6875f}, {1, 0.6875f}, {0, 0.78f}, {1, 0.84f}, {2, 0}, {2, 0}},
+    {{0, 0.0625f}, {0, 0.0625f}, {1, 0.1875f}, {1, 0.1875f}, {0, 0.3125f}, {0, 0.3125f}, {1, 0.4375f}, {1, 0.4375f},
+     {0, 0.531f}, {1, 0.594f}, {2, 0.656f}, {3, 0.719f}, {0, 0.78f}, {1, 0.84f}, {2, 0}, {2, 0}},
+    {{0, 0.031f}, {1, 0.094f}, {2, 0.156f}, {3, 0.219f}, {0, 0.281f}, {1, 0.344f}, {2, 0.406f}, {3, 0.469f},
+     {0, 0.531f}, {1, 0.594f}, {2, 0.656f}, {3, 0.719f}, {0, 0.78f}, {1, 0.84f}, {2, 0}, {2, 0}}};
+bool off_at(int turn, float value, int fine) { const float from = kOffAt[fine][turn & 15].from; return from > 0 && -value >= from; }
 
 bool write_lod_lights_obj_dusk(const std::string& path, const std::vector<LodLevel>& levels, const char* dusk_dataref) {
     FILE* f = std::fopen(path.c_str(), "wb");
@@ -225,7 +247,10 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
     FxCounts cnt;
     // Lights go into blocks that are switched together. Key, in this order: dusk group, night mode (0 always, 1 off at night,
     // 2 shown by day/evening only, 3 shown at night only), flicker phase bucket (-1 none), glow (0: one strength; 1-4 near,
-    // 5-8 far strength, by corner).
+    // 5-8 far strength, by corner; 9-12: one strength, but some go off: LightFx::thin). And first of all the
+    // part of the dusk group that goes off together (off_turn).
+    bool pairs = false;  // lamps in two strengths: with them those of one are written twice too, or they took blocks of their own
+    for (const LodLevel& lv : levels) for (const LodLight& l : lv.lights) if (l.cd_far > 0) { pairs = true; break; }
     struct Item { uint32_t key; uint32_t light; float g, b, cd; };
     std::vector<Item> items;
     // X-Plane requires the first LOD to start at 0 and otherwise treats it as starting at 0 (the lights then
@@ -238,6 +263,7 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
         f.num(levels.front().near_m, 0);
         f << "\nTRIS 0 3\n";
     }
+    bool reach = fx.reach != nullptr;
     for (const LodLevel& lv : levels) {
         items.clear();
         items.reserve(lv.lights.size() + lv.lights.size() / 4);
@@ -247,16 +273,18 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
             const float drift = 1.0f + ((pos_hash(l, 0xC0105u) & 1023) / 1023.0f - 0.5f) * 0.08f;
             const float green = std::min(1.0f, l.g * drift), blue = std::min(1.0f, l.b * drift);
             const bool tail = is_tail(l), sodium = l.b < 0.3f && !tail;
-            const int corner = l.cd_far > 0 && fx.glow_dataref[0] ? 1 + glow_corner(l, fx.box) : 0;
+            const bool two = fx.glow_dataref[0] && (l.cd_far > 0 || (fx.thin && pairs));
+            const int corner = two || (fx.thin && fx.glow_dataref[0]) ? (two ? 1 : 9) + glow_corner(l, fx.box) : 0;
             int flick = -1;
             if (!tail && fx.flicker && fx.flicker_dataref && unit(place_hash(l, 0xF11Cu)) < (sodium ? 1.0f / 300 : 1.0f / 1000)) {
                 flick = (int)(unit(pos_hash(l, 0xF4A5u)) * 14);  // phase in steps of 0.05 over 0..0.7
                 ++cnt.flicker;
             }
             auto put = [&](int mode, float k) {
+                const uint32_t together = fx.off_dataref ? (uint32_t)off_turn(l) >> 1 & 1 : fx.thin && corner ? kOffAt[fx.fine][off_turn(l)].block : 0u;
                 const uint32_t key = ((uint32_t)g << 16) | ((uint32_t)mode << 12) | ((uint32_t)(flick + 1) << 4) | (uint32_t)corner;
-                items.push_back({key, li, green, blue, l.cd * k});
-                if (corner) items.push_back({key + 4, li, green, blue, l.cd_far * k});
+                items.push_back({together << 24 | key, li, green, blue, l.cd * k});
+                if (two) items.push_back({key + 4, li, green, blue, (l.cd_far > 0 ? l.cd_far : l.cd) * k});
             };
             const int mode = fx.night_dataref || fx.night_state >= 0 ? night_mode(l, fx) : 0;
             if (fx.night_state >= 0) {  // one state in the file: no hidden copies, no night animation
@@ -289,7 +317,7 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
         };
         for (size_t i = 0; i < items.size();) {
             const uint32_t key = items[i].key;
-            const int g = (int)(key >> 16), mode = (int)(key >> 12) & 15, flick = (int)((key >> 4) & 255) - 1, glow = (int)(key & 15);
+            const int g = (int)(key >> 16) & 255, mode = (int)(key >> 12) & 15, flick = (int)((key >> 4) & 255) - 1, glow = (int)(key & 15);
             int depth = 0;
             auto begin = [&] { f << "ANIM_begin\n"; ++depth; };
             if (fx.dusk_dataref) {
@@ -298,14 +326,28 @@ bool write_lights_fx(const std::string& path, const std::vector<LodLevel>& level
                 hide(-1, 0, on, 4, fx.dusk_dataref);
                 hide((float)kLeaving + on, 4, 9, 0, fx.dusk_dataref);
             }
+            if (fx.off_dataref) {
+                if (!depth) begin();
+                hide((off_turn(lv.lights[items[i].light]) / 2 + 0.5f) / 8, 4, 9, 0, fx.off_dataref);
+            }
             if (mode == 1 || mode == 2) { begin(); hide(0.5f, 1, 9, 0, fx.night_dataref); }
             if (mode == 3) { begin(); hide(-9, 0, 0.5f, 1, fx.night_dataref); }
             if (flick >= 0) { begin(); hide(flick * 0.05f, 3, flick * 0.05f + 0.3f, 3, fx.flicker_dataref); }
             if (glow) {
                 const float on = glow_on(lv.lights[items[i].light]);  // the same for the whole switch-on group
                 begin();
-                if (glow > 4) hide(-9, 0, on, 3, fx.glow_dataref[(glow - 1) & 3]);
-                else hide(on, 3, 9, 0, fx.glow_dataref[(glow - 1) & 3]);
+                const char* value = fx.glow_dataref[(glow - 1) & 3];
+                if (glow > 4 && glow < 9) hide(-9, 0, on, 3, value);
+                else {
+                    if (glow <= 4) hide(on, 3, 9, 0, value);
+                    if (const float from = kOffAt[fx.fine][off_turn(lv.lights[items[i].light])].from; fx.thin && from > 0) hide(-9, 0, -from, 4, value);
+                }
+            }
+            if (reach) {
+                f << "LIGHT_PARAM spot_params_bb_pm ";
+                for (int k = 0; k < 3; ++k) { f.num(fx.reach[k], 0); f << " "; }
+                f << "0.01 0.01 0.01 1cd 0 0 0 1\n";
+                reach = false;
             }
             for (; i < items.size() && items[i].key == key; ++i) {
                 const Item& it = items[i];
@@ -348,14 +390,23 @@ PackedLights pack_lights(const std::vector<LodLight>& in) {
     p.scale = std::max(0.002f, ext / 32000.0f);
     p.v.reserve(in.size());
     std::unordered_map<uint64_t, uint32_t> known;
+    struct { uint64_t kind = ~0ull; uint32_t n = 0; } last[256];  // the same few come again and again
+    struct { float cd = -1; uint8_t step = 0; } last_cd[64];
     auto q16 = [](float v) { return (int16_t)std::clamp((long)std::lround(v), -32767L, 32767L); };
     auto c8 = [](float v) { return (uint8_t)std::clamp((long)std::lround(v * 255.0f), 0L, 255L); };
     for (const LodLight& l : in) {
         PackedKind k{};
         k.r = c8(l.r); k.g = c8(l.g); k.b = c8(l.b);
         k.flags = (uint8_t)((l.far_only ? 1 : 0) | ((l.cls & 3) << 1) | (l.road & 3) << 3 | (l.pal & 7) << 5);
-        k.cd = (uint8_t)std::clamp((long)std::lround(std::log2(std::max(16.0f, l.cd) / 16.0f) * 16.0f), 0L, 255L);  // 16 cd .. 1 million
-        const uint32_t n = std::min(65535u, known.emplace((uint64_t)k.r << 32 | (uint32_t)k.g << 24 | (uint32_t)k.b << 16 | (uint32_t)k.flags << 8 | k.cd, (uint32_t)known.size()).first->second);
+        uint32_t bits;
+        std::memcpy(&bits, &l.cd, 4);
+        auto& c = last_cd[(bits * 0x9E3779B1u) >> 26];
+        if (c.cd != l.cd) c = {l.cd, (uint8_t)std::clamp((long)std::lround(std::log2(std::max(16.0f, l.cd) / 16.0f) * 16.0f), 0L, 255L)};  // 16 cd .. 1 million
+        k.cd = c.step;
+        const uint64_t kind = (uint64_t)k.r << 32 | (uint32_t)k.g << 24 | (uint32_t)k.b << 16 | (uint32_t)k.flags << 8 | k.cd;
+        auto& seen = last[(kind * 0x9E3779B97F4A7C15ull) >> 56];
+        if (seen.kind != kind) { seen.kind = kind; seen.n = std::min(65535u, known.emplace(kind, (uint32_t)known.size()).first->second); }
+        const uint32_t n = seen.n;
         if (n == p.kinds.size()) p.kinds.push_back(k);
         if (n > 255 && p.more.empty()) { p.more.reserve(in.size()); p.more.resize(p.v.size(), 0); }
         if (!p.more.empty()) p.more.push_back((uint8_t)(n >> 8));
@@ -371,15 +422,24 @@ PackedLights pack_lights(const std::vector<LodLight>& in) {
     p.kinds.shrink_to_fit();
     return p;
 }
-std::vector<LodLight> unpack_lights(const PackedLights& p) {
-    std::vector<LodLight> kinds, out;
+void unpack_kinds(const PackedLights& p, std::vector<LodLight>& out) {
+    static const std::array<float, 256> cd = [] {
+        std::array<float, 256> t{};
+        for (int i = 0; i < 256; ++i) t[i] = 16.0f * std::exp2(i / 16.0f);
+        return t;
+    }();
+    out.clear();
     for (const PackedKind& k : p.kinds) {
         LodLight l{};
         l.r = k.r / 255.0f; l.g = k.g / 255.0f; l.b = k.b / 255.0f;
-        l.cd = 16.0f * std::exp2(k.cd / 16.0f);
+        l.cd = cd[k.cd];
         l.far_only = (uint8_t)(k.flags & 1); l.cls = (uint8_t)((k.flags >> 1) & 3); l.road = (uint8_t)((k.flags >> 3) & 3); l.pal = (uint8_t)(k.flags >> 5);
-        kinds.push_back(l);
+        out.push_back(l);
     }
+}
+std::vector<LodLight> unpack_lights(const PackedLights& p) {
+    std::vector<LodLight> kinds, out;
+    unpack_kinds(p, kinds);
     out.reserve(p.v.size());
     for (size_t i = 0; i < p.v.size(); ++i) {
         const PackedLight& q = p.v[i];

@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <array>
-#include <unordered_map>
 
 namespace lg::lamps {
 
@@ -33,9 +32,9 @@ Streets find_streets(const scen::TileNetworks& tn) {
     if (!n) return st;
     std::vector<int8_t> cls(n, -1);  // -1: not a road
     std::vector<float> len(n, 0.0f);
-    struct End { uint32_t chain; uint8_t end; float dx, dy; };  // direction: out of the piece, through its end
-    std::unordered_map<uint64_t, std::vector<End>> nodes;
-    nodes.reserve(n);
+    struct End { uint64_t node; uint32_t chain; float dx, dy; uint8_t end; };  // direction: out of the piece, through its end
+    std::vector<End> ends;
+    ends.reserve(n * 2);
     for (size_t i = 0; i < n; ++i) {
         const scen::Chain& c = chains[i];
         if (c.count < 2 || c.def >= tn.defs.size() || !tn.defs[c.def]) continue;
@@ -50,7 +49,7 @@ Streets find_streets(const scen::TileNetworks& tn) {
         for (uint8_t e = 0; e < 2; ++e) {
             const scen::LL &a = e ? p[c.count - 1] : p[0], &b = e ? p[c.count - 2] : p[1];
             const double dx = (a.lon - b.lon) * kx, dy = (a.lat - b.lat) * ky, d = std::hypot(dx, dy);
-            if (d > 0.01) nodes[node_of(a)].push_back({(uint32_t)i, e, (float)(dx / d), (float)(dy / d)});
+            if (d > 0.01) ends.push_back({node_of(a), (uint32_t)i, (float)(dx / d), (float)(dy / d), e});
         }
     }
     // Which piece goes on at each end: the straightest pairs first.
@@ -59,11 +58,27 @@ Streets find_streets(const scen::TileNetworks& tn) {
     struct Pair { float dot; uint8_t a, b; };
     std::vector<Pair> pairs;
     const float min_dot = (float)-std::cos(kMaxTurn);
-    for (auto& [key, es] : nodes) {
-        if (es.size() < 2 || es.size() > 32) continue;
+    // Those of one place side by side, in their old order: by 16 bits at a time (half a million ends, 10 times as fast as std::sort).
+    {
+        std::vector<End> other(ends.size());
+        std::vector<uint32_t> first(65537);
+        for (int shift = 0; shift < 64 && !ends.empty(); shift += 16) {
+            std::fill(first.begin(), first.end(), 0);
+            for (const End& e : ends) ++first[(size_t)(e.node >> shift & 0xFFFF) + 1];
+            if (first[(size_t)(ends[0].node >> shift & 0xFFFF) + 1] == ends.size()) continue;  // all the same
+            for (size_t i = 1; i < first.size(); ++i) first[i] += first[i - 1];
+            for (const End& e : ends) other[first[(size_t)(e.node >> shift & 0xFFFF)]++] = e;
+            ends.swap(other);
+        }
+    }
+    for (size_t first = 0, past = 0; first < ends.size(); first = past) {
+        while (past < ends.size() && ends[past].node == ends[first].node) ++past;
+        const End* es = &ends[first];
+        const size_t count = past - first;
+        if (count < 2 || count > 32) continue;
         pairs.clear();
-        for (uint8_t a = 0; a < es.size(); ++a)
-            for (uint8_t b = a + 1; b < es.size(); ++b) {
+        for (uint8_t a = 0; a < count; ++a)
+            for (uint8_t b = a + 1; b < count; ++b) {
                 if (cls[es[a].chain] != cls[es[b].chain] || es[a].chain == es[b].chain) continue;
                 const float dot = es[a].dx * es[b].dx + es[a].dy * es[b].dy;  // -1: straight on
                 if (dot <= min_dot) pairs.push_back({dot, a, b});
@@ -77,7 +92,7 @@ Streets find_streets(const scen::TileNetworks& tn) {
             link[es[p.b].chain][es[p.b].end] = {(int32_t)es[p.a].chain, es[p.a].end};
         }
     }
-    nodes.clear();
+    std::vector<End>().swap(ends);
     // Walk each street from one end (rings: from any piece).
     std::vector<uint8_t> done(n, 0);
     std::vector<int8_t> street_cls;
@@ -114,7 +129,7 @@ Streets find_streets(const scen::TileNetworks& tn) {
     const double lat0 = std::floor(pts[chains[0].first].lat + 1e-9), lon0 = std::floor(pts[chains[0].first].lon + 1e-9);
     const double kxm = 111320.0 * std::cos((lat0 + 0.5) * kPi / 180.0);
     const int nx = std::max(16, (int)std::lround(kCellsPerDeg * std::cos((lat0 + 0.5) * kPi / 180.0) / 16.0) * 16);
-    struct Bit { uint32_t cell, street; float len; uint8_t bin; };
+    struct Bit { uint32_t cell; float weight; uint32_t street; float len; uint8_t bin; };
     std::vector<Bit> bits;
     std::vector<double> sum_gap(ns, 0.0), sum_block(ns, 0.0), sum_len(ns, 0.0);
     for (int lvl = 0; lvl < 3; ++lvl) {
@@ -138,12 +153,12 @@ Streets find_streets(const scen::TileNetworks& tn) {
                     const int cx = std::clamp((int)((p[k - 1].lon + (p[k].lon - p[k - 1].lon) * t - lon0) * nx), 0, nx - 1) / f;
                     const uint32_t cell = (uint32_t)cy << 16 | (uint32_t)cx;
                     if (!bits.empty() && bits.back().cell == cell && bits.back().street == st.part[i].street && bits.back().bin == bin) bits.back().len += (float)(d / parts);
-                    else bits.push_back({cell, st.part[i].street, (float)(d / parts), bin});
+                    else bits.push_back({cell, weight[st.part[i].street], st.part[i].street, (float)(d / parts), bin});
                 }
             }
         }
-        std::sort(bits.begin(), bits.end(), [&](const Bit& a, const Bit& b) {
-            return a.cell != b.cell ? a.cell < b.cell : weight[a.street] != weight[b.street] ? weight[a.street] > weight[b.street] : a.street != b.street ? a.street < b.street : a.bin < b.bin;
+        std::sort(bits.begin(), bits.end(), [](const Bit& a, const Bit& b) {
+            return a.cell != b.cell ? a.cell < b.cell : a.weight != b.weight ? a.weight > b.weight : a.street != b.street ? a.street < b.street : a.bin < b.bin;
         });
         float cos2[kDirBins];
         for (int b = 0; b < kDirBins; ++b) { const double q = std::cos(b * kPi / kDirBins); cos2[b] = (float)(q * q); }

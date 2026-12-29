@@ -87,14 +87,18 @@ struct GroundMesh {
 // A 7-Zip compressed file yields an empty grid (not an error).
 bool read_dsf_elevation_file(const std::string& path, int lat_s, int lon_w, int n, ElevGrid& out, std::string& err);
 bool read_dsf_elevation_mem(const uint8_t* data, size_t size, int lat_s, int lon_w, int n, ElevGrid& out, std::string& err);
-// Elevation, water and the ground's triangles in one pass over the base mesh (one decompression). water_n = 0: no water mask.
+// A packed file as unpacked for its roads, so that its ground can be read without unpacking it again (over a second in a city).
+struct Unpacked { std::string path; std::vector<uint8_t> bytes; };
+// Elevation, water and the ground's triangles in one pass over the base mesh. water_n = 0: no water mask. Takes (and empties) `keep`
+// if it holds this file.
 bool read_dsf_terrain_file(const std::string& path, int lat_s, int lon_w, int n, ElevGrid& elev, int water_n, double deep_m, WaterMask& water,
-                           std::string& err, GroundMesh* mesh = nullptr);
+                           std::string& err, GroundMesh* mesh = nullptr, Unpacked* keep = nullptr);
 bool read_dsf_terrain_mem(const uint8_t* data, size_t size, int lat_s, int lon_w, int n, ElevGrid& elev, int water_n, double deep_m, WaterMask& water,
                           std::string& err, GroundMesh* mesh = nullptr);
 
 bool read_dsf_mem(const uint8_t* data, size_t size, DsfNet& out, std::string& err);
-bool read_dsf_file(const std::string& path, DsfNet& out, std::string& err);
+// The road network. Of a file without one only the start is read. A packed file's bytes go into `keep`.
+bool read_dsf_file(const std::string& path, DsfNet& out, std::string& err, Unpacked* keep = nullptr);
 // Reads only the header atom (overlay flag, exclusions) without decoding geometry.
 bool read_dsf_header_file(const std::string& path, DsfNet& out, std::string& err);
 

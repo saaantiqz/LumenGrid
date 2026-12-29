@@ -22,8 +22,8 @@ RegionMix region_mix(double lat, double lon) {
     // First match wins: specific areas before the larger ones that contain them.
     // 1.2: LED shares from published counts (docs/05 section 4); boxes without a source keep 1.1.1's values.
     static const Box kBoxes[] = {
-        // LA: 98 % LED (city), County streets 2700 K.
-        {33.0, 35.0, -119.5, -116.5, {0.05f, 0.05f, 0.05f, 0.40f, "Los Angeles (98% LED)", 0.20f}},
+        // LA: 98 % LED (city), County streets 2700 K. Photos from window seats 2024-26: about a third of the boulevards still orange.
+        {33.0, 35.0, -119.5, -116.5, {0.05f, 0.05f, 0.05f, 0.52f, "Los Angeles (98% LED)", 0.20f}},
         // NYC's LED programme covered highway lighting too: aerial photos of Queens/Manhattan show white expressways.
         {40.4, 41.0, -74.3, -73.6, {0.08f, 0.04f, 0.05f, 0.25f, "New York City (LED 4000 K programme)"}},
         {41.6, 42.1, -88.0, -87.5, {0.10f, 0.05f, 0.05f, 0.50f, "Chicago (LED programme)"}},
@@ -92,7 +92,9 @@ namespace {
 struct City { double lat, lon, r_km; };
 bool in_city(const City* list, size_t n, double lat, double lon) {
     for (size_t i = 0; i < n; ++i) {
-        const double dn = (lat - list[i].lat) * 111.2, de = (lon - list[i].lon) * 111.2 * std::cos(lat * 0.0174533);
+        const double dn = (lat - list[i].lat) * 111.2;
+        if (dn * dn >= list[i].r_km * list[i].r_km) continue;
+        const double de = (lon - list[i].lon) * 111.2 * std::cos(lat * 0.0174533);
         if (dn * dn + de * de < list[i].r_km * list[i].r_km) return true;
     }
     return false;
@@ -212,9 +214,8 @@ uint8_t residential_color(const RegionMix& mix, float u) {
 
 }  // namespace
 
-float freq_noise(double x, double y, const float prd[4], const float amp[4]) {
+static float freq_noise(double x, double y, const float prd[4], const float amp[4], const Cdf& c) {
     float v = raw_noise(x, y, prd, amp);
-    const Cdf& c = cdf_for(prd, amp);
     auto it = std::upper_bound(c.edge.begin(), c.edge.end(), v);
     int k = (int)(it - c.edge.begin()) - 1;
     if (k < 0) return 0.0f;
@@ -223,6 +224,7 @@ float freq_noise(double x, double y, const float prd[4], const float amp[4]) {
     float f = hi > lo ? (v - lo) / (hi - lo) : 0.5f;
     return (k + f) / 256.0f;
 }
+float freq_noise(double x, double y, const float prd[4], const float amp[4]) { return freq_noise(x, y, prd, amp, cdf_for(prd, amp)); }
 
 const char* const kXpLightNames[kNumXpLights] = {
     "", "LPS_street_light", "LPS_street_light2", "LPS_street_light3", "amb_street_light", "amb_street_light2", "amb_street_light3",
@@ -277,7 +279,7 @@ constexpr double kDegLat = 110574.0;  // metres per degree of latitude (mid-lati
 inline uint64_t dkey(double lat, double lon) {
     return ((uint64_t)(uint32_t)(int32_t)std::floor(lat / kCellDeg) << 32) | (uint32_t)(int32_t)std::floor(lon / kCellDeg);
 }
-void add_density(const scen::TileNetworks& tn, std::unordered_map<uint64_t, float>& dens) {
+void add_density(const scen::TileNetworks& tn, BuiltMap& dens) {
     for (const scen::Chain& c : tn.dsf.chains) {
         if (c.count < 2 || c.def >= tn.defs.size() || !tn.defs[c.def]) continue;
         const scen::RoadType* rt = tn.defs[c.def]->resolve(c.subtype);
@@ -286,27 +288,57 @@ void add_density(const scen::TileNetworks& tn, std::unordered_map<uint64_t, floa
         for (uint32_t i = 1; i < c.count; ++i) {
             double kxm = 111320.0 * std::cos(p[i].lat * 3.14159265358979 / 180.0);
             double km = std::hypot((p[i].lon - p[i - 1].lon) * kxm, (p[i].lat - p[i - 1].lat) * kDegLat) / 1000.0;
-            dens[dkey(0.5 * (p[i].lat + p[i - 1].lat), 0.5 * (p[i].lon + p[i - 1].lon))] += (float)km;
+            dens.add(0.5 * (p[i].lat + p[i - 1].lat), 0.5 * (p[i].lon + p[i - 1].lon), (float)km);
         }
     }
 }
 }  // namespace
 
 float BuiltMap::at(double lat, double lon) const {
-    auto it = km.find(dkey(lat, lon));
-    return it == km.end() ? 0.0f : it->second;
+    return squares_.empty() ? 0.0f : squares_[find(dkey(lat, lon))].km;
+}
+size_t BuiltMap::find(uint64_t key) const {
+    const size_t mask = squares_.size() - 1;
+    size_t i = (size_t)((key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+    while (squares_[i].key != key && squares_[i].key != ~0ull) i = (i + 1) & mask;
+    return i;
+}
+void BuiltMap::add(double lat, double lon, float km) {
+    if (used_ * 2 >= squares_.size()) {
+        std::vector<Square> old(std::max<size_t>(1024, squares_.size() * 2));
+        old.swap(squares_);
+        for (const Square& s : old) if (s.key != ~0ull) squares_[find(s.key)] = s;
+    }
+    const uint64_t key = dkey(lat, lon);
+    Square& s = squares_[find(key)];
+    if (s.key != key) { s.key = key; ++used_; }
+    s.km += km;
 }
 BuiltMap built_map(const std::vector<scen::TileNetworks>& nets) {
     BuiltMap m;
-    for (const auto& tn : nets) add_density(tn, m.km);
+    for (const auto& tn : nets) add_density(tn, m);
     return m;
+}
+
+// Which kind of lamp stands here, as a number from 0 to 1 to be read against the region's mix. Cities convert in batches, so it comes in
+// patches: about 2 km for side streets, 7 km for main roads, which keep one colour for many blocks. But never a clean patch: four in ten
+// were swapped at some other time. A main road keeps its colour as far as it goes in one direction (its line: every 300 m across). (Until 2.0 every 2 km square had one colour: orange tiles, in no photo; window seats over Los Angeles 2024-26.)
+static float lamp_tech(double x, double y, double dx, double dy, uint32_t salt, bool main_road, uint32_t lamp) {
+    const uint32_t own = hash32(lamp ^ 0x7EC4u);
+    if (unit(own) < (main_road ? 0.15f : 0.4f)) return unit(hash32(own));
+    if (main_road && (dx != 0 || dy != 0)) {
+        const int way = (int)std::lround(std::atan2(dy, dx) / 0.785398163397448) & 3;  // east, north-east, north, north-west
+        const double c = std::cos(way * 0.785398163397448), sn = std::sin(way * 0.785398163397448), line = (c * y - sn * x) / 300.0, along = (c * x + sn * y) / 15000.0;
+        return unit(hash2((int32_t)std::floor(line) * 4 + way, (int32_t)std::floor(along), salt + 0x51u));
+    }
+    return unit(hash2((int32_t)std::floor(x / 2000.0), (int32_t)std::floor(y / 2000.0), salt));
 }
 
 void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, double)>& keep, std::vector<RoadLamp>& out, PlaceStats& st,
                  const std::function<LampHead(const scen::LampRule&)>& head_of, const PlaceOptions& opt, const BuiltMap* built_in) {
     std::vector<double> px, py, cum;
     BuiltMap own;
-    if (!built_in) { add_density(tn, own.km); built_in = &own; }
+    if (!built_in) { add_density(tn, own); built_in = &own; }
     const BuiltMap& bm = *built_in;
     std::unordered_set<uint64_t> mast_cells;  // junction high masts: at most one group per 800 m cell
     // Junctions of lit main roads (three or more arterial chain ends at one node): real towns add corner
@@ -335,6 +367,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
     const Streets streets = find_streets(tn);
     const size_t first_lamp = out.size();
     std::vector<LampSpot> spots;  // where each lamp added here is along its street
+    std::unordered_map<const scen::LampRule*, const Cdf*> cdfs;
     for (size_t ci = 0; ci < tn.dsf.chains.size(); ++ci) {
         const scen::Chain& c = tn.dsf.chains[ci];
         if (c.count < 2) continue;
@@ -382,6 +415,8 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
         for (size_t ri = 0; ri < rt->lamps.size(); ++ri) {
             const scen::LampRule& r = rt->lamps[ri];
             const LampHead head = head_of ? head_of(r) : LampHead{};
+            const Cdf*& cdf = cdfs[&r];
+            if (!cdf) cdf = &cdf_for(r.prd, r.amp);
             uint32_t h = hash32(chain_seed + (uint32_t)ri * 0x2545F491u);
             double s = r.off_start;
             size_t seg = 0;
@@ -399,7 +434,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                 double hx = 0, hy = 0;  // the light hangs out from the pole on the lamp's arm
                 if (head.ok && dl > 1e-6) head_offset(head, dx / dl, dy / dl, r.angle, hx, hy);
                 ++st.candidates;
-                float n = freq_noise(x, y, r.prd, r.amp);
+                float n = freq_noise(x, y, r.prd, r.amp, *cdf);
                 if (n >= r.freq_lo && n < r.freq_hi) {
                     double lat = lat0 + (y + hy) / kDegLat, lon = lon0 + (x + hx) / kx;
                     if (keep(lat, lon) && (rural_ok || near_built(lat, lon))) {
@@ -411,10 +446,8 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                         const uint8_t kind = main_rd ? std::max<uint8_t>(r.kind, scen::LAMP_PRIMARY) : (uint8_t)r.kind;
                         L.kind = kind;
                         L.head_m = head.ok ? head.y : r.kind == scen::LAMP_HIGHWAY ? 12.5f : r.kind == scen::LAMP_PRIMARY ? 10.0f : 8.5f;
-                        // Lamp technology by ~2 km district (cities converted in batches, so it comes in patches),
-                        // in the region's proportions; per-lamp brightness spread; a few lamps are out.
-                        uint32_t d = hash2((int32_t)std::floor(x / 2000.0), (int32_t)std::floor(y / 2000.0), 0xD157u + (uint32_t)lat0 * 131u + (uint32_t)lon0);
-                        float u = unit(d);
+                        // Lamp technology in the region's proportions (lamp_tech); per-lamp brightness spread; a few lamps are out.
+                        const float u = lamp_tech(x, y, dx, dy, 0xD157u + (uint32_t)lat0 * 131u + (uint32_t)lon0, kind != scen::LAMP_RESIDENTIAL, h);
                         const RegionMix mix = region_mix(lat, lon);
                         // Highways keep sodium longest, arterials sit between highways and side streets (cities
                         // convert residential streets first): the orange arterial grid over white neighbourhoods.
@@ -490,6 +523,14 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                     const double ca = std::cos(a), sa = std::sin(a);
                     emit(px[pi] + (dx * ca - dy * sa) * r, py[pi] + (dx * sa + dy * ca) * r, scen::LAMP_PRIMARY, col, 10.0f, jh = hash32(jh + 1), 0);
                 }
+                // Petrol stations and shopping corners: the white knots where two boulevards cross.
+                jh = hash32(jh ^ 0x5C09u);
+                if (opt.extras > 0.01f && unit(jh) < 0.5f * opt.extras * rmix.lots && near_built(lat0 + py[pi] / kDegLat, lon0 + px[pi] / kx))
+                    for (int k = 5 + (int)(jh % 6); k > 0; --k) {
+                        const uint32_t kh = hash32(jh + 0x300u + (uint32_t)k), kc = hash32(kh);
+                        const double a = 6.28318530718 * unit(kh), out_m = halfw + 12.0 + 55.0 * unit(kc);
+                        emit(px[pi] + std::cos(a) * out_m, py[pi] + std::sin(a) * out_m, kKindLot, unit(hash32(kc)) < 0.35f ? 3 : 2, 8.0f, kh);
+                    }
             }
         }
         // Main roads inside built-up areas whose road type has no lamps (simHeaven leaves most of its main roads
@@ -502,8 +543,7 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                 double x, y;
                 at(s, side * (halfw + 1.0), x, y);
                 if (!near_built(lat0 + y / kDegLat, lon0 + x / kx) || unit(hash32(mh ^ 0xDEADu)) < kDeadShare) continue;
-                const uint32_t d = hash2((int32_t)std::floor(x / 2000.0), (int32_t)std::floor(y / 2000.0), 0xD157u + (uint32_t)lat0 * 131u + (uint32_t)lon0);
-                const float hps = 0.4f * rmix.res_hps + 0.6f * rmix.hwy_hps, u = unit(d);
+                const float hps = 0.4f * rmix.res_hps + 0.6f * rmix.hwy_hps, u = lamp_tech(x, y, at_dx, at_dy, 0xD157u + (uint32_t)lat0 * 131u + (uint32_t)lon0, true, mh);
                 const uint8_t col = u < hps ? 0 : residential_color(rmix, (u - hps) / std::max(1e-3f, 1.0f - hps) * (1.0f - rmix.res_hps) + rmix.res_hps);
                 emit(x, y, scen::LAMP_PRIMARY, col, 10.0f, mh, 0);
             }
@@ -521,10 +561,10 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                 uh = hash32(uh + 1);
                 at(s, (unit(uh) < 0.5f ? -1.0 : 1.0) * (halfw + 1.0), x, y);
                 if (!is_built(x, y) || unit(hash32(uh ^ 0xDEADu)) < kDeadShare) continue;
-                uint32_t d = hash2((int32_t)std::floor(x / 2000.0), (int32_t)std::floor(y / 2000.0), 0xD157u + (uint32_t)lat0 * 131u + (uint32_t)lon0);
+                const float d = lamp_tech(x, y, 0, 0, 0xD157u + (uint32_t)lat0 * 131u + (uint32_t)lon0, false, uh);
                 if (jp) { emit(x, y, kKindSecurity, unit(hash32(uh ^ 0x7Au)) < 0.8f ? 3 : 2, 6.0f, uh, 0); continue; }
                 const bool lantern = heritage && heritage_centre(lat0 + y / kDegLat, lon0 + x / kx) && unit(hash32(uh ^ 0x1A27u)) < 0.35f;
-                emit(x, y, lantern ? kKindLantern : scen::LAMP_RESIDENTIAL, lantern ? kColor2700 : residential_color(rmix, unit(d)), lantern ? 4.5f : 7.0f, uh, 0);
+                emit(x, y, lantern ? kKindLantern : scen::LAMP_RESIDENTIAL, lantern ? kColor2700 : residential_color(rmix, d), lantern ? 4.5f : 7.0f, uh, 0);
             }
         }
         // House and window light: porches, yards, lit windows along streets in built-up areas. Warm, dim, and
@@ -566,6 +606,20 @@ void place_lamps(const scen::TileNetworks& tn, const std::function<bool(double, 
                 if (!hwy && !rural_ok && !is_built(x, y)) busy *= 0.2f;  // dark country roads: the odd car only
                 if (unit(th) > busy * std::min(1.0f, opt.traffic)) continue;
                 emit(x, y, side ? kKindTaillights : kKindHeadlights, side ? 5 : 4, 1.0f, th);
+            }
+        }
+        // Shop fronts, signs and small car parks: what makes a boulevard a line and not a row of lamps. More where the strip is busy.
+        if (!hwy && opt.extras > 0.01f) {
+            uint32_t sh = hash32(chain_seed ^ 0x5409Fu);
+            seg = 0;
+            for (double s = 40.0 * unit(sh); s < len; s += 14.0 + 32.0 * unit(sh)) {
+                double x, y;
+                sh = hash32(sh + 1);
+                at(s, (unit(sh) < 0.5f ? -1.0 : 1.0) * (halfw + 6.0 + 24.0 * unit(hash32(sh ^ 0x33u))), x, y);
+                sh = hash32(sh + 1);
+                if (unit(sh) > opt.extras * rmix.lots * (0.25f + 0.75f * value_noise(x / 900.0, y / 900.0, 0x5409u)) || !is_built(x, y)) continue;
+                const float w = unit(hash32(sh ^ 0xC03u));
+                emit(x, y, kKindLot, w < 0.12f ? 0 : w < 0.35f ? 1 : w < 0.8f ? 2 : 3, 5.0f, sh);
             }
         }
         // Commercial lots along arterials: a cluster of floodlights set back from the road, in the region's

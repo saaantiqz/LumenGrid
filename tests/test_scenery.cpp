@@ -95,6 +95,41 @@ static int global_dsf(const char* path) {
 
 int main(int argc, char** argv) {
     if (argc > 1) return global_dsf(argv[1]);
+    // --- library.txt: which file a virtual path stands for
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = fs::temp_directory_path() / "lumengrid_test_library";
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        auto put = [&](const std::string& path, const std::string& text) {
+            fs::create_directories((root / path).parent_path());
+            std::ofstream(root / path, std::ios::binary) << text;
+        };
+        for (const char* f : {"Custom Scenery/First/a.obj", "Custom Scenery/First/right.obj", "Custom Scenery/First/left.obj", "Custom Scenery/First/two words.obj", "Custom Scenery/First/roads.net",
+                              "Custom Scenery/Second/a.obj", "Custom Scenery/Second/backup.obj", "Custom Scenery/Second/only.obj", "Resources/default scenery/lib/a.obj", "Resources/default scenery/lib/backup.obj"}) put(f, "x");
+        put("Custom Scenery/First/library.txt",
+            "I\r\n800\r\nLIBRARY\r\n# EXPORT lib/comment.obj a.obj\r\nREGION_DEFINE box\r\nREGION_RECT 5 45 8 47\r\nREGION_DEFINE driving_left\r\nREGION_BITMAP traffic.png\r\n"
+            "REGION_DEFINE driving_right\r\nREGION_BITMAP traffic.png\r\nREGION_DEFINE odd\r\nREGION_BITMAP climate.png\r\n"
+            "EXPORT lib/spaces.obj   two words.obj  \r\n\tEXPORT_EXTEND lib\\slash.obj sub\\..\\a.obj\r\nEXPORT_RATIO 0.5 lib/ratio.obj a.obj\r\nEXPORT lib/gone.obj missing.obj\r\nEXPORT lib/tree.for a.for\r\nEXPORT lib/short.obj\r\n"
+            "EXPORTS lib/typo.obj a.obj\r\nEXPORT lib/g10/roads.net roads.net\r\nREGION box\r\nEXPORT lib/a.obj a.obj\r\nREGION driving_left\r\nEXPORT lib/side.obj left.obj\r\nREGION driving_right\r\nEXPORT lib/side.obj right.obj\r\n"
+            "REGION odd\r\nEXPORT lib/odd.obj a.obj\r\nREGION nobody\r\nEXPORT lib/nobody.obj a.obj\r\n");
+        put("Custom Scenery/Second/library.txt", "I\n800\nLIBRARY\nEXPORT lib/a.obj a.obj\nEXPORT_BACKUP lib/backup.obj backup.obj\nEXPORT lib/gone.obj only.obj\nEXPORT lib/ground.pol x.pol\n");
+        put("Resources/default scenery/lib/library.txt", "A\n800\nLIBRARY\n\nEXPORT lib/a.obj a.obj\nEXPORT lib/backup.obj backup.obj\n");
+        const std::string r = root.generic_u8string() + "/", one = r + "Custom Scenery/First/", two = r + "Custom Scenery/Second/", std_ = r + "Resources/default scenery/lib/";
+        scen::Library lib;
+        CHECK(lib.resolve("lib/a.obj", 0, 0).empty());  // nothing read yet
+        lib.load({one, two}, r);
+        CHECK(lib.size() == 17);  // all of them, also those of no use here
+        CHECK(lib.resolve("lib/a.obj", 46, 6) == one + "a.obj" && lib.resolve("lib/a.obj", 40, 6) == two + "a.obj");  // in the box, and outside it
+        CHECK(lib.resolve("lib/side.obj", 51.5, -0.5) == one + "left.obj" && lib.resolve("lib/side.obj", 48.8, 2.3) == one + "right.obj");
+        CHECK(lib.resolve("lib/spaces.obj", 0, 0) == one + "two words.obj" && lib.resolve("lib/ratio.obj", 0, 0) == one + "a.obj" && lib.resolve("lib/g10/roads.net", 0, 0) == one + "roads.net");
+        CHECK(lib.resolve("lib/slash.obj", 0, 0) == one + "sub/../a.obj" || lib.resolve("lib/slash.obj", 0, 0).empty());  // (some systems want sub to exist)
+        CHECK(lib.resolve("lib\\ratio.obj", 0, 0) == one + "a.obj");
+        CHECK(lib.resolve("lib/gone.obj", 0, 0) == two + "only.obj");  // the first file is missing
+        CHECK(lib.resolve("lib/backup.obj", 0, 0) == std_ + "backup.obj");  // a backup only when nobody else has it
+        for (const char* v : {"lib/comment.obj", "lib/short.obj", "lib/typo.obj", "lib/odd.obj", "lib/nobody.obj", "lib/never.obj", ""}) CHECK(lib.resolve(v, 46, 6).empty());
+        fs::remove_all(root, ec);
+    }
     // --- .net parser
     scen::NetDef net;
     CHECK(scen::parse_net(kNet, net));

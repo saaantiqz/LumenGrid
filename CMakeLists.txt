@@ -178,18 +178,26 @@ endif()
 # The whole plugin flown over a made-up town with a camera as fast as an outside view (or over a real city: see the file).
 add_executable(test_flight tests/test_flight.cpp src/common/log.cpp src/common/platform.cpp)
 target_link_libraries(test_flight PRIVATE fake_xp)
-foreach(half 0123567 98 01234 01a7 01b7 c d e f g)  # split to run side by side; the parts keep their order (8 and 9: over hills, a and b: X-Plane loads scenery, d to g: the guard, what may be drawn and done at most: in flight, while the camera swings, low towards a town, camera 30 km away)
+foreach(half 0123567 98 01234 01a7 01b7 c d e f g h i j r)  # split to run side by side; the parts keep their order (8 and 9: over hills, a and b: X-Plane loads scenery, d to h: the guard, what may be drawn and done at most: in flight, while the camera swings, low towards a town, camera 30 km away, camera over 50 km away; i: as far as X-Plane draws, j: every light of every frame, twice, r: the slider of a replay)
   add_test(NAME flight_${half} COMMAND test_flight "${CMAKE_BINARY_DIR}/test_tmp/flight_${half}")
   set_tests_properties(flight_${half} PROPERTIES TIMEOUT 120 PROCESSORS 2 ENVIRONMENT "LG_PARTS=${half}")
 endforeach()
+# The same flight again with every piece looked at in every frame: exactly the same lights?
+add_test(NAME flight_j_all COMMAND test_flight "${CMAKE_BINARY_DIR}/test_tmp/flight_j_all")
+set_tests_properties(flight_j_all PROPERTIES TIMEOUT 120 PROCESSORS 2 FIXTURES_REQUIRED frames
+  ENVIRONMENT "LG_PARTS=j;LG_NEVER_REST=1;LG_SAME_AS=${CMAKE_BINARY_DIR}/test_tmp/flight_j/frames.txt")
+set_tests_properties(flight_j PROPERTIES FIXTURES_SETUP frames)
 # Host tool: what X-Plane would draw at given cameras, from the object files the plugin loads (see the top of the file).
 add_executable(look_tool tests/look_tool.cpp src/spike/spike_stream.cpp src/common/log.cpp src/common/platform.cpp)
 target_link_libraries(look_tool PRIVATE fake_xp)
+# Host tool: what the plugin costs, and a sum over every light of every frame to prove that a change left the look alone.
+add_executable(bench_tool tests/bench_tool.cpp src/common/log.cpp src/common/platform.cpp)
+target_link_libraries(bench_tool PRIVATE fake_xp)
 add_executable(look_cmp tests/look_cmp.cpp)
 target_link_libraries(look_cmp PRIVATE lg_core)
 # These have their own clipboard, web and folder opening: they must not touch the real ones.
 set_source_files_properties(src/common/platform.cpp TARGET_DIRECTORY test_settings PROPERTIES
-  COMPILE_DEFINITIONS "$<$<OR:$<STREQUAL:$<TARGET_PROPERTY:NAME>,test_settings>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,test_flight>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,look_tool>>:LG_TEST_SYSTEM>")
+  COMPILE_DEFINITIONS "$<$<OR:$<STREQUAL:$<TARGET_PROPERTY:NAME>,test_settings>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,test_flight>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,look_tool>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,bench_tool>>:LG_TEST_SYSTEM>")
 foreach(v "1.0;panel" "1.25;panel" "2.0;panel" "1.0;nofont")
   list(GET v 0 sc)
   list(GET v 1 mode)

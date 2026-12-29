@@ -34,6 +34,7 @@ struct FarView {
     float power = 0.5f;          // drawn lamps stand for the ones left out: intensity x (lamps stood for)^power
     float unhaze = 0.6f;         // share of the haze's reddening taken back, so white lamps stay white far out
     float ground_mid = 13600;    // see ground_light_mid
+    float wide = 1;              // see wide_view
     uint8_t states = 0;          // which of the two strengths of a lamp to give: kGlowNear | kGlowFar, see below; 0: as at this distance
     // Where else the camera may be, same frame: the lamps wanted from there are given too, so an outside view that swings to
     // and fro finds everything there already, instead of lamps that come and go with every move. round: these places alone
@@ -42,11 +43,23 @@ struct FarView {
     struct At { float x, y, z; } also[kMaxAlso] = {}, mid = {};
     bool round = false;
     int n_also = 0;
+    float flat = 0;              // the lamps get this many times the light flat_share leaves them, seen from flat_at; 0: all of it
+    At flat_at = {};
 };
 
 // Every light stays at its real place, whatever the camera does. (Tried and dropped: far ones drawn a little nearer the camera,
 // in front of X-Plane's power lines. X-Plane moves the camera after the plugin has read it, so they slid about with every move,
 // and lights stood in front of the buildings that should hide them; docs/07 section 12.)
+
+// How strong lamps far out may be, by how much of the world one pixel shows (radians): 1 for a view 74 degrees wide on 1920 pixels, less
+// for a wider one. X-Plane draws every lamp as at least 3 x 3 pixels, so in a view of 110 degrees four times the lamps pile up on the same
+// spot: from 25 km on the city burnt out to a white band (user's pictures over Los Angeles, 2026-12-28).
+float wide_view(float pixel);
+// How much of its light a far lamp may show, seen as flat as this: kFlatLeast .. 1. The flatter, the more lamps fall on the same pixels:
+// from 170 m over Los Angeles 24 on each, a white band from 8 to 26 km (user's picture, 2026-12-28). down: sine of the angle one looks
+// down at, at the lamp. Outside, the files are for every height of the camera: there lamps are switched off instead (LightFx::thin).
+constexpr float kFlatLeast = 0.125f, kFlatMost = 0.1f;  // kFlatMost: from 6 degrees on nothing changes, however wide the view
+float flat_share(double d, float down, float wide);
 
 // X-Plane's lamps light the ground under them, and that light ends at a distance (docs/07 section 9). Past it a lamp of
 // ours has to be stronger, or a dim line follows the camera across the city. The distance hangs on the camera, which an
@@ -57,13 +70,16 @@ double ground_light_mid(double hfov_deg);        // where half of the ground lig
 float glow_share(double d, double ground_mid);   // share of the lamps at distance d in their far strength, 0..1
 // Light of a side-street lamp as one sees it, as a multiple of the lamp alone. down: sine of the angle one looks down at.
 float glow_near(double d, float down);           // where X-Plane lights the ground
-float glow_far(double d, float down);            // past it
+float glow_far(double d, float down, double ground_mid);  // past it
 void glow_range(const FarView& v, float x, float z, float* near_t, float* far_t);  // the two as far_lights writes them at x, z
 enum : uint8_t { kGlowNear = 1, kGlowFar = 2 };
 uint8_t glow_states(double nearest, double farthest, double ground_mid);  // what a piece between these distances should hold
 bool glow_outdated(uint8_t states, double nearest, double farthest, double ground_mid);  // it is about to miss one it needs
 
 void far_lights(const std::vector<LodLight>& in, const FarView& v, std::vector<LodLight>& out);
+// The same look for the pieces closer than about 4 km, whose files do not depend on the camera. closest: the ones around X-Plane's own
+// lamps. False: this lamp is not drawn.
+bool near_light(LodLight& l, bool closest);
 
 // ---- one light for each spot on screen (docs/07-optimization.md) ----
 // Lamps that fall on the same spot of the screen, seen from every one of these places, need only one light: a lamp that close
@@ -79,6 +95,12 @@ constexpr float kSpotMost = 6.0f;    // no lamp carries more than this many time
 // powers from 0.55 to 0.85, docs/07-optimization.md).
 constexpr float kSpotPower = 1.4f;
 void share_spots(std::vector<LodLight>& lights, const SpotView& v);
+// Makes up for chance in a piece with few lamps, some of them much stronger than others: with `on` eighths of them on
+// (LightFx::off_dataref) they give that part of the light, not up to a third more or less.
+void even_out(std::vector<LodLight>& lights, int on);
+// The same for lamps that go off by the corner of their piece (LightFx::thin): `share` as in glow_dataref now, the camera at `eye`.
+// Together those that are on give what flat_share leaves of all. By chance alone two files for one view were up to 1.6 x apart.
+void even_corners(std::vector<LodLight>& lights, const float box[4], const float share[4], int fine, const FarView::At& eye, float wide);
 
 // How far the lamps of a piece written for one view are from those another one wants, both with all their places (0: not at
 // all; 1: twice as many on some street). The piece's origin stands for all of it.
@@ -88,6 +110,8 @@ struct ViewChange {
     float light;  // a piece that holds only its far strength: how much too bright or dim it is by now (1: 2 x)
 };
 ViewChange view_change(const FarView& written, const FarView& now);
+// With two round views `more` and `less` hang on the rounds alone, and this is all of `light`.
+float light_change(const FarView& written, const FarView& now);
 constexpr float kViewMore = 0.40f, kViewLess = 1.0f, kViewLight = 0.35f;  // written again from here on
 
 // A piece's lamps as kept in RAM: its own, or (bigger pieces) those of the small pieces it covers, so most lamps are
@@ -96,15 +120,28 @@ struct PieceSrc {
     double lat = 0, lon = 0, h = 0;
     PackedLights own;
     std::vector<std::shared_ptr<const PieceSrc>> parts;  // with lamps of their own
-    size_t bytes() const { return own.bytes() + parts.size() * sizeof(parts[0]); }
+    // Its own lamps again, in 2 bytes each instead of 12, when smaller pieces have the very same ones (fold): lamp k is the next one, of
+    // those that KeepRule(from_m) keeps, in from[picks[k] / 27]; the rest of the number is what rounding did to its place in both.
+    struct Folded {
+        std::vector<uint16_t> picks;
+        std::vector<std::shared_ptr<const PieceSrc>> from;
+        double from_m = 0;
+    };
+    std::unique_ptr<const Folded> folded;
+    size_t size() const { return folded ? folded->picks.size() : own.size(); }
+    size_t bytes() const { return own.bytes() + parts.size() * sizeof(parts[0]) + (folded ? sizeof(Folded) + folded->picks.size() * 2 + folded->from.size() * sizeof(parts[0]) : 0); }
 };
+std::vector<LodLight> own_lights(const PieceSrc& p);    // without those of its parts
 std::vector<LodLight> piece_lights(const PieceSrc& p);
+// Keeps p's own lamps as picks from `from` (`which`: for each lamp, the number of the piece it is in), if every one of them comes back
+// bit for bit; else p stays as it is.
+bool fold(PieceSrc& p, std::vector<std::shared_ptr<const PieceSrc>> from, const std::vector<uint16_t>& which, double from_m);
 
 // What a piece that is never shown closer than d metres has to keep in RAM: the lamps any camera up to 14 km
 // high could still want there.
 struct KeepRule {
     KeepRule(double d, float alpha, float rows);
-    bool keep(const LodLight& l) const { return l.step >= 254 || (l.gap == 255 ? min_gap_[l.step & 15][l.road & 3] < 1e8f : gap_[l.gap] >= min_gap_[l.step & 15][l.road & 3]); }
+    template <class Lamp> bool keep(const Lamp& l) const { return l.step >= 254 || (l.gap == 255 ? min_gap_[l.step & 15][l.road & 3] < 1e8f : gap_[l.gap] >= min_gap_[l.step & 15][l.road & 3]); }
 private:
     float min_gap_[16][4];
     float gap_[256];

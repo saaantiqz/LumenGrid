@@ -160,14 +160,19 @@ inline bool keep_band(int band, int want, int prep, bool in_reach, bool root) {
 // swing: the same for the files shown while the camera swings, seen from everywhere it may be. High and Ultra: over Los Angeles
 // 1.2 pixels change the picture as much as a camera that moves a quarter of a pixel.
 // fixed: the same for the lights around an outside view, which are the same ones from everywhere within 12 km.
-struct QualitySpec { float alpha, rows, spot, swing, fixed; };
+// distant: the same for those past 60 km.
+struct QualitySpec { float alpha, rows, spot, swing, fixed, distant; };
 inline QualitySpec quality_spec(int q) {
     switch (std::clamp(q, 0, 3)) {
-        case 0: return {0.0018f, 3.0f, 1.6f, 1.8f, 3.4f};   // Low
-        case 1: return {0.0013f, 2.8f, 1.2f, 1.5f, 2.8f};   // Medium
-        case 2: return {0.0010f, 2.5f, 0.8f, 1.2f, 2.4f};   // High (default)
-        default: return {0.0008f, 1.8f, 0.8f, 1.2f, 2.4f};  // Ultra
+        case 0: return {0.0018f, 3.0f, 1.6f, 1.8f, 3.4f, 2.4f};   // Low
+        case 1: return {0.0013f, 2.8f, 1.2f, 1.5f, 2.8f, 1.8f};   // Medium
+        case 2: return {0.0010f, 2.5f, 0.8f, 1.2f, 2.2f, 1.4f};   // High (default)
+        default: return {0.0008f, 1.8f, 0.8f, 1.2f, 2.1f, 1.35f};  // Ultra
     }
+}
+inline float fixed_spot(const QualitySpec& q, double d) {
+    const float px = q.fixed + (q.distant - q.fixed) * (float)std::clamp((d - 25000.0) / 35000.0, 0.0, 1.0);
+    return px * (1.0f + 0.5f * (float)std::clamp((d - 120000.0) / 100000.0, 0.0, 1.0));
 }
 const char* quality_name(int q);
 

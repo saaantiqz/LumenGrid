@@ -2,6 +2,7 @@
 // LumenGrid - built and optimized by Claude (Anthropic), tested by saantiqz.
 #include "scenery/unlzma.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace lg::scen {
@@ -11,50 +12,64 @@ typedef uint16_t Prob;
 constexpr int kBits = 11;
 constexpr uint32_t kOne = 1u << kBits;
 
+// Everything that touches the range coder is made part of the one big loop: its three values then stay in registers.
+#ifdef _MSC_VER
+#define LG_INLINE __forceinline
+#else
+#define LG_INLINE inline __attribute__((always_inline))
+#endif
+
 struct Range {
     const uint8_t* p;
     const uint8_t* end;
     uint32_t range = 0xFFFFFFFFu, code = 0;
-    bool bad = false;
-    uint8_t byte() {
+    uint32_t missing = 0;  // bytes wanted past the end
+    LG_INLINE uint32_t byte() {
         if (p < end) return *p++;
-        bad = true;
+        ++missing;
         return 0;
     }
-    void init() {
+    LG_INLINE void init() {
         byte();
         for (int i = 0; i < 4; ++i) code = (code << 8) | byte();
     }
-    void norm() {
+    LG_INLINE void norm() {
         if (range < (1u << 24)) { range <<= 8; code = (code << 8) | byte(); }
     }
-    int bit(Prob& pr) {
-        uint32_t bound = (range >> kBits) * pr;
-        int b;
-        if (code < bound) { range = bound; pr = Prob(pr + ((kOne - pr) >> 5)); b = 0; }
-        else { range -= bound; code -= bound; pr = Prob(pr - (pr >> 5)); b = 1; }
+    LG_INLINE uint32_t bit(Prob& pr) {  // for what is mostly the same: the processor guesses it
+        const uint32_t v = pr, bound = (range >> kBits) * v;
+        if (code < bound) { range = bound; pr = Prob(v + ((kOne - v) >> 5)); norm(); return 0; }
+        range -= bound; code -= bound; pr = Prob(v - (v >> 5));
         norm();
-        return b;
+        return 1;
     }
-    uint32_t direct(int n) {
+    LG_INLINE uint32_t any(Prob& pr) {  // for what can be either: without a jump, as a wrong guess costs more than the bit
+        const uint32_t v = pr, bound = (range >> kBits) * v, one = 0u - (uint32_t)(code >= bound);  // all ones: a 1
+        range = bound + (one & (range - 2 * bound));
+        code -= one & bound;
+        pr = Prob(v + ((((kOne - v) >> 5) & ~one) - ((v >> 5) & one)));
+        norm();
+        return one & 1;
+    }
+    LG_INLINE uint32_t direct(int n) {
         uint32_t r = 0;
         while (n--) {
             range >>= 1;
-            uint32_t b = code >= range ? 1u : 0u;
-            if (b) code -= range;
-            r = (r << 1) | b;
+            const uint32_t one = 0u - (uint32_t)(code >= range);
+            code -= range & one;
+            r = (r << 1) | (one & 1);
             norm();
         }
         return r;
     }
-    uint32_t tree(Prob* pr, int n) {
+    LG_INLINE uint32_t tree(Prob* pr, int n) {
         uint32_t m = 1;
-        for (int i = 0; i < n; ++i) m = (m << 1) | bit(pr[m]);
+        for (int i = 0; i < n; ++i) m = (m << 1) | any(pr[m]);
         return m - (1u << n);
     }
-    uint32_t rtree(Prob* pr, int n) {
+    LG_INLINE uint32_t rtree(Prob* pr, int n) {
         uint32_t m = 1, r = 0;
-        for (int i = 0; i < n; ++i) { uint32_t b = bit(pr[m]); m = (m << 1) | b; r |= b << i; }
+        for (int i = 0; i < n; ++i) { const uint32_t b = any(pr[m]); m = (m << 1) | b; r |= b << i; }
         return r;
     }
 };
@@ -67,7 +82,7 @@ struct LenCoder {
         for (auto& a : mid) for (auto& x : a) x = kOne / 2;
         for (auto& x : high) x = kOne / 2;
     }
-    uint32_t decode(Range& rc, uint32_t ps) {
+    LG_INLINE uint32_t decode(Range& rc, uint32_t ps) {
         if (!rc.bit(choice)) return rc.tree(low[ps], 3);
         if (!rc.bit(choice2)) return 8 + rc.tree(mid[ps], 3);
         return 16 + rc.tree(high, 8);
@@ -82,7 +97,8 @@ bool lzma_decode(const uint8_t* props, const uint8_t* in, size_t in_size, size_t
     const int lc = d % 9, lp = (d / 9) % 5, pb = d / 45;
     if (limit && limit < out_size) out_size = limit;
     out.clear();
-    out.reserve(out_size);
+    if (out_size / 8192 > in_size) { err = "bad LZMA size"; return false; }  // (it cannot pack that tightly: a broken header must not ask for that much memory)
+    out.resize(out_size);
 
     std::vector<Prob> lit(size_t(0x300) << (lc + lp), Prob(kOne / 2));
     Prob is_match[12][16], is_rep[12], rep_g0[12], rep_g1[12], rep_g2[12], rep0_long[12][16];
@@ -100,36 +116,41 @@ bool lzma_decode(const uint8_t* props, const uint8_t* in, size_t in_size, size_t
     uint32_t rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0;
     int state = 0;
     const uint32_t pb_mask = (1u << pb) - 1, lp_mask = (1u << lp) - 1;
-    while (out.size() < out_size) {
-        if (rc.bad) { err = "truncated LZMA stream"; return false; }
-        uint32_t pos = (uint32_t)out.size(), ps = pos & pb_mask;
+    uint8_t* const o = out.data();
+    Prob* const lits = lit.data();
+    size_t at = 0;
+    auto fail = [&](const char* why) { out.clear(); err = why; return false; };
+    while (at < out_size) {
+        if (rc.missing) return fail("truncated LZMA stream");
+        const uint32_t ps = (uint32_t)at & pb_mask;
         if (!rc.bit(is_match[state][ps])) {  // literal
-            uint8_t prev = pos ? out.back() : 0;
-            Prob* pr = &lit[size_t(0x300) * (((pos & lp_mask) << lc) + (prev >> (8 - lc)))];
+            const uint32_t prev = at ? o[at - 1] : 0;
+            Prob* pr = lits + size_t(0x300) * ((((uint32_t)at & lp_mask) << lc) + (prev >> (8 - lc)));
             uint32_t sym = 1;
             if (state >= 7) {
-                if (rep0 >= pos) { err = "bad LZMA distance"; return false; }
-                uint32_t mb = out[pos - rep0 - 1];
+                if (rep0 >= at) return fail("bad LZMA distance");
+                uint32_t mb = o[at - rep0 - 1], same = 0x100;  // same: 0x100 as long as the byte is like the one at rep0, then 0
                 do {
-                    uint32_t m = (mb >> 7) & 1;
                     mb <<= 1;
-                    uint32_t b = rc.bit(pr[((1 + m) << 8) + sym]);
+                    const uint32_t m = mb & same, b = rc.any(pr[same + m + sym]);
                     sym = (sym << 1) | b;
-                    if (m != b) break;
+                    same &= b ? m : ~m;
                 } while (sym < 0x100);
-            }
-            while (sym < 0x100) sym = (sym << 1) | rc.bit(pr[sym]);
-            out.push_back(uint8_t(sym));
+            } else
+                do sym = (sym << 1) | rc.any(pr[sym]); while (sym < 0x100);
+            o[at++] = uint8_t(sym);
             state = state < 4 ? 0 : state < 10 ? state - 3 : state - 6;
             continue;
         }
         uint32_t len;
         if (rc.bit(is_rep[state])) {
-            if (!pos) { err = "bad LZMA stream"; return false; }
+            if (!at) return fail("bad LZMA stream");
             if (!rc.bit(rep_g0[state])) {
                 if (!rc.bit(rep0_long[state][ps])) {  // short rep: one byte at rep0
+                    if (rep0 >= at) return fail("bad LZMA distance");
                     state = state < 7 ? 9 : 11;
-                    out.push_back(out[pos - rep0 - 1]);
+                    o[at] = o[at - rep0 - 1];
+                    ++at;
                     continue;
                 }
             } else {
@@ -149,11 +170,10 @@ bool lzma_decode(const uint8_t* props, const uint8_t* in, size_t in_size, size_t
             rep3 = rep2; rep2 = rep1; rep1 = rep0;
             len = len_dec.decode(rc, ps);
             state = state < 7 ? 7 : 10;
-            uint32_t ls = len < 3 ? len : 3;
-            uint32_t s = rc.tree(slot[ls], 6);
+            const uint32_t s = rc.tree(slot[len < 3 ? len : 3], 6);
             if (s < 4) rep0 = s;
             else {
-                int nd = int(s >> 1) - 1;
+                const int nd = int(s >> 1) - 1;
                 uint32_t dist = (2 | (s & 1)) << nd;
                 if (s < 14) dist += rc.rtree(&spec[dist - s], nd);
                 else {
@@ -164,11 +184,14 @@ bool lzma_decode(const uint8_t* props, const uint8_t* in, size_t in_size, size_t
                 if (rep0 == 0xFFFFFFFFu) break;  // end marker
             }
         }
-        len += 2;
-        if (rep0 >= out.size()) { err = "bad LZMA distance"; return false; }
-        size_t from = out.size() - rep0 - 1;
-        for (uint32_t k = 0; k < len && out.size() < out_size; ++k) out.push_back(out[from + k]);
+        if (rep0 >= at) return fail("bad LZMA distance");
+        const size_t n = std::min<size_t>(len + 2, out_size - at), back = (size_t)rep0 + 1;
+        uint8_t* to = o + at;
+        if (back >= n) std::memcpy(to, to - back, n);
+        else for (size_t k = 0; k < n; ++k) to[k] = to[k - (ptrdiff_t)back];
+        at += n;
     }
+    out.resize(at);
     return true;
 }
 

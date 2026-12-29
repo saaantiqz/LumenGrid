@@ -47,9 +47,10 @@ inline void from_ecef(const Vec3& p, double& lat_deg, double& lon_deg, double& h
 // Local east/north/up unit vectors at a geodetic position.
 inline void enu_axes(double lat_deg, double lon_deg, Vec3& e, Vec3& n, Vec3& u) {
     double la = lat_deg * kDeg, lo = lon_deg * kDeg;
-    e = {-std::sin(lo), std::cos(lo), 0};
-    n = {-std::sin(la) * std::cos(lo), -std::sin(la) * std::sin(lo), std::cos(la)};
-    u = {std::cos(la) * std::cos(lo), std::cos(la) * std::sin(lo), std::sin(la)};
+    const double sa = std::sin(la), ca = std::cos(la), so = std::sin(lo), co = std::cos(lo);
+    e = {-so, co, 0};
+    n = {-sa * co, -sa * so, ca};
+    u = {ca * co, ca * so, sa};
 }
 
 // 3x3 affine map (column-major m[col][row]) plus inverse, solved in double.
