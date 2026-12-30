@@ -39,9 +39,6 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
 
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
-
       - name: Check the binary
         run: |
           f=build/plugins/LumenGrid/${{ matrix.name }}/LumenGrid.xpl
@@ -68,3 +65,7 @@ jobs:
           name: LumenGrid-${{ matrix.name }}
           path: package
           if-no-files-found: error
+
+      # Last, so a failing test marks the run red but the package is still there.
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
