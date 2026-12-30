@@ -31,7 +31,7 @@
 #include "fake_xp/fake_xplm.h"
 #include "look_sim.h"
 
-namespace lg { bool stream_at_rest(); }  // spike_stream.cpp: nothing left to read, write or load
+namespace lg { void stream_no_invite(); bool stream_at_rest(); }  // spike_stream.cpp: nothing left to read, write or load
 
 namespace fs = std::filesystem;
 using namespace lg;
@@ -172,6 +172,7 @@ int main(int argc, char** argv) {
         tell();
         char a[256], b[256], c[256];
         XPluginStart(a, b, c);
+        lg::stream_no_invite();
         XPluginEnable();
     };
     auto calls_from = fake::calls;

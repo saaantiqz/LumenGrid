@@ -60,6 +60,7 @@ extern void (*load_asked)(const void* obj, void* ref);  // an object is asked fo
 struct ObjLight { float x, y, z, cd; uint8_t r, g, b; };
 struct DrawnInstance { double x, y, z; const std::vector<ObjLight>* lights; size_t shown, hidden, blocks; };
 struct LightCall { const void* inst; double x, y, z; float cd; uint8_t r, g, b; const char* hidden_by; };  // place in local coordinates; the dataref that hides it, or null
+float* values(void* instance, size_t& id);  // of its datarefs; id: no two instances ever have the same
 void each_light(void (*f)(const LightCall&, void*), void* ref, std::vector<DrawnInstance>* list = nullptr);
 struct ObjCalls { size_t load, unload, create, destroy; };  // since the start
 extern ObjCalls calls;

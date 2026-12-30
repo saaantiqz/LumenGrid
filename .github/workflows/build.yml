@@ -1,5 +1,5 @@
-# Builds the macOS (universal: Apple Silicon + Intel) and Linux plugins on GitHub's machines and runs the
-# host tests there. The Windows plugin is built locally (see README). Download the results from the run's
+# Builds the Linux plugin on GitHub's machines and runs the host tests there. The Windows and Mac plugins
+# are built locally (see README). Download the results from the run's
 # "Artifacts" section.
 name: build
 
@@ -19,8 +19,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15-intel  # the arm64 runners were out of capacity (1.2, 1.2.1); the build makes a universal binary either way
-            name: mac_x64
           - os: ubuntu-22.04    # older glibc, so the plugin also runs on older distros
             name: lin_x64
     runs-on: ${{ matrix.os }}
@@ -48,14 +46,9 @@ jobs:
         run: |
           f=build/plugins/LumenGrid/${{ matrix.name }}/LumenGrid.xpl
           ls -l "$f"
-          if [ "$RUNNER_OS" = macOS ]; then
-            lipo -info "$f"
-            otool -L "$f"
-          else
-            file "$f"
-            ldd "$f" || true
-            objdump -T "$f" | grep -E 'GLIBC_2\.[0-9]+' -o | sort -uV | tail -1
-          fi
+          file "$f"
+          ldd "$f" || true
+          objdump -T "$f" | grep -E 'GLIBC_2\.[0-9]+' -o | sort -uV | tail -1
           nm -g "$f" | grep -E 'XPlugin(Start|Stop|Enable|Disable|ReceiveMessage)'
 
       # Ready to install: the artifact unzips to a LumenGrid folder for X-Plane 12/Resources/plugins.

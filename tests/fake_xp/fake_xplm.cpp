@@ -431,7 +431,7 @@ namespace {
 struct Cond { int ref; bool hide; float a, b; };           // ANIM_hide / ANIM_show on one of Obj::refs
 struct ObjBlock { int parent; std::vector<Cond> cond; };   // ANIM_begin .. ANIM_end; block 0 is the file itself
 struct Obj { std::vector<ObjBlock> blocks{{-1, {}}}; std::vector<std::string> refs; std::vector<ObjLight> lights; std::vector<int> block; };
-struct Inst { Placed p{}; int n = 0; double hdg = 0, pitch = 0, roll = 0; std::vector<std::string> refs; };
+struct Inst { Placed p{}; int n = 0; double hdg = 0, pitch = 0, roll = 0; std::vector<std::string> refs; size_t id = [] { static size_t made = 0; return ++made; }(); };
 struct Load { XPLMObjectLoaded_f f; void* r; int due; XPLMObjectRef o; };
 std::deque<Load> g_loads;
 std::set<Inst*> g_insts;
@@ -486,6 +486,7 @@ size_t fake::objects_loaded(size_t* lights) {
     if (lights) { *lights = 0; for (const Obj* o : g_objs) *lights += o->lights.size(); }
     return g_objs.size();
 }
+float* fake::values(void* instance, size_t& id) { Inst* i = (Inst*)instance; id = i->id; return i->p.value; }
 void fake::each_light(void (*f)(const LightCall&, void*), void* ref, std::vector<DrawnInstance>* list) {
     std::vector<const char*> by;  // per block: what hides it
     for (const Inst* i : g_insts) {

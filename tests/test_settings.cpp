@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "common/png_write.h"
 #include "fake_xp/fake_xplm.h"
@@ -270,13 +271,48 @@ void window_itself() {
     click("more"); click("more_menu/item4"); frames(4); there("drag"); check(spots["drag"].g.popped, "moves out of X-Plane");
     click("more"); click("more_menu/item4"); frames(4); there("drag"); check(!spots["drag"].g.popped, "and back in");
 }
+// The invitation to Discord comes once, and never again: not in the next session, not with a new LumenGrid folder, not after a
+// reset of X-Plane's preferences, and not at all where that could not be noted.
+const char* const kOnce = "LumenGrid_once.txt";
+fs::path prefs_folder;
+bool invited(double s) {  // does it come within this time?
+    const auto t = std::chrono::steady_clock::now();
+    while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count() < s) { wait(0.1); if (fake::windows_visible() || fake::widgets_made) return true; }
+    return false;
+}
+void first_time() {
+    check(!fs::exists(prefs_folder / kOnce) && !fs::exists(fs::u8path(dir + kOnce)), "nothing is noted before");
+    check(invited(20) && there("join") && fake::windows_visible() == 1, "the invitation comes by itself");
+    check(fs::exists(prefs_folder / kOnce) && fs::exists(fs::u8path(dir + kOnce)), "noted in both places while it is still open");
+    picture("invite" + std::to_string((int)(fake::cfg.scale * 100)));
+    t_opened.clear();
+    if (fake::cfg.scale == 1) { click("join"); check(t_opened == "https://discord.gg/2kNsJ7TdMa", "the button opens the Discord: " + t_opened); }
+    else { click("no"); check(t_opened.empty(), "No thanks opens nothing"); }
+    check(fake::windows_visible() == 0, "it closes");
+    check(!invited(10), "it does not come back in this session");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 4) return 2;
-    const std::string mode = argv[3];
-    const fs::path root = fs::absolute(fs::path(argv[1])) / ("settings_" + mode + (argc > 4 ? argv[4] : ""));
+    std::string mode = argv[3];
+    fs::path root = fs::absolute(fs::path(argv[1])) / ("settings_" + mode + (argc > 4 ? argv[4] : ""));
     std::error_code ec;
+    if (mode == "later") {  // another session in an X-Plane folder that is there: test_settings <X-Plane folder> <fonts> later <UI size>
+        root = fs::absolute(fs::path(argv[1]));
+        dir = (root / "Resources/plugins/LumenGrid").u8string() + "/";
+        for (char& c : dir) if (c == '\\') c = '/';
+        fake::cfg.w = 1100; fake::cfg.h = 740; fake::cfg.echo = fake::cfg.paint = false;
+        fake::cfg.plugin_path = dir + "win_x64/LumenGrid.xpl"; fake::cfg.system_path = root.u8string() + "/";
+        fake::begin();
+        char a[256], b[256], c[256];
+        check(XPluginStart(a, b, c) == 1, "plugin starts");
+        XPluginEnable();
+        check(!invited(12), root.filename().u8string() + ": the invitation does not come again");
+        check(fake::log_text.find("scenery packs") != std::string::npos, "the scenery was known, so it had its chance");
+        XPluginDisable(); XPluginStop();
+        return fails ? 1 : 0;
+    }
     fs::remove_all(root, ec);
     const fs::path plug = root / "Resources/plugins/LumenGrid";
     fs::create_directories(plug / "win_x64"); fs::create_directories(plug / "presets");
@@ -292,6 +328,9 @@ int main(int argc, char** argv) {
     const std::string old = "LumenGrid preset: current\nbrightness 0.80\nrange_km 0\ntraffic 0.70\nhouses 0.70\nextras 1.00\nmotorway -1\ncountry -1\nfade_low 0\nlamp_color 0.00\nhigh_alt_dim 0.00\n"
                             "late_night 1\nquality 3\nmerge_boost 0.00\nfps_target 0\noff_near -\nupdate_check 1\nskip_version -\n";
     if (mode != "fresh") spit(dir + "LumenGrid_prefs.txt", old);
+    prefs_folder = root / "Output/preferences";
+    fs::create_directories(prefs_folder);
+    if (mode != "invite") spit(dir + kOnce, "seen\n");  // the other parts look at other windows
     fake::cfg.scale = argc > 4 ? (float)std::atof(argv[4]) : 1.0f;
     fake::cfg.w = 1100; fake::cfg.h = 740;
     fake::cfg.echo = fake::cfg.paint = false;
@@ -305,14 +344,15 @@ int main(int argc, char** argv) {
     XPluginEnable();
     wait(0.5);
     check(fake::windows_visible() == 0, "no window opens by itself");
-    if (mode == "refused" || mode == "undrawn") {  // the old window must open instead, with the reason in the log
+    if (mode == "invite") first_time();
+    else if (mode == "refused" || mode == "undrawn") {  // the old window must open instead, with the reason in the log
         (mode == "refused" ? fake::refuse_windows : fake::never_draw) = true;
         fake::menu("Settings and presets..."); frames(230);
         check(fake::widget_texts.find("LumenGrid settings") != std::string::npos, "the old window opens instead");
         check(fake::log_text.find("the new windows do not work here") != std::string::npos, "the log says why");
         const std::string now_ = slurp(dir + "LumenGrid_prefs.txt");
         check(now_ == old, "settings are untouched: " + now_);
-        fake::menu("About LumenGrid 2.0"); fake::command("lumengrid/brightness_up"); frames(5);
+        fake::menu("About LumenGrid 2.1"); fake::command("lumengrid/brightness_up"); frames(5);
     } else {
         fake::menu("Settings and presets..."); frames(4);
         check(fake::windows_visible() == 1, "the settings window opens");
@@ -334,7 +374,31 @@ int main(int argc, char** argv) {
     XPluginDisable();
     XPluginStop();
     check(fake::live_textures() == 0, "no texture is left behind");
-    if (mode != "refused" && mode != "undrawn" && mode != "fresh") check(slurp(dir + "LumenGrid_window.txt").find("seen_version 2.0\n") != std::string::npos, "dismissed news are remembered");
+    if (mode == "invite") {
+        const char* const cases[] = {"the next session", "a new LumenGrid folder", "preferences reset", "it cannot be noted"};
+        std::vector<std::thread> sessions;
+        int bad[4] = {};
+        for (int i = 0; i < 4; ++i) {
+            const fs::path r = root / cases[i], p = r / "Resources/plugins/LumenGrid", o = r / "Output/preferences";
+            fs::create_directories(r);
+            for (const char* f : {"Resources", "Output", "Global Scenery"}) fs::copy(root / f, r / f, fs::copy_options::recursive);
+            if (i == 1) for (const char* f : {kOnce, "LumenGrid_prefs.txt", "LumenGrid_window.txt"}) fs::remove(p / f, ec);
+            if (i == 2) fs::remove_all(o, ec), fs::create_directories(o);
+            if (i == 3) for (const fs::path& at : {p, o}) { fs::remove(at / kOnce, ec); fs::create_directories(at / (std::string(kOnce) + ".tmp")); }  // a folder where the file would go
+            sessions.emplace_back([&, i, r] {
+                const std::string q = "\"", line = q + argv[0] + q + " " + q + r.u8string() + q + " " + q + argv[2] + q + " later 1";
+#ifdef _WIN32
+                bad[i] = std::system((q + line + q).c_str());
+#else
+                bad[i] = std::system(line.c_str());
+#endif
+            });
+        }
+        for (auto& t : sessions) t.join();
+        for (int i = 0; i < 4; ++i) check(bad[i] == 0, std::string("not again: ") + cases[i]);
+        for (int i : {1, 2}) check(fs::exists(root / cases[i] / "Resources/plugins/LumenGrid" / kOnce) && fs::exists(root / cases[i] / "Output/preferences" / kOnce), std::string("noted in both places again: ") + cases[i]);
+        check(!fs::exists(root / cases[3] / "Output/preferences" / kOnce), "the last one really could not be noted");
+    } else if (mode != "refused" && mode != "undrawn" && mode != "fresh") check(slurp(dir + "LumenGrid_window.txt").find("seen_version 2.1\n") != std::string::npos, "dismissed news are remembered");
     spit((root / "log.txt").u8string(), fake::log_text);
     std::printf("%s: %d checks, %d failed\n", mode.c_str(), checks, fails);
     return fails ? 1 : 0;

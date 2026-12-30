@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 # macOS: one universal plugin for Apple Silicon and Intel; X-Plane 12 needs macOS 12 or later anyway.
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "")
-project(LumenGrid VERSION 2.0.0 LANGUAGES CXX)
+project(LumenGrid VERSION 2.1.0 LANGUAGES CXX)
 
 # LumenGrid: full-range street lights for X-Plane 12. Built and optimized by Claude.
 
@@ -166,7 +166,7 @@ file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/ui_pics")
 # The whole plugin in the stand-in: every control of the settings window against the settings file.
 add_executable(test_settings tests/test_settings.cpp src/spike/spike_stream.cpp src/common/log.cpp src/common/platform.cpp)
 target_link_libraries(test_settings PRIVATE fake_xp)
-foreach(v "values;1.0" "values;1.5" "roads;1.0" "presets;1.0" "menus;1.0" "window;1.0" "window;2.0" "fresh;1.0" "refused;1.0" "undrawn;1.0")
+foreach(v "values;1.0" "values;1.5" "roads;1.0" "presets;1.0" "menus;1.0" "window;1.0" "window;2.0" "fresh;1.0" "refused;1.0" "undrawn;1.0" "invite;1.0" "invite;1.5")
   list(GET v 0 part)
   list(GET v 1 sc)
   add_test(NAME settings_${part}_${sc} COMMAND test_settings "${CMAKE_BINARY_DIR}/test_tmp" "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts" ${part} ${sc})

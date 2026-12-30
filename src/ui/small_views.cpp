@@ -20,11 +20,11 @@ const char* const kAbout[] = {
     "Commands for keys and buttons: see README.txt",
 };
 const char* const kNew[] = {
-    "New settings window: seven pages, help on every setting, and you can type exact values",
-    "Far cities are clearer: you see whole streets, with their lamps, all the way out",
-    "Lit and Dark for roads between towns were swapped in the old window. Fixed: please check yours on the Regions page",
-    "Airport codes that are not in your scenery are now shown in red, not only in Log.txt",
-    "Preset names can have accents",
+    "Far lights stay put when you turn the outside camera or drag the replay slider",
+    "No more boxes at the horizon, and no white band when you look from low down",
+    "Cities past 50 km no longer go dark when the camera is far from the aircraft",
+    "Far cities look closer to real life: dimmer side streets, brighter avenues, mixed lamp colours",
+    "Less work for the CPU, less memory, and X-Plane no longer stands still when it starts",
     "All your settings and presets are kept",
 };
 
@@ -125,6 +125,28 @@ NoticeAction draw_notice(Ui& u, const char* head, const char* text, bool offer) 
         if (button(u, "later", {x0 + w1 + gap, by, x0 + w1 + gap + w2, by + bh}, "Later")) a.close = true;
         if (button(u, "skip", {x0 + w1 + w2 + 2 * gap, by, x1, by + bh}, "Skip this version")) a.skip = a.close = true;
     } else if (button(u, "ok", {x1 - u.P(96), by, x1, by + bh}, "OK")) a.close = true;
+    end();
+    return a;
+}
+
+InviteAction draw_invite(Ui& u, const char* text, const char* address) {
+    InviteAction a;
+    begin(u, "invite");
+    backdrop(u, 0);
+    drag_strip(u, a, u.P(56));
+    const float W = u.size.x, H = u.size.y, x0 = u.P(24), x1 = W - u.P(24), xt = x0 + u.P(48);
+    if (icon_button(u, "close", {W - u.P(44), u.P(12), W - u.P(12), u.P(44)}, Icon::kX)) a.close = true;
+    lumengrid_icon(u.dl, {x0, u.P(28)}, u.P(32));
+    title(u, 17, xt, u.P(34), "Join the LumenGrid Discord");
+    const float y = u.P(50) + paragraph(u, kRegular, 12, xt, u.P(50), x1 - xt, IM_COL32(0xC8, 0xC2, 0xBA, 255), text);
+    label(u, kMedium, 12, xt, y + u.P(10), col::kCream, address);  // to type it somewhere else, in VR for example
+    const Rect once{x0, H - u.P(112), x1, H - u.P(72)};
+    card(u, once);
+    line_icon(u, Icon::kInfo, once.x0 + u.P(24), once.cy(), 16, col::kAmber);
+    label(u, kSemiBold, 13, once.x0 + u.P(48), once.cy(), col::kText, "This is a one-time message. It will never appear again.");
+    const float by = H - u.P(56), bh = u.P(36), gap = u.P(8), w = std::round((x1 - x0 - gap) * 0.64f);
+    if (button(u, "join", {x0, by, x0 + w, by + bh}, "Join the Discord", true, Icon::kExternalLink)) a.join = a.close = true;
+    if (button(u, "no", {x0 + w + gap, by, x1, by + bh}, "No thanks")) a.close = true;
     end();
     return a;
 }

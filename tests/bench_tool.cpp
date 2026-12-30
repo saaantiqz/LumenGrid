@@ -368,6 +368,7 @@ int main(int argc, char** argv) {
     begin_part("start");
     g_never_rest = std::getenv("LG_NEVER_REST") != nullptr;
     if (XPluginStart(a, b, c) != 1) { std::printf("the plugin does not start\n"); return 1; }
+    lg::stream_no_invite();
     XPluginEnable();
     const double start_ms = (plat::now_us() - t0) / 1000;
     for (int i = 0; i < 20000 && !g_scenery_ready; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));

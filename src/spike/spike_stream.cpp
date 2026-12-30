@@ -78,7 +78,7 @@ using namespace spike;  // distance constants (stream_logic.h)
 namespace {
 
 // ---- configuration ------------------------------------------------------------------------------
-constexpr const char* kVersion = "2.0";
+constexpr const char* kVersion = "2.1";
 // What a piece shows by its distance: near (every lamp; X-Plane draws its own cars, buildings and lamps up close),
 // middle (every lamp, cars and buildings too), far (spike::far_lights: the lamps wanted from anywhere the camera may soon be),
 // and lean: the far lamps again, only what the camera needs now. The far one is loaded as a reserve (LeanFile).
@@ -228,6 +228,7 @@ struct FarShown : FarFile {
 // strength it needs. Good for cameras near the line between two places; for others the piece shows its far file.
 struct LeanFile {
     int places = 0;         // other camera places it has lamps for: none in the cockpit
+    bool ring = false;      // for all places around the aircraft (Ring)
     Vec3 from, to;         // earth frame
     float beside = 0, above = 0;  // metres the camera may be off that line, to the side and in height
     float spot = 0;        // spike::SpotView::spot
@@ -1770,6 +1771,7 @@ int want_band(const Cell& c) {
 // The smallest round is there already in flight, before anyone looks from outside. A camera that left the aircraft
 // altogether: the places it has been. In the cockpit near the ground: only the camera, as it is.
 constexpr double kBeenS = 60.0, kRoundFromM = 400.0, kRoundM = 12000.0;
+constexpr double kLeaveM = 1000.0;  // only this far out it has left the aircraft: around 400 m the whole city changed with every turn of the wheel (user's flight, 2026-12-29)
 constexpr double kRoamM = 18000.0;  // how far the camera may go to the side before the round goes with it
 constexpr float kRoundCoarse = 1.35f;  // lamps a little further apart in it (still about a pixel), or it would take a third more of them
 XPLMDataRef dr_agl = nullptr, dr_elev = nullptr;  // aircraft: height above the ground, above sea level
@@ -1836,7 +1838,7 @@ void tick_been(double now, const Vec3& craft, double craft_alt) {
     static bool aloft = false;
     if (agl > 1200) aloft = true; else if (agl < 800) aloft = false;
     static double away_t = -1e18;
-    if (away > kRoundFromM) away_t = now;
+    if (away > (g_at_craft ? kLeaveM : kRoundFromM)) away_t = now;
     g_at_craft = now - away_t > 1.5e6;
     if (r > kRoundFromM) out_t = now;
     outside = now - out_t < kOutsideS * 1e6;
@@ -1995,6 +1997,32 @@ double g_view_half = 1;                // half the view, corner to corner, radia
 uint32_t g_lean_ver = 1;               // goes up when the camera moved or zoomed: lean files are looked at again
 double g_lean_budget = 0;              // lean files that may be asked for this frame
 double g_cam_dt = 0;                   // seconds since the last frame
+// An outside view close to the aircraft, turned with the mouse: where it goes next lies around the aircraft, not ahead of the camera.
+// Files for the place it was at were of no use after every turn, and each piece changed twice: to its far file, and to a new one
+// when the camera was at rest (user's landing, 2026-12-29: 60 to 100 pieces a second, 200,000 to 400,000 lights held and back). So
+// while it is turned the files are for all the places around the aircraft where it has been in the last minute, or soon may be.
+struct Ring { double r = 0, mid = 0, half = 0; };  // metres to the side, 0: none; its middle above the aircraft; up and down from there
+Ring g_ring;
+Vec3 g_craft_at;  // the aircraft (earth frame)
+bool g_inside = true;  // the camera is in or at the aircraft
+constexpr double kRingS = 60.0, kRingLeast = 25.0;
+void tick_ring(double now, const Vec3& craft) {
+    struct Been { double side = 0, up = 0, down = 0; };
+    static Been last, before;
+    static double turn_t = -1e18;
+    g_craft_at = craft;
+    const Vec3 d = g_cam_ecef - craft;
+    const double away = d.len(), up = d.dot(g_cam_up);
+    g_inside = away < kRingLeast;
+    if (now - turn_t > kRingS / 2 * 1e6) { before = last; last = {}; turn_t = now; }
+    if (!g_at_craft || g_inside || now - g_stir_t > kRingS * 1e6) { g_ring = {}; if (!g_at_craft) before = last = {}; return; }
+    last.side = std::max(last.side, away); last.up = std::max(last.up, up); last.down = std::min(last.down, up);
+    auto step = [](double m) { return 40 * std::pow(1.4, std::ceil(std::log(std::max(m, 40.0) / 40) / std::log(1.4) - 1e-6)); };  // seldom another one
+    const double r = step(std::max(last.side, before.side)), agl = dr_agl ? (double)XPLMGetDataf(dr_agl) : 0.0;
+    const double hi = step(std::max({last.up, before.up, 0.5 * r})), lo = std::max(std::min({last.down, before.down, -0.2 * r}), -std::max(0.0, agl - 2));
+    g_ring = {r, 0.5 * (hi + lo), std::max(15.0, 0.55 * (hi - lo))};
+}
+Vec3 drift() { return g_ring.r > 0 ? g_fly : g_way; }  // where the places the camera may be go
 // spike::SpotView::spot for the view as it is now.
 float view_spot() {
     // A headset has finer pixels than its window says; a Mac with a Retina screen may report half of its real ones.
@@ -2268,7 +2296,7 @@ void take_cut(std::shared_ptr<const CutWork> w) {
 bool cut_usable() { return g_cut && cut_off() < 0.9; }
 // Would a new lean file of this piece leave lamps out that the one it has does not?
 bool cut_helps(const Cell& c) {
-    return c.lean && g_cut && c.lean->cut_new == g_cut->ver && c.lean->file.cut_ver != g_cut->ver && !(c.lean->now.cut && c.lean->now.cut_hills == g_cut->hills) && cut_usable();
+    return c.lean && g_cut && g_ring.r <= 0 && c.lean->cut_new == g_cut->ver && c.lean->file.cut_ver != g_cut->ver && !(c.lean->now.cut && c.lean->now.cut_hills == g_cut->hills) && cut_usable();
 }
 // Seen flat, far lamps get less light (spike::flat_share). Lean files are written with up to twice what that is now, and as many of
 // their lamps off: so the same file does while the camera climbs to about twice the height or sinks a little. Past kThinMostM the
@@ -2321,10 +2349,12 @@ void lean_check(Cell& c) {
     // The aircraft was put somewhere else and took the camera along: what is shown stays too, or every piece changes twice, to
     // its far file and seconds later to the new one (user's video of a replay, 2026-12-29).
     const bool jumped = c.cur == kLeanBand && g_walk_t - g_leap_t < kHoldAfterS * 1e6;
+    // Turned around the aircraft: the same, until the file for all places around it is there.
+    const bool turned = c.cur == kLeanBand && swings && g_at_craft;
     const float share = c.cur == kLeanBand ? 1.0f : kTakeNew;
     const double off = lean_off(f, g_cam_ecef), cut = f.cut ? cut_off(f.cut_at, f.cut_above, g_cam_ecef) : 0;
     l.off = (float)std::max(off, cut);
-    if (!jumped && (swings ? lean_stretch(c, f) > share : off > (c.cur == kLeanBand ? kLeanOff : 1.0f))) return;
+    if (!jumped && !turned && (swings && !f.ring ? lean_stretch(c, f) > share : off > (c.cur == kLeanBand ? kLeanOff : 1.0f))) return;
     if (g_spot < f.spot / 1.3f || (cut > 1 && !jumped) || !reaches(c, f.glow, kReachMost)) return;
     float worst = 1;
     {
@@ -2340,8 +2370,8 @@ void lean_check(Cell& c) {
         if (worst > (swings || jumped ? 1 + (kHoldGlow - 1) * share : 1.25f)) return;
     }
     l.ok = true;
-    const Vec3 way = f.to - f.from;
-    l.late = off > 1 || lean_off(f, g_cam_ecef + g_way * kLeanSpareS) > 1 || (f.cut && cut_off(f.cut_at, f.cut_above, g_cam_ecef + g_way * kLeanSpareS) > 1) || g_spot < f.spot / 1.1f || worst > 1.18f ||
+    const Vec3 way = f.to - f.from, soon = g_cam_ecef + drift() * kLeanSpareS;
+    l.late = off > 1 || lean_off(f, soon) > 1 || (f.cut && cut_off(f.cut_at, f.cut_above, soon) > 1) || (f.ring && g_inside) || g_spot < f.spot / 1.1f || worst > 1.18f ||
              cut > 1 || !reaches(c, f.glow, kReachDue) || g_spot > 1.6f * f.spot || (g_way.len() < 5 && way.dot(way) > 4.0 * f.beside * f.beside);  // more lamps than it takes by now
 }
 bool in_view(const Cell& c, double spare) {
@@ -2355,7 +2385,7 @@ double g_lean_seen_t = 0;  // when one in view was last asked for
 constexpr double kLeanRestS = 1.0;
 bool lean_wanted(const Cell& c, bool unseen_too = false) {
     return !g_sync_load && !g_day_off && (!fixed_lights() || g_at_craft) && c.want == kFarBand && c.obj[kFarBand] &&
-           g_stir * kLeanUseS < kTakeNew * kHoldBeside * (c.near_m + c.radius) &&
+           (g_ring.r > 0 || g_stir * kLeanUseS < kTakeNew * kHoldBeside * (c.near_m + c.radius)) &&
            g_walk_t - g_zoom_t > 0.4e6 && ((unseen_too && g_walk_t - g_lean_seen_t > kLeanRestS * 1e6) || in_view(c, 0.3));
 }
 // An outside camera that swings: what it flies past stays as it is. The finest pieces are for one that stays or goes slowly.
@@ -2381,7 +2411,15 @@ void lean_job(Cell& c, Job& j) {
     f.places = j.view.n_also;
     const Vec3 &e = c.e, &n = c.n, &u = c.u, &O = c.at;
     f.above = (float)std::clamp(0.15 * (g_cam_ecef - O).dot(u), 15.0, std::max(15.0, 0.35 * f.beside));
-    Vec3 way = g_way * (g_stir > 20 ? kLeanStirS : kLeanAheadS);
+    f.from = g_cam_ecef;
+    f.ring = g_ring.r > 0;
+    if (f.ring) {
+        f.from = g_craft_at + g_cam_up * g_ring.mid;
+        f.beside = std::max(f.beside, (float)(1.1 * g_ring.r));
+        f.above = std::max(f.above, (float)g_ring.half);
+        j.view = flown_on(j.view, in_frame(c, f.from - g_cam_ecef));
+    }
+    Vec3 way = f.ring ? g_fly * kLeanAheadS : g_way * (g_stir > 20 ? kLeanStirS : kLeanAheadS);
     if (const double l = way.len(); l > kLeanAheadMost * d) way = way * (kLeanAheadMost * d / l);
     // The lamps for the middle of the way: at both ends the light is half of what far files may be off anyway.
     spike::FarView::At on = in_frame(c, way);
@@ -2391,12 +2429,11 @@ void lean_job(Cell& c, Job& j) {
         way = way * ((double)std::hypot(on.x, on.y, on.z) / want);
         j.view = flown_on(j.view, {on.x / 2, on.y / 2, on.z / 2});
     }
-    f.from = g_cam_ecef;
     f.to = f.from + way;
     f.spot = j.spots.spot = g_spot;
     f.night = g_fx[1];
     j.late = f.night > 0.5f;
-    if (cut_usable()) { j.cut = g_cut; f.cut_at = g_cut->at; f.cut_above = (float)g_cut->cut.above; f.cut_ver = g_cut->ver; f.cut_hills = g_cut->hills; }
+    if (cut_usable() && !f.ring) { j.cut = g_cut; f.cut_at = g_cut->at; f.cut_above = (float)g_cut->cut.above; f.cut_ver = g_cut->ver; f.cut_hills = g_cut->hills; }
     for (const Vec3& p : {f.from, f.to, f.from + way * 0.5, f.from + e * f.beside, f.from - e * f.beside, f.from + n * f.beside, f.from - n * f.beside,
                           f.from + g_cam_up * f.above, f.from - g_cam_up * f.above}) {
         const Vec3 q = p - O;
@@ -2422,10 +2459,11 @@ void lean_job(Cell& c, Job& j) {
     // spare: a whole number of eighths of its lamps is on there.
     {
         spike::FarView v = j.view;
-        float lo = 1;
+        float lo = 1, top = 1;  // top: from the highest place
         for (const int k : {0, 1, 3, 4, 5, 6, 7, 8, 2}) {  // (the middle last)
             v.x = j.spots.eye[k].x; v.y = j.spots.eye[k].y; v.z = j.spots.eye[k].z;
             for (int i = 0; i < 4; ++i) { const Corner p = corner(v, j.box, i); lo = std::min(lo, f.glow.flat[i] = spike::flat_share(p.d, p.down, g_wide)); }
+            if (k == 7) top = (f.glow.flat[0] + f.glow.flat[1] + f.glow.flat[2] + f.glow.flat[3]) / 4;
         }
         const float mean = (f.glow.flat[0] + f.glow.flat[1] + f.glow.flat[2] + f.glow.flat[3]) / 4;
         if (lo < 1 && mean < kSpareFrom && c.near_m < kThinNearM) {
@@ -2434,8 +2472,8 @@ void lean_job(Cell& c, Job& j) {
             for (float& x : f.glow.flat) x = 1;
         } else if (lo < 1) {
             j.spare = f.glow.spare = true;
-            int n = kSpareLeast;
-            while (n < 8 && eighths_on(n) < mean) ++n;
+            int n = f.ring ? kPartLeast : kSpareLeast;  // (around the aircraft: all of them on from the highest place)
+            while (n < 8 && eighths_on(n) < (f.ring ? mean / top : mean)) ++n;
             j.on = n;
             f.flat = j.view.flat = 1 / eighths_on(n);
             j.view.flat_at = j.spots.eye[2];
@@ -4470,6 +4508,7 @@ float loop_cb(float, float, int, void*) {
             XPLMWorldToLocal(mla, mlo, mal, &g_craft_x, &g_craft_y, &g_craft_z);
         }
         tick_camera(t_start, geo::to_ecef(cla, clo, cal));
+        tick_ring(t_start, geo::to_ecef(cla, clo, cal));
         tick_sky(t_start);
         tick_cut(t_start);
         double a = qpc_us();
@@ -4961,6 +5000,7 @@ void update_progress() {
 // Called every frame: applies the window's changes once the sliders have been still for a moment, so a drag
 // does not reload the lamps at every step.
 void windows_tick();
+void invite_tick();
 void vr_changed();
 bool g_vr_switch = false;  // entered or left VR: the windows follow on the next frame, when X-Plane has switched
 void settings_tick() {
@@ -4974,6 +5014,7 @@ void settings_tick() {
     }
     if (g_vr_switch) { g_vr_switch = false; vr_changed(); }
     windows_tick();
+    invite_tick();
     static double last_progress = 0;
     if (g_swin && now - last_progress > 1e6 && XPIsWidgetVisible(g_swin)) { last_progress = now; update_progress(); }
     if (!g_ui_synced || !ui_pending() || now - g_ui_changed_at < 1.2e6) return;
@@ -5573,6 +5614,7 @@ void make_bug_report() {
 // Once at start (if on) a background thread asks GitHub for the latest release tag. Nothing about the user is
 // sent: a plain HTTPS GET with a generic User-Agent. A newer version shows a small notice once (per version,
 // "Skip" remembers it) and renames the menu item into a link to the download page.
+constexpr const char* kDiscordUrl = "https://discord.gg/2kNsJ7TdMa";  // never ends, opens #welcome
 constexpr const char* kDownloadUrl = "https://forums.x-plane.org/files/file/103071-lumengrid-street-lights-to-the-horizon-for-every-city/";
 std::thread g_upd_thread;
 std::mutex g_upd_mx;
@@ -5725,7 +5767,10 @@ int cmd_cb(XPLMCommandRef cmd, XPLMCommandPhase phase, void*) {
 }
 
 }  // namespace
-namespace lg { bool stream_at_rest() { return stream_idle(); } }  // for tests/look_tool.cpp
+namespace lg {  // for the tools in tests/, which use the real X-Plane folder: what comes only once is not for them
+bool stream_at_rest() { return stream_idle(); }
+void stream_no_invite() { g_invite = kInviteDone; }
+}
 
 // The light files of the last session are out of the way at once; a worker deletes them when it has nothing else to do. (X-Plane's
 // start stood still for over a second while thousands of them were deleted here.)

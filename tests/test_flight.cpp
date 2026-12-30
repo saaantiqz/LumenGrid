@@ -33,7 +33,7 @@ void operator delete(void* p, size_t) noexcept { std::free(p); }
 namespace fs = std::filesystem;
 // Parts whose numbers must be the same on every computer, however fast or busy it is: a fixed clock, and the workers finish what
 // a frame asks for before the next one. The other parts fly in real time: whether the workers keep up is part of what they check.
-constexpr const char* kFixed = "ehij";
+constexpr const char* kFixed = "ehijs";
 static bool t_fixed = false;
 static std::atomic<double> t_clock_us{1e9};
 // Nothing outside: no web, no clipboard, no windows of the system.
@@ -143,6 +143,37 @@ Change between(const Picture& a, const Picture& b) {
     c.light = 100 * sum / std::max(all, 1.0);
     return c;
 }
+
+// The same picture a while later: only what was taken away or put there since. How the lights of a piece follow the height they are
+// seen from is no part of it: pieces that stayed have those values as they were, new ones as they would be for a camera at `eye`.
+struct Kept {
+    std::map<size_t, std::array<float, 8>> was;
+    Vec3 eye;
+    static void each(const std::function<void(XPLMInstanceRef, const Cell&, const FarShown*)>& f) {
+        for (int ci : g_live) { Cell& c = g_cells[ci]; if (c.inst) f(c.inst, c, is_far(c.cur) ? &far_shown(c) : nullptr); }
+        for (const Dissolve& d : g_dissolves) for (const Ghost& g : d.out) f(g.inst, g_cells[g.cell], g_cells[g.cell].gen == g.gen ? &g.far_now : nullptr);
+    }
+    void take() {
+        was.clear(); eye = g_cam_ecef;
+        each([&](XPLMInstanceRef r, const Cell&, const FarShown*) { size_t id; const float* v = fake::values(r, id); std::copy(v, v + 8, was[id].begin()); });
+    }
+    Picture again(const std::function<Picture()>& shot) const {
+        std::vector<std::pair<float*, std::array<float, 8>>> put_back;
+        const Vec3 cam = std::exchange(g_cam_ecef, eye);
+        each([&](XPLMInstanceRef r, const Cell& c, const FarShown* s) {
+            size_t id;
+            float* v = fake::values(r, id);
+            std::array<float, 8> now; std::copy(v, v + 8, now.begin());
+            put_back.push_back({v, now});
+            if (const auto it = was.find(id); it != was.end()) std::copy(it->second.begin() + 3, it->second.end(), v + 3);
+            else if (s && follows(*s)) { FarShown t = *s; glow_shares(c, t); for (int i = 0; i < 4; ++i) v[3 + i] = t.share[i]; v[7] = t.spare ? 1 - t.part : now[7]; }
+        });
+        g_cam_ecef = cam;
+        const Picture p = shot();
+        for (const auto& [v, now] : put_back) std::copy(now.begin(), now.end(), v);
+        return p;
+    }
+};
 
 int fails = 0;
 void check(bool ok, const char* what) { if (!ok) { ++fails; std::printf("  FAIL: %s\n", what); } }
@@ -300,7 +331,7 @@ int main(int argc, char** argv) {
     fake::cfg.lat0 = real ? 33.94 : 50.5; fake::cfg.lon0 = real ? -118.40 : 8.5;
     fake::cfg.load_frames = 1;  // as in the sim: a user's log shows up to 21 files a frame at 12 FPS (254 a second)
     fake::cfg.loads_a_frame = 21;
-    fake::cfg.read_objects = only && std::strpbrk(only, "defghijr");
+    fake::cfg.read_objects = only && std::strpbrk(only, "defghijrs");
     fake::begin();
     fake::load_asked = film::loaded;
     auto cam = [](double x, double y, double z) {
@@ -325,6 +356,7 @@ int main(int argc, char** argv) {
     if (const char* from = std::getenv("LG_CACHE")) for (const auto& e : fs::directory_iterator(from)) fs::copy_file(e.path(), plug / "cache" / e.path().filename());
     char a[256], b[256], c[256];
     check(XPluginStart(a, b, c) == 1, "plugin starts");
+    lg::stream_no_invite();
     XPluginEnable();
     check(!fs::exists(plug / "generated/t+50+008_1") && !fs::exists(plug / "generated/q8_1_1_2.obj"), "old light files are out of the way at once");
     for (int i = 0; i < 4000 && !g_scenery_ready; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -584,6 +616,81 @@ int main(int argc, char** argv) {
         check(held_most < 1.55, "lights held meanwhile (1.40 times what is held afterwards; before it 1.66 to 1.74)");
     }
 
+    if (only && std::strchr(only, 's')) {
+        // Flown and looked around as a user does: how much of the picture the plugin itself changes. Every half second the lights as they
+        // were are compared with those of half a second later, both seen from where the camera was then.
+        fake::set("sim/graphics/view/visibility_effective_m", 40000);
+        struct At { double x, up, z, cx, cy, cz, heading, pitch; };  // aircraft, camera from there
+        struct Way { const char* what; double s, fov; std::function<At(double)> at; };
+        const double x0 = real ? 1850 : -7000;
+        const auto back = [](At a, double turn) { const double r = (a.heading + turn) * geo::kDeg; a.cx = -50 * std::sin(r); a.cz = 50 * std::cos(r); a.cy = 14; a.heading += turn; return a; };  // behind the aircraft
+        // The outside view, turned with the mouse: for 1.2 s, then 2.4 s of rest, to another side and height every time.
+        const auto mouse = [](At a, double t, double r) {
+            static const double to[][2] = {{0, 12}, {100, 35}, {-60, 5}, {170, 50}, {40, 15}, {-130, 30}, {0, 3}, {80, 60}};
+            const int n = std::max(0, (int)std::floor(t / 3.6));
+            const double k = std::clamp((t / 3.6 - n) * 3, 0.0, 1.0), s = k * k * (3 - 2 * k);
+            const double turn = to[n % 8][0] * (1 - s) + to[(n + 1) % 8][0] * s, up = to[n % 8][1] * (1 - s) + to[(n + 1) % 8][1] * s;
+            const double h = (90 + turn) * geo::kDeg, e = up * geo::kDeg;
+            a.cx = -r * std::cos(e) * std::sin(h); a.cz = r * std::cos(e) * std::cos(h); a.cy = r * std::sin(e);
+            a.heading = 90 + turn; a.pitch = -up;
+            return a;
+        };
+        const auto landing = [&](double t) { return At{x0 + 1500 + 70 * t, 330 - 3.5 * t, -600, 0, 0, 0, 90, 0}; };
+        const std::vector<Way> ways = {
+            {"low, straight on", 20, 110, [&](double t) { return back({x0 + 75 * t, 400, -600, 0, 0, 0, 90, -10}, 0); }},
+            {"low, looks around", 20, 80, [&](double t) { return At{x0 + 1500 + 75 * t, 400, -600, 0, 1, 0, 90 + 100 * std::sin(t * 0.9), -6}; }},
+            {"low, camera round it", 20, 110, [&](double t) { return back({x0 + 3000 + 75 * t, 400, -600, 0, 0, 0, 90, -10}, 18 * t); }},
+            {"low, turns", 20, 80, [&](double t) { const double w = 3 * t * geo::kDeg, r = 75 / (3 * geo::kDeg); return At{x0 + 4500 + r * std::sin(w), 400, -600 + r * (1 - std::cos(w)), 0, 1, 0, 90 + 3 * t, -6}; }},
+            {"climbs", 20, 80, [&](double t) { return At{x0 + 4500 + 90 * t, 400 + 12 * t, 1200, 0, 1, 0, 90, -4}; }},
+            {"comes down", 20, 80, [&](double t) { return At{x0 + 7500 - 75 * t, 700 - 5 * t, 1200, 0, 1, 0, 270, -4}; }},
+            {"2,500 m, straight on", 15, 80, [&](double t) { return At{x0 - 3000 + 130 * t, 2500, 1200, 0, 1, 0, 90, -10}; }},
+            {"lands, mouse at 100 m", 29, 90, [&](double t) { return mouse(landing(t), t, 100); }},
+            {"lands, mouse at 300 m", 29, 90, [&](double t) { return mouse(landing(t), t, 300); }},
+            {"the same, was outside", 29, 90, [&](double t) { return mouse(landing(t), t, t < -10 ? 900 : 100); }},
+            {"wheel, 150 to 800 m", 29, 90, [&](double t) { return mouse(landing(t), 0, 475 - 325 * std::cos(t * 0.6)); }},
+            {"stands, mouse at 100 m", 29, 90, [&](double t) { return mouse({x0, 5, -600, 0, 0, 0, 90, 0}, t, 100); }},
+            {"stands, looks around", 15, 80, [&](double t) { return At{x0, 5, -600, 0, 3, 0, 90 + 100 * std::sin(t * 0.9), -2}; }},
+        };
+        const char* pick = std::getenv("LG_WAYS");
+        std::printf("%-22s | changed by the plugin in half a second: light %%, squares, most squares | a second: files, loads, made | held, on screen, blocks, mean light\n", "");
+        for (size_t w = 0; w < ways.size(); ++w) {
+            if (pick && !std::strchr(pick, (char)('a' + w))) continue;
+            const Way& y = ways[w];
+            fake::set("sim/graphics/view/field_of_view_deg", fov = y.fov);
+            At a{};
+            auto put = [&](double t) {
+                a = y.at(t);
+                fake::set("sim/flightmodel/position/local_x", a.x); fake::set("sim/flightmodel/position/local_y", 30 + a.up); fake::set("sim/flightmodel/position/local_z", a.z);
+                fake::set("sim/flightmodel/position/y_agl", a.up);
+            };
+            auto look = [&](const At& a) {
+                fake::set("sim/graphics/view/view_heading", a.heading); fake::set("sim/graphics/view/view_pitch", a.pitch);
+                cam(a.x + a.cx, 30 + a.up + a.cy, a.z + a.cz);
+            };
+            auto shot = [&](const At& a) { look(a); return picture_now(a.x + a.cx, 30 + a.up + a.cy, a.z + a.cz, a.heading, a.pitch, fov); };
+            // Flown for a while first: what comes with the start does not count.
+            for (double t = -20; t < 0; t += kFrame) { put(std::max(t, -20.0)); look(a); frame(kFrame); }
+            const size_t w0 = g_writes_done, l0 = fake::calls.load, i0 = fake::calls.create;
+            constexpr int kWindow = 6;
+            double light = 0, squares = 0, held = 0, seen = 0, mean = 0, blocks = 0;
+            int most = 0, n = 0;
+            put(0); look(a); frame(kFrame);
+            for (int i = 1; i * kFrame < y.s; ++n) {
+                const At from = a;
+                const Picture p = shot(from);
+                Kept kept;
+                kept.take();
+                for (int k = 0; k < kWindow; ++k, ++i) { put(i * kFrame); look(a); frame(kFrame); }
+                const Change c = between(kept.again([&] { return shot(from); }), p);
+                look(a);
+                light += c.light; squares += c.squares; most = std::max(most, c.squares); held += held_lights(); seen += p.seen; mean += p.light; blocks += p.blocks;
+                if (std::getenv("LG_EACH")) std::printf("  %5.1f s: %.2f %% %d\n", i * kFrame, c.light, c.squares);
+            }
+            std::printf("%-22s | %.2f %%  %.1f  %d | %.0f  %.0f  %.0f | %.0f  %.0f  %.0f  %.2f\n", y.what, light / n, squares / n, most, (g_writes_done - w0) / y.s, (fake::calls.load - l0) / y.s, (fake::calls.create - i0) / y.s, held / n, seen / n, blocks / n, mean / n);
+            std::fflush(stdout);
+        }
+    }
+
     // Where the camera is, seconds into each part. The aircraft stays at 7,650 m above the middle.
     struct Pose { double x, y, z, fov; };
     struct Part { const char* name; double s; int fast; Pose (*at)(double); double craft = 7650, speed = 0, climb = 0; };  // craft: height of the aircraft; it flies east
@@ -708,7 +815,7 @@ int main(int argc, char** argv) {
     std::printf("\nWhat one sees change, lamp by lamp (1 in 8 looked at):\n%-28s | %9s %9s | %5s %5s %5s | %9s | %6s %6s | %s\n", "part", "change/s", "needed", "pops", "again", "over", "flips/s", "dark", "bright", "lamps");
     for (size_t i = 0; i < parts.size(); ++i) {
         const film::Result r = film::watch(film_from[i], i + 1 < parts.size() ? film_from[i + 1] : film::frames.size(), kFps);
-        std::printf("%-28s | %7.1f %% %7.1f %% | %5.1f %5.1f %5.1f | %9.2f | %4.1f %% %4.1f %% | %zu\n", parts[i].name, r.change, r.needed, r.pops, r.again, r.over, r.flips, r.dark, r.bright, r.lamps);
+        std::printf("%-28s | %7.1f %% %7.1f %% | %5.1f %5.1f %5.1f | %9.3f | %4.1f %% %4.1f %% | %zu\n", parts[i].name, r.change, r.needed, r.pops, r.again, r.over, r.flips, r.dark, r.bright, r.lamps);
         std::fflush(stdout);
         if (real || ridge || &parts[i] == &parts[0] || parts[i].name == all[1].name || parts[i].name == all[2].name) continue;  // these take the city to the outside view, once
         check(r.dark < 3, "no block goes without its light");

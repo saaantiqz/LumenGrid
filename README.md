@@ -63,7 +63,7 @@ ctest --test-dir build
 ```
 
 The plugin is written to `build/plugins/LumenGrid/win_x64/LumenGrid.xpl` (`mac_x64` on a Mac, `lin_x64` on Linux; GitHub
-builds those two, see [build.yml](.github/workflows/build.yml)). With X-Plane closed,
+builds the Linux one, see [build.yml](.github/workflows/build.yml)). With X-Plane closed,
 `cmake --build build --target deploy` copies it to `<XPLANE_ROOT>/Resources/plugins/LumenGrid`.
 On Windows the C runtime is linked statically: no redistributables are needed.
 

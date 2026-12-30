@@ -91,4 +91,19 @@ Speed (`bench_tool`, la-low, old and new side by side, twice): low flight 0.44 a
 
 What cannot go away: X-Plane takes about 250 files a second, and a jump of some kilometres needs 300 to 500 of them.
 
-**Known and open:** `flight_0123567` and `flight_01234` fail at "the city stays as it is while the camera swings". It comes from this change: run side by side on a quiet PC, the version before passes both (just under the limit of 0.05 lights a second that go off or on again) and this one gives 0.06 to 0.07, in the parts "up and down, 0.8 to 5.8 km" and "low, 1,500 m, 2 km/s". All other tests pass.
+**Known and open:** `flight_0123567` and `flight_01234` can fail at "the city stays as it is while the camera swings" (limit 0.05 lights a second that go off or on again). An earlier version of this page and commit 92650c8 say the change for jumps causes it. That is not settled: in four more runs each, with X-Plane open beside them, the version before the change gave 0.052 to 0.058 and this one 0.039 to 0.061 (part "low, 1,500 m, 2 km/s"). Version 2.1 gave 0.058 there and 0.066 in "up and down, 0.8 to 5.8 km", also beside X-Plane. To be repeated on a quiet PC.
+
+## Turning the outside camera around the aircraft (2026-12-29)
+
+The lean files were written only for where the camera is now, so every turn around the aircraft wrote and swapped them again. Now, while the camera stays within 1 km of the aircraft (`kLeaveM`), they are written for every place around the aircraft where it was in the last minute (`Ring`, `tick_ring`), and what is shown stays until that file is there. The hills are not used to leave lamps out of these files.
+
+Over the real Los Angeles (`flight_s`, `LG_WAYS`, `LG_CACHE`), light that changed within half a second, and squares of the picture that changed:
+
+| Way of the camera | before | now |
+|---|---|---|
+| mouse, 100 m from the aircraft | 0.55 %, 2.7 | 0.28 %, 0.7 |
+| mouse, 300 m | 1.43 %, 16.0 | 0.31 %, 1.4 |
+| wheel, 150 to 800 m | 1.24 %, 21.4 | 0.25 %, 1.7 |
+| parked, mouse at 100 m | 1.04 %, 3.3 | 0.12 %, 0.4 |
+
+Normal flight is unchanged. A climb in the cockpit still changes 0.75 %, 8.6 squares, before and now. The cost in time was not compared with `bench_tool`.

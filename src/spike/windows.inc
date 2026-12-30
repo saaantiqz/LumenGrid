@@ -4,7 +4,7 @@
 // only show values and report what the user did; everything that acts is the same code the old window uses. If a new
 // window cannot start, the reason goes to the log and the old one opens instead (show_*_plain).
 
-ui::Window g_w_set, g_w_about, g_w_notice, g_w_msg;
+ui::Window g_w_set, g_w_about, g_w_notice, g_w_invite, g_w_msg;
 bool g_new_ui = true;             // false: the new windows do not work here, use the old ones until X-Plane restarts
 int g_set_wait = 0;               // frames since it was opened without X-Plane drawing it
 ui::Model g_m;
@@ -152,7 +152,7 @@ void fill_model() {
         g_m.news_button = "Download page";
     } else if (g_ws.seen != kVersion) {
         g_m.news_title = std::string("Version ") + kVersion;
-        g_m.news_line = "New window, clearer cities.";
+        g_m.news_line = "Lights stay put, less CPU.";
         g_m.news_button = "What\xE2\x80\x99s new?";
     }
     g_m.update_item = g_newer.empty() ? "Check for updates" : "Get version " + g_newer;
@@ -351,7 +351,7 @@ void new_ui_broken(const char* why) {
     log("stream: the new windows do not work here (%s): using the old ones until X-Plane is restarted", why);
     g_new_ui = false;
     g_set_open = false;
-    for (ui::Window* w : {&g_w_set, &g_w_about, &g_w_notice, &g_w_msg}) w->show(false);
+    for (ui::Window* w : {&g_w_set, &g_w_about, &g_w_notice, &g_w_invite, &g_w_msg}) w->show(false);
 }
 void show_settings() {
     if (g_new_ui && !g_w_set.id()) {
@@ -427,6 +427,57 @@ void show_update_notice(const std::string& head, const std::string& text, bool o
     g_notice_offer = offer;
     if (!open_small(g_w_notice, ui::kNoticeW, ui::kNoticeH, true, notice_build, "update notice")) show_update_notice_plain(head + ". " + text, offer);
 }
+
+// ---- the invitation to Discord: once, and never again ----
+// Noted in two places, so that neither a new LumenGrid folder nor a reset of X-Plane's preferences brings it back. And noted
+// before it is shown: should X-Plane end right then it is lost, but it cannot come twice. Where it cannot be noted it does not show.
+constexpr double kInviteAfterS = 8;  // seconds of X-Plane running freely, after the scenery is known
+enum { kInviteWaits, kInviteOpened, kInviteDone };
+int g_invite = kInviteWaits;
+std::string once_path(bool plugin) { return (plugin ? g_dir : g_xp_root + "Output" + plat::kSep + "preferences" + plat::kSep) + "LumenGrid_once.txt"; }
+bool invite_noted(bool plugin) { std::string t; return read_file(once_path(plugin), t); }  // whatever is in it: better never than twice
+bool note_invite() {
+    for (const bool plugin : {false, true})
+        if (!invite_noted(plugin)) write_file(once_path(plugin), "LumenGrid messages that come only once, and were shown:\ndiscord\n");
+    return invite_noted(false) || invite_noted(true);
+}
+void invite_build(ui::Window& w, void*) {
+    ui::Ui u{&w.fonts(), w.scale(), w.size(), nullptr};
+    static const std::string text = std::string("Thanks for flying with LumenGrid ") + (version_less(kVersion, "2.1") ? "2.1" : kVersion) +
+                                    "! Get help, share your screenshots and be the first to hear about updates.";
+    const ui::InviteAction a = ui::draw_invite(u, text.c_str(), kDiscordUrl + 8);  // (without https://)
+    if (a.join) plat::open_external(kDiscordUrl);
+    small_drag(w, a);
+}
+bool open_invite() { return open_small(g_w_invite, ui::kInviteW, ui::kInviteH, false, invite_build, "invitation"); }
+void invite_plain() {
+    g_w_invite.show(false);
+    show_update_notice_plain(std::string("Join the Discord: ") + (kDiscordUrl + 8) + ". Shown only once, never again.", false);
+}
+// Every frame; one test once it is done.
+void invite_tick() {
+    if (g_invite == kInviteDone) return;
+    static double last = 0, ran = 0;
+    static int undrawn = 0;
+    if (g_invite == kInviteOpened) {
+        const bool broken = g_w_invite.failed() || ++undrawn > 200;
+        if (!broken && g_w_invite.draws() == 0 && g_w_invite.visible()) return;
+        g_invite = kInviteDone;
+        if (broken) invite_plain();
+        return;
+    }
+    const double now = qpc_us();
+    ran = g_scenery_ready ? ran + std::min((now - last) / 1e6, 0.1) : 0;  // (while X-Plane loads its frames take long: they hardly count)
+    last = now;
+    if (ran < kInviteAfterS || g_set_open || g_w_about.visible() || g_w_notice.visible()) return;
+    g_invite = kInviteDone;
+    if (invite_noted(false) || invite_noted(true)) { note_invite(); return; }  // (in both places again)
+    if (!note_invite()) { log("stream: the invitation to Discord is not shown: that it was could not be saved"); return; }
+    log("stream: invitation to Discord shown, this one time");
+    if (open_invite()) g_invite = kInviteOpened;
+    else invite_plain();
+}
+
 constexpr double kMsgS = 3.0;
 void msg_build(ui::Window& w, void*) {
     const double age = (qpc_us() - g_msg_t0) / 1e6;
@@ -447,9 +498,10 @@ void vr_changed() {  // entering or leaving VR with windows open: they come alon
     if (g_set_open && !g_w_set.popped_out()) place_settings();
     if (g_w_about.visible()) show_about();
     if (g_w_notice.visible()) show_update_notice(g_notice_head, g_notice_text, g_notice_offer);
+    if (g_w_invite.visible()) open_invite();
 }
 void destroy_windows() {
     if (g_set_open) remember_place();
     g_set_open = false;
-    for (ui::Window* w : {&g_w_set, &g_w_about, &g_w_notice, &g_w_msg}) w->destroy();
+    for (ui::Window* w : {&g_w_set, &g_w_about, &g_w_notice, &g_w_invite, &g_w_msg}) w->destroy();
 }
