@@ -2590,6 +2590,9 @@ double urgency(const Cell& c, int b) {
     return u < 0.9 && g_walk_t - g_leap_t < kLeapS * 1e6 && !in_view(c, 0.3) ? std::min(0.9, 20 * u) : u;  // after a leap everything is due: first what one sees
 }
 void ensure(int ci, int b) {
+    // Skip both file writes and object requests while daylight hides the lamps.
+    // Keep the loading-screen preload. A change in g_day_off forces a fresh walk at dusk.
+    if (g_day_off && !g_sync_load) return;
     Cell& c = g_cells[ci];
     c.stamp = g_walk_t;
     g_open += c.fstate[b] != 2 || !c.obj[b] || c.stale[b] || c.loading[b];
