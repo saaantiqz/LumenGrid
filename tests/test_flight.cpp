@@ -33,7 +33,7 @@ void operator delete(void* p, size_t) noexcept { std::free(p); }
 namespace fs = std::filesystem;
 // Parts whose numbers must be the same on every computer, however fast or busy it is: a fixed clock, and the workers finish what
 // a frame asks for before the next one. The other parts fly in real time: whether the workers keep up is part of what they check.
-constexpr const char* kFixed = "ehijs";
+constexpr const char* kFixed = "ehijks";
 static bool t_fixed = false;
 static std::atomic<double> t_clock_us{1e9};
 // Nothing outside: no web, no clipboard, no windows of the system.
@@ -393,6 +393,26 @@ int main(int argc, char** argv) {
     while (now() - t0 < 45 && calm < 90) { frame(kFrameLoading); calm = stream_idle() && held_lights() > 1000 ? calm + 1 : 0; }
     std::printf("loaded in %.1f s: %zu lights held\n", now() - t0, held_lights());
     check(calm >= 90, "everything loads");
+
+    if (only && std::strchr(only, 'k')) {
+        // Sunrise, a flight over new pieces in daylight, then dusk at the new position.
+        fake::set("sim/graphics/scenery/sun_pitch_degrees", 30);
+        fake::set("sim/graphics/scenery/percent_lights_on", 0);
+        for (int i = 0; i < 240; ++i) frame(kFrame);
+        check(g_day_off && held_lights() == 0, "sunrise takes down the lights");
+        const size_t writes = g_writes_done, loads = fake::calls.load;
+        for (int i = 1; i <= 240; ++i) {
+            const double x = i * 250 * kFrame;
+            fake::set("sim/flightmodel/position/local_x", x);
+            cam(x, ph, 0);
+            frame(kFrame);
+        }
+        std::printf("daylight: %zu writes, %zu loads\n", g_writes_done - writes, fake::calls.load - loads);
+        check(g_writes_done == writes && fake::calls.load == loads, "no new lamp files or object loads in daylight");
+        fake::set("sim/graphics/scenery/sun_pitch_degrees", kDuskStartDeg + 1);
+        for (int i = 0; i < 240; ++i) frame(kFrame);
+        check(!g_day_off && held_lights() > 1000 && fake::calls.load > loads, "lamps load again before sunset");
+    }
 
     // The guard: the limits are a quarter above what it takes now (in brackets), so a change that brings lights, copies, files
     // or work back fails here.
